@@ -1,0 +1,20 @@
+[build-system]
+requires = ["scikit-build-core>=0.10", "nanobind>=2.4"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "hymt-cpp"
+version = "1.1.0"
+description = "Lightweight pure C++17 CPU-only GGUF inference engine for Tencent Hunyuan HY-MT translation models"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.scikit-build]
+cmake.version = ">=3.16"
+cmake.build-type = "Release"
+cmake.args = ["-DHYMT_BUILD_PYTHON=ON", "-DHYMT_BUILD_APPS=OFF"]
+wheel.packages = ["python/hymt"]
+wheel.py-api = "cp312"
+sdist.exclude = ["models/", "build/", ".venv/", "dist/"]

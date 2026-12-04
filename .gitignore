@@ -22,3 +22,10 @@ models/*.gguf
 .idea/
 .DS_Store
 Thumbs.db
+
+# Python
+.venv/
+dist/
+*.egg-info/
+__pycache__/
+*.pyc
