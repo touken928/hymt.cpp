@@ -19,11 +19,6 @@ if(HYMT_STATIC_CRT AND (MSVC OR (WIN32 AND CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC"
 endif()
 
 # Configure Google Highway (only third-party dependency; compile only thread_pool/topology from contrib to skip 60+ unused vqsort TUs)
-if(WIN32)
-  # Windows always provides lock-free atomics (no libatomic); bypass Highway's C++11 <atomic> probe
-  # which fails under Clang 20+ with MSVC 2022 STL (requires C++14+).
-  set(ATOMICS_LOCK_FREE_INSTRUCTIONS 1 CACHE INTERNAL "Windows provides lock-free atomics")
-endif()
 set(HWY_ENABLE_CONTRIB OFF CACHE BOOL "" FORCE)
 set(HWY_ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(HWY_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
