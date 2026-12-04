@@ -12,8 +12,18 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build Windows amd64
-    runs-on: windows-latest
+    name: Build Windows ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: windows-latest
+            msvc_arch: x64
+          - arch: arm64
+            runner: windows-11-arm
+            msvc_arch: arm64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -23,7 +33,7 @@ jobs:
       - name: Set up MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
-          arch: x64
+          arch: ${{ matrix.msvc_arch }}
 
       - name: Set up Ninja
         uses: seanmiddleditch/gha-setup-ninja@v5
@@ -32,10 +42,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: build
-          key: windows-amd64-clang-cl-${{ hashFiles('CMakeLists.txt', 'third_party/highway/CMakeLists.txt') }}-${{ github.sha }}
+          key: windows-${{ matrix.arch }}-clang-cl-${{ hashFiles('CMakeLists.txt', 'third_party/highway/CMakeLists.txt') }}-${{ github.sha }}
           restore-keys: |
-            windows-amd64-clang-cl-${{ hashFiles('CMakeLists.txt', 'third_party/highway/CMakeLists.txt') }}-
-            windows-amd64-clang-cl-
+            windows-${{ matrix.arch }}-clang-cl-${{ hashFiles('CMakeLists.txt', 'third_party/highway/CMakeLists.txt') }}-
+            windows-${{ matrix.arch }}-clang-cl-
 
       - name: Configure & build (clang-cl + Ninja, static /MT)
         shell: pwsh
@@ -51,21 +61,21 @@ jobs:
           ./build/hymt_cli.exe --help
           ./build/hymt_server.exe --help
 
-      - name: Package Windows amd64 archive
+      - name: Package Windows ${{ matrix.arch }} archive
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
           $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "dev" }
-          $stage = "dist/hymt-$tag-windows-amd64"
+          $stage = "dist/hymt-$tag-windows-${{ matrix.arch }}"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item build/hymt_cli.exe, build/hymt_server.exe, LICENSE, README.md $stage
-          $zip = "dist/hymt-$tag-windows-amd64.zip"
+          $zip = "dist/hymt-$tag-windows-${{ matrix.arch }}.zip"
           Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: hymt-windows-amd64
+          name: hymt-windows-${{ matrix.arch }}
           path: dist/*.zip
           if-no-files-found: error
 
@@ -101,10 +111,11 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Download Windows artifact
+      - name: Download Windows artifacts
         uses: actions/download-artifact@v4
         with:
-          name: hymt-windows-amd64
+          pattern: hymt-windows-*
+          merge-multiple: true
           path: dist
 
       - name: Set up Docker Buildx
