@@ -160,6 +160,7 @@ jobs:
         env:
           # Single cp312-abi3 wheel per platform covers Python 3.12+ (3.12 / 3.13 / 3.14 / ...)
           CIBW_BUILD: "cp312-*"
+          CIBW_SKIP: "*-musllinux_*"
           CIBW_ARCHS: ${{ matrix.cibw_archs }}
           CIBW_BUILD_FRONTEND: build
           CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
@@ -167,7 +168,7 @@ jobs:
           CIBW_ENVIRONMENT_MACOS: 'MACOSX_DEPLOYMENT_TARGET="13.0"'
           CIBW_ENVIRONMENT_WINDOWS: >-
             CMAKE_GENERATOR=Ninja
-            CMAKE_ARGS="-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_CXX_FLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
+            CMAKE_ARGS="-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl"
           CIBW_TEST_COMMAND: 'python -c "import hymt; print(hymt.Engine, hymt.__all__)"'
 
       - name: Upload wheel
@@ -189,6 +190,8 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
 
       - name: Build sdist
         run: uv build --sdist --out-dir dist
