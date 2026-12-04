@@ -9,11 +9,10 @@ A lightweight, pure C++17, CPU-only GGUF inference engine for Tencent Hunyuan **
 - **Regex-Free Tokenizer**: Hand-written UTF-8 Unicode pre-tokenizer state machine + GPT-2 byte-level BPE with built-in Hy-MT translation and chat templates.
 - **High-Throughput Portable SIMD Kernels**:
   - Native `Q2_0C`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `F32` support, with L1-tiled 128-token batched prefill, fused 4-head GQA attention, fused `QKV`/`Gate+Up` scheduling, and zero-allocation decode (`Engine` / `Session` split).
-  - Pure-Highway dual-path quantized MatMul (zero arch intrinsics):
 
   | Kernel Path | Highway Primitive (Instruction) | Highway Targets | Typical CPUs |
   | --- | --- | --- | --- |
-  | **`Dot32`** | `SumOfMulQuadAccumulate` (`sdot` / `vpdpbusd`) | `NEON_BF16`, `SVE/SVE2`, `AVX3_DL`, `AVX3_ZEN4`, `AVX3_SPR` | Apple M1–M5, Snapdragon X, ARMv9 Android, Graviton, AMD Zen 4/5, Intel Xeon (Ice Lake+) |
+  | **`Dot32`** | `SumOfMulQuadAccumulate` (`sdot` / `vpdpbusd`) | `NEON_BF16`, `SVE/SVE2`, `AVX3_DL`, `AVX3_ZEN4`, `AVX3_SPR` | Apple M1–M5, ARMv9 Android, AMD Zen 4/5, Intel Xeon (Ice Lake+) |
   | **`Pairwise16`** | `SatWidenMulPairwiseAdd` (`vpmaddubsw`) | `SSE4`, `AVX2`, `AVX3` | Intel Core 6th–14th Gen (AVX2), AMD Zen 1–3 |
 
 ## Project Layout
