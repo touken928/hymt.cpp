@@ -91,6 +91,33 @@ int main() {
 }
 ```
 
+## Python
+
+Prebuilt `abi3` wheels (Python 3.12+, zero runtime dependencies) are available for Linux (`x86_64` / `aarch64`), Windows (`AMD64` / `ARM64`), and macOS (`arm64`):
+
+```bash
+pip install hymt-cpp
+```
+
+```python
+import hymt
+
+engine = hymt.Engine.load("models/Hy-MT2-1.8B-2Bit.gguf")
+session = engine.create_session()
+
+# Translate (releases GIL during inference)
+print(session.translate("Hello world!", target_lang="Chinese"))
+
+# Streaming + performance stats
+out, stats = session.translate(
+    "Hello world!",
+    target_lang="Chinese",
+    stream_cb=lambda piece: (print(piece, end="", flush=True), True)[1],
+    return_stats=True,
+)
+print(f"\n{stats.prefill_tok_per_sec:.1f} / {stats.decode_tok_per_sec:.1f} tok/s")
+```
+
 ## Benchmarks
 
 Measured on **AMD Ryzen 7 PRO 5755G** (Zen 3 8C/16T, AVX2 without VNNI, zero-copy `mmap`, `~560`-token prefill / `128`-token decode):
