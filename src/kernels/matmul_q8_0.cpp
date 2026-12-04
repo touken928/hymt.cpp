@@ -15,10 +15,34 @@ namespace HWY_NAMESPACE {
 
 namespace hn = hwy::HWY_NAMESPACE;
 
-// Widening int16->int32 MAC (vpmaddwd on x86, smlal on ARM64) for Q8_0:
-// Direct signed PromoteTo(int16) + ReorderWidenMulAccumulate avoids branch/sign-transfer overhead.
+#if HWY_TARGET != HWY_SCALAR
+// Signed i8 x i8 -> i32 dot product: native single-instruction sdot on ARM/SVE;
+// x86 keeps widening int16 -> int32 (vpmaddwd) since AVX2/AVX-512 VNNI lacks signed i8 x i8.
+#if !HWY_ARCH_X86
+#define HYMT_Q8_USE_DOT32 1
+#else
+#define HYMT_Q8_USE_DOT32 0
+#endif
+#endif  // HWY_TARGET != HWY_SCALAR
+
 HWY_INLINE float DotRow1Q8_0(const BlockQ8_0* x, const ActQ8_0* y, int nb) {
 #if HWY_TARGET != HWY_SCALAR
+#if HYMT_Q8_USE_DOT32
+  const hn::CappedTag<int32_t, 8> d32;
+  const hn::Repartition<int8_t, decltype(d32)> di8;
+  const size_t N8 = hn::Lanes(di8);
+
+  float sumf = 0.0f;
+  for (int b = 0; b < nb; ++b) {
+    auto acc = hn::Zero(d32);
+    for (size_t i = 0; i < kQk8_0; i += N8) {
+      acc = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, x[b].qs + i),
+                                       hn::LoadU(di8, y[b].qs + i), acc);
+    }
+    sumf += Fp16ToFp32(x[b].d) * y[b].d * static_cast<float>(hn::ReduceSum(d32, acc));
+  }
+  return sumf;
+#else
   const hn::CappedTag<int32_t, 16> d32;
   const hn::Repartition<int16_t, decltype(d32)> d16;
   const hn::Rebind<int8_t, decltype(d16)> di8;
@@ -35,6 +59,7 @@ HWY_INLINE float DotRow1Q8_0(const BlockQ8_0* x, const ActQ8_0* y, int nb) {
     sumf += Fp16ToFp32(x[b].d) * y[b].d * static_cast<float>(hn::ReduceSum(d32, hn::Add(acc0, acc1)));
   }
   return sumf;
+#endif
 #else
   float sumf = 0.0f;
   for (int b = 0; b < nb; ++b) {
@@ -56,6 +81,37 @@ HWY_INLINE void DotRow4Q8_0(const BlockQ8_0* r0,
                             int nb,
                             float* y_out) {
 #if HWY_TARGET != HWY_SCALAR
+#if HYMT_Q8_USE_DOT32
+  const hn::CappedTag<int32_t, 8> d32;
+  const hn::Repartition<int8_t, decltype(d32)> di8;
+  const size_t N8 = hn::Lanes(di8);
+
+  float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
+  for (int b = 0; b < nb; ++b) {
+    const float yd = y[b].d;
+    auto a0 = hn::Zero(d32);
+    auto a1 = hn::Zero(d32);
+    auto a2 = hn::Zero(d32);
+    auto a3 = hn::Zero(d32);
+
+    for (size_t i = 0; i < kQk8_0; i += N8) {
+      const auto vy = hn::LoadU(di8, y[b].qs + i);
+      a0 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, r0[b].qs + i), vy, a0);
+      a1 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, r1[b].qs + i), vy, a1);
+      a2 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, r2[b].qs + i), vy, a2);
+      a3 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, r3[b].qs + i), vy, a3);
+    }
+
+    tot0 += Fp16ToFp32(r0[b].d) * yd * static_cast<float>(hn::ReduceSum(d32, a0));
+    tot1 += Fp16ToFp32(r1[b].d) * yd * static_cast<float>(hn::ReduceSum(d32, a1));
+    tot2 += Fp16ToFp32(r2[b].d) * yd * static_cast<float>(hn::ReduceSum(d32, a2));
+    tot3 += Fp16ToFp32(r3[b].d) * yd * static_cast<float>(hn::ReduceSum(d32, a3));
+  }
+  y_out[0] = tot0;
+  y_out[1] = tot1;
+  y_out[2] = tot2;
+  y_out[3] = tot3;
+#else
   const hn::CappedTag<int32_t, 16> d32;
   const hn::Repartition<int16_t, decltype(d32)> d16;
   const hn::Rebind<int8_t, decltype(d16)> di8;
@@ -86,6 +142,7 @@ HWY_INLINE void DotRow4Q8_0(const BlockQ8_0* r0,
   y_out[1] = tot1;
   y_out[2] = tot2;
   y_out[3] = tot3;
+#endif
 #else
   y_out[0] = DotRow1Q8_0(r0, y, nb);
   y_out[1] = DotRow1Q8_0(r1, y, nb);
@@ -117,7 +174,20 @@ template <class D32, class V32>
 HWY_INLINE void ReduceSum4Q8ToAccF32(D32 d32, V32 v0, V32 v1, V32 v2, V32 v3,
                                      float dx, const float* yd4, float* acc_out) {
   const size_t N32 = hn::Lanes(d32);
-  if (N32 == 8) {
+  if (N32 == 4) {
+    const hn::Repartition<int64_t, D32> d64;
+    const hn::Rebind<float, D32> df;
+    const auto t0 = hn::Add(hn::InterleaveLower(d32, v0, v1), hn::InterleaveUpper(d32, v0, v1));
+    const auto t1 = hn::Add(hn::InterleaveLower(d32, v2, v3), hn::InterleaveUpper(d32, v2, v3));
+    const auto sums4 = hn::Add(
+        hn::BitCast(d32, hn::InterleaveLower(d64, hn::BitCast(d64, t0), hn::BitCast(d64, t1))),
+        hn::BitCast(d32, hn::InterleaveUpper(d64, hn::BitCast(d64, t0), hn::BitCast(d64, t1))));
+    const auto fsum = hn::ConvertTo(df, sums4);
+    const auto vyd = hn::LoadU(df, yd4);
+    const auto vdx = hn::Set(df, dx);
+    const auto vacc = hn::LoadU(df, acc_out);
+    hn::StoreU(hn::MulAdd(hn::Mul(vdx, vyd), fsum, vacc), df, acc_out);
+  } else if (N32 == 8) {
     const hn::Repartition<int64_t, D32> d64;
     const hn::Half<D32> dh32;
     const hn::Rebind<float, decltype(dh32)> dhf;
@@ -146,6 +216,72 @@ HWY_NOINLINE void KernelQ8_0_2xN(const int8_t* HWY_RESTRICT w0_qs,
                                  int n_len,
                                  float* HWY_RESTRICT acc0,
                                  float* HWY_RESTRICT acc1) {
+#if HYMT_Q8_USE_DOT32
+  const hn::CappedTag<int32_t, 8> d32;
+  const hn::Repartition<int8_t, decltype(d32)> di8;
+  const size_t N8 = hn::Lanes(di8);
+
+  if (N8 == 16) {
+    const auto w0_lo = hn::LoadU(di8, w0_qs + 0);
+    const auto w0_hi = hn::LoadU(di8, w0_qs + 16);
+    const auto w1_lo = hn::LoadU(di8, w1_qs + 0);
+    const auto w1_hi = hn::LoadU(di8, w1_qs + 16);
+
+    int t = 0;
+    for (; t + 4 <= n_len; t += 4) {
+      const ActQ8_0& y0 = b_acts[t + 0];
+      const ActQ8_0& y1 = b_acts[t + 1];
+      const ActQ8_0& y2 = b_acts[t + 2];
+      const ActQ8_0& y3 = b_acts[t + 3];
+      const auto z = hn::Zero(d32);
+      auto a00 = z, a01 = z, a02 = z, a03 = z;
+      auto a10 = z, a11 = z, a12 = z, a13 = z;
+
+      auto dot1 = [&](const ActQ8_0& y, auto& r0, auto& r1) {
+        const auto vy_lo = hn::LoadU(di8, y.qs + 0);
+        const auto vy_hi = hn::LoadU(di8, y.qs + 16);
+        r0 = hn::SumOfMulQuadAccumulate(d32, w0_lo, vy_lo, r0);
+        r0 = hn::SumOfMulQuadAccumulate(d32, w0_hi, vy_hi, r0);
+        r1 = hn::SumOfMulQuadAccumulate(d32, w1_lo, vy_lo, r1);
+        r1 = hn::SumOfMulQuadAccumulate(d32, w1_hi, vy_hi, r1);
+      };
+      dot1(y0, a00, a10);
+      dot1(y1, a01, a11);
+      dot1(y2, a02, a12);
+      dot1(y3, a03, a13);
+
+      HWY_ALIGN const float yd4[4] = {y0.d, y1.d, y2.d, y3.d};
+      ReduceSum4Q8ToAccF32(d32, a00, a01, a02, a03, dx0, yd4, acc0 + t);
+      ReduceSum4Q8ToAccF32(d32, a10, a11, a12, a13, dx1, yd4, acc1 + t);
+    }
+    for (; t < n_len; ++t) {
+      const ActQ8_0& y = b_acts[t];
+      auto a0 = hn::Zero(d32);
+      auto a1 = hn::Zero(d32);
+      const auto vy_lo = hn::LoadU(di8, y.qs + 0);
+      const auto vy_hi = hn::LoadU(di8, y.qs + 16);
+      a0 = hn::SumOfMulQuadAccumulate(d32, w0_lo, vy_lo, a0);
+      a0 = hn::SumOfMulQuadAccumulate(d32, w0_hi, vy_hi, a0);
+      a1 = hn::SumOfMulQuadAccumulate(d32, w1_lo, vy_lo, a1);
+      a1 = hn::SumOfMulQuadAccumulate(d32, w1_hi, vy_hi, a1);
+      acc0[t] += dx0 * y.d * static_cast<float>(hn::ReduceSum(d32, a0));
+      acc1[t] += dx1 * y.d * static_cast<float>(hn::ReduceSum(d32, a1));
+    }
+  } else {
+    for (int t = 0; t < n_len; ++t) {
+      const ActQ8_0& y = b_acts[t];
+      auto a0 = hn::Zero(d32);
+      auto a1 = hn::Zero(d32);
+      for (size_t i = 0; i < kQk8_0; i += N8) {
+        const auto vy = hn::LoadU(di8, y.qs + i);
+        a0 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, w0_qs + i), vy, a0);
+        a1 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, w1_qs + i), vy, a1);
+      }
+      acc0[t] += dx0 * y.d * static_cast<float>(hn::ReduceSum(d32, a0));
+      acc1[t] += dx1 * y.d * static_cast<float>(hn::ReduceSum(d32, a1));
+    }
+  }
+#else
   const hn::CappedTag<int32_t, 8> d32;
   const hn::Repartition<int16_t, decltype(d32)> d16;
   const hn::Rebind<int8_t, decltype(d16)> di8;
@@ -219,6 +355,7 @@ HWY_NOINLINE void KernelQ8_0_2xN(const int8_t* HWY_RESTRICT w0_qs,
       acc1[t] += dx1 * y.d * static_cast<float>(hn::ReduceSum(d32, hn::Add(a1, a1_1)));
     }
   }
+#endif
 }
 
 #endif  // HWY_TARGET != HWY_SCALAR
@@ -236,9 +373,11 @@ void MatMulBatchQ8_0Impl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_r
 
 #if HWY_TARGET != HWY_SCALAR
   const hn::CappedTag<int32_t, 8> d32;
+#if !HYMT_Q8_USE_DOT32
   const hn::Repartition<int16_t, decltype(d32)> d16;
   const hn::Rebind<int8_t, decltype(d16)> di8;
   const size_t N16 = hn::Lanes(d16);
+#endif
 
   HWY_ALIGN float acc[kMTile][kNTile];
 
@@ -270,6 +409,19 @@ void MatMulBatchQ8_0Impl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_r
           const auto& blk0 =
               reinterpret_cast<const BlockQ8_0*>(rows_ptr + (r0 + mr) * row_bytes)[b];
           const float dx0 = Fp16ToFp32(blk0.d);
+#if HYMT_Q8_USE_DOT32
+          const hn::Repartition<int8_t, decltype(d32)> di8_full;
+          const size_t N8 = hn::Lanes(di8_full);
+          for (int t = 0; t < n_len; ++t) {
+            const ActQ8_0& y = b_acts[t];
+            auto a0 = hn::Zero(d32);
+            for (size_t i = 0; i < kQk8_0; i += N8) {
+              a0 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8_full, blk0.qs + i),
+                                              hn::LoadU(di8_full, y.qs + i), a0);
+            }
+            acc[mr][t] += dx0 * y.d * static_cast<float>(hn::ReduceSum(d32, a0));
+          }
+#else
           HWY_ALIGN int16_t uw0[kQk8_0];
           for (size_t i = 0; i < kQk8_0; i += N16) {
             hn::StoreU(hn::PromoteTo(d16, hn::LoadU(di8, blk0.qs + i)), d16, uw0 + i);
@@ -283,6 +435,7 @@ void MatMulBatchQ8_0Impl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_r
             }
             acc[mr][t] += dx0 * y.d * static_cast<float>(hn::ReduceSum(d32, hn::Add(a0, a0_1)));
           }
+#endif
         }
       }
 
@@ -312,6 +465,8 @@ void MatMulBatchQ8_0Impl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_r
   }
 #endif
 }
+
+#undef HYMT_Q8_USE_DOT32
 
 }  // namespace HWY_NAMESPACE
 }  // namespace kernels

@@ -9,7 +9,7 @@ A lightweight, pure C++17, CPU-only GGUF inference engine for Tencent Hunyuan **
 - **Regex-Free Tokenizer**: Hand-written UTF-8 Unicode pre-tokenizer state machine + GPT-2 byte-level BPE with built-in Hy-MT translation and chat templates.
 - **High-Throughput Portable SIMD Kernels**:
   - Native support for `Q2_0C` (2-bit per-channel), `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `F32`.
-  - Multi-row microkernels built on Highway `SatWidenMulPairwiseAdd` (`vpmaddubsw` on x86, optimal sequences on ARM/RVV) and widening MACs.
+  - Dual pure-Highway SIMD kernel paths (zero arch intrinsics): `Dot32` via `SumOfMulQuadAccumulate` (`sdot` on ARM64 DotProd/SVE, `vpdpbusd` on x86 AVX-512 VNNI) and `Pairwise16` via `SatWidenMulPairwiseAdd` (`vpmaddubsw` on SSE4/AVX2 x86 without VNNI).
   - **128-Token L1-Tiled Batched Prefill**: 64B cache-line aligned block-major activations, zero-spill 2D microkernels with 4-way SIMD horizontal reduction, fused 4-head GQA attention, fused `QKV` / `Gate+Up` scheduling, and RAII `PoolWaitMode::kSpin` barrier synchronization.
   - **Zero-Allocation Decode**: Read-only shared `Engine` separated from mutable per-request `Session` (64B-aligned F16/F32 KV cache and scratchpad).
 
