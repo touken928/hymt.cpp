@@ -50,12 +50,11 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          $env:CXXFLAGS = "/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
           cmake -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_COMPILER=clang-cl `
-            -DCMAKE_CXX_COMPILER=clang-cl `
-            -DCMAKE_CXX_FLAGS="/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH" `
-            -DHYMT_STATIC_CRT=ON
+            -DCMAKE_CXX_COMPILER=clang-cl
           cmake --build build --target hymt_cli hymt_server -j
           ./build/hymt_cli.exe --help
           ./build/hymt_server.exe --help
@@ -168,6 +167,7 @@ jobs:
           CIBW_ENVIRONMENT_MACOS: 'MACOSX_DEPLOYMENT_TARGET="13.0"'
           CIBW_ENVIRONMENT_WINDOWS: >-
             CMAKE_GENERATOR=Ninja
+            CXXFLAGS="/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
             CMAKE_ARGS="-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl"
           CIBW_TEST_COMMAND: 'python -c "import hymt; print(hymt.Engine, hymt.__all__)"'
 
