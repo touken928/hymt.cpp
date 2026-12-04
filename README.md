@@ -1,6 +1,6 @@
 # hymt.cpp
 
-A lightweight, pure C++17, CPU-only GGUF inference engine for Tencent Hunyuan **HY-MT** translation models (`Hy-MT2-1.8B` / `Hy-MT3-1.8B`, `hunyuan-dense` architecture), with [Google Highway](https://github.com/google/highway) as its sole third-party dependency. No `llama.cpp` required; portable across x64 (SSE4/AVX2/AVX-512), ARM64 (NEON/SVE), and RISC-V (RVV).
+A lightweight, pure C++17, CPU-only GGUF inference engine for Tencent Hunyuan **HY-MT** translation models (`Hy-MT2-1.8B` / `Hy-MT3-1.8B` / `Hy-MT3-7B`, `hunyuan-dense` architecture), with [Google Highway](https://github.com/google/highway) as its sole third-party dependency. No `llama.cpp` required; portable across x64 (SSE4/AVX2/AVX-512), ARM64 (NEON/SVE), and RISC-V (RVV).
 
 ## Features
 
@@ -52,7 +52,7 @@ cmake --build build --target hymt_cli hymt_server -j
 ./build/hymt_cli -m models/Hy-MT3-1.8B-Q4_K_M.gguf -j 12 -t "Hello world, how are you today?" -l Chinese
 
 # Custom sampling (defaults to greedy decoding with --temp 0.0)
-./build/hymt_cli -m models/Hy-MT2-1.8B-Q4_K_M.gguf -t "Good morning." -l Japanese --temp 0.7 --top-k 20 --top-p 0.8
+./build/hymt_cli -m models/Hy-MT3-7B-Q4_K_M.gguf -t "Good morning." -l Japanese --temp 0.7 --top-k 20 --top-p 0.8
 ```
 
 ## HTTP Server Usage
@@ -97,13 +97,13 @@ int main() {
 
 ## Benchmarks
 
-Measured on **AMD Ryzen 7 PRO 5755G** (Zen 3 8C/16T, AVX2 without VNNI, zero-copy `mmap`, `558`-token prefill / `128`-token decode):
+Measured on **AMD Ryzen 7 PRO 5755G** (Zen 3 8C/16T, AVX2 without VNNI, zero-copy `mmap`, `~560`-token prefill / `128`-token decode):
 
 | Model File | Quantization | Prefill (8T / 12T) | Decode (8T / 12T) |
 | --- | --- | --- | --- |
 | [`Hy-MT2-1.8B-2Bit.gguf`](https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF) (595 MB) | `Q2_0C` + `Q6_K` | **325–336 / 375–393 tok/s** | **50.5–50.8 / 52.8–53.2 tok/s** |
-| [`Hy-MT2-1.8B-Q4_K_M.gguf`](https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF) (1.13 GB) | `Q4_K` + `Q6_K` | **228–233 / 273 tok/s** | **27.5–27.7 / 28.5–29.9 tok/s** |
 | [`Hy-MT3-1.8B-Q4_K_M.gguf`](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) (1.34 GB) | `Q8_0` + `Q4_K` + `Q6_K` | **200–201 / 237–238 tok/s** | **24.5–24.7 / 25.9 tok/s** |
+| [`Hy-MT3-7B-Q4_K_M.gguf`](https://huggingface.co/tencent/Hy-MT3-7B-GGUF) (5.15 GB) | `Q8_0` + `Q4_K` + `Q6_K` | **44.0–49.7 / 58.6–60.5 tok/s** | **6.7–6.9 / 7.0 tok/s** |
 
 ## License
 
