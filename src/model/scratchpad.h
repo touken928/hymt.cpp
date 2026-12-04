@@ -1,0 +1,59 @@
+#pragma once
+
+#include "gguf/tensor_types.h"
+#include "hwy/aligned_allocator.h"
+#include "model/config.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+
+namespace hymt {
+
+// Pre-allocated 64-byte aligned buffers for zero-allocation prefill & decode.
+struct Scratchpad {
+  static constexpr int kPrefillBatch = 8;
+
+  hwy::AlignedFreeUniquePtr<float[]> x;         // [kPrefillBatch * hidden_size]
+  hwy::AlignedFreeUniquePtr<float[]> xb;        // [kPrefillBatch * hidden_size]
+  hwy::AlignedFreeUniquePtr<float[]> xb2;       // [kPrefillBatch * hidden_size]
+  hwy::AlignedFreeUniquePtr<float[]> q;         // [kPrefillBatch * num_heads * head_dim]
+  hwy::AlignedFreeUniquePtr<float[]> k;         // [kPrefillBatch * num_kv_heads * head_dim]
+  hwy::AlignedFreeUniquePtr<float[]> v;         // [kPrefillBatch * num_kv_heads * head_dim]
+  hwy::AlignedFreeUniquePtr<float[]> hb;        // [kPrefillBatch * intermediate_size]
+  hwy::AlignedFreeUniquePtr<float[]> hb2;       // [kPrefillBatch * intermediate_size]
+  hwy::AlignedFreeUniquePtr<float[]> att;       // [kPrefillBatch * num_heads * max_seq_len]
+  hwy::AlignedFreeUniquePtr<float[]> logits;    // [vocab_size]
+  hwy::AlignedFreeUniquePtr<float[]> rope_cos;  // [head_dim / 2]
+  hwy::AlignedFreeUniquePtr<float[]> rope_sin;  // [head_dim / 2]
+  hwy::AlignedFreeUniquePtr<uint8_t[]> q_buf;   // [kPrefillBatch * q_stride]
+  size_t q_stride = 0;
+
+  void Init(const ModelConfig& cfg, int max_seq_len) {
+    constexpr size_t B = static_cast<size_t>(kPrefillBatch);
+    x = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.hidden_size));
+    xb = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.hidden_size));
+    xb2 = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.hidden_size));
+    q = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.q_dim()));
+    k = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.kv_dim()));
+    v = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.kv_dim()));
+    hb = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.intermediate_size));
+    hb2 = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.intermediate_size));
+    att = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.num_heads) * max_seq_len);
+    logits = hwy::AllocateAligned<float>(static_cast<size_t>(cfg.vocab_size));
+    rope_cos = hwy::AllocateAligned<float>(static_cast<size_t>(cfg.head_dim / 2));
+    rope_sin = hwy::AllocateAligned<float>(static_cast<size_t>(cfg.head_dim / 2));
+
+    const int max_cols = std::max({cfg.hidden_size, cfg.intermediate_size, cfg.q_dim()});
+    const size_t q_bytes = std::max<size_t>({
+        static_cast<size_t>(max_cols) * sizeof(float),
+        static_cast<size_t>((max_cols + kQkK - 1) / kQkK) * sizeof(BlockQ8K),
+        static_cast<size_t>((max_cols + kQk8_0 - 1) / kQk8_0) * sizeof(ActQ8_0),
+        static_cast<size_t>((max_cols + kActQ2_0CBlock - 1) / kActQ2_0CBlock) * sizeof(ActQ2_0C),
+    });
+    q_stride = (q_bytes + 63) & ~static_cast<size_t>(63);
+    q_buf = hwy::AllocateAligned<uint8_t>(B * q_stride + 64);
+  }
+};
+
+}  // namespace hymt

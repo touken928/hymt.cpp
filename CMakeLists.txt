@@ -1,0 +1,75 @@
+cmake_minimum_required(VERSION 3.16)
+project(hymt_cpu VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+# Configure Google Highway (only third-party dependency)
+set(HWY_ENABLE_CONTRIB ON CACHE BOOL "" FORCE)
+set(HWY_ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(HWY_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+set(HWY_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+add_subdirectory(third_party/highway EXCLUDE_FROM_ALL)
+
+# Core library
+add_library(hymt_core STATIC
+  # Layer 1: GGUF loader & mmap
+  src/gguf/mmap_file.cpp
+  src/gguf/gguf_parser.cpp
+
+  # Layer 2: BPE tokenizer
+  src/tokenizer/bpe_tokenizer.cpp
+
+  # Layer 5: Highway SIMD kernels (isolated compilation units)
+  src/kernels/elementwise.cpp
+  src/kernels/quantize.cpp
+  src/kernels/matmul_q2_0c.cpp
+  src/kernels/matmul_q4k.cpp
+  src/kernels/matmul_q6k.cpp
+  src/kernels/matmul_q8_0.cpp
+
+  # Layer 3 & 4: Model runtime, KV cache, forward pass, sampler
+  src/model/weights.cpp
+  src/model/kv_cache.cpp
+  src/model/forward.cpp
+  src/model/sampler.cpp
+
+  # Facade
+  src/engine.cpp
+)
+
+target_include_directories(hymt_core
+  PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+  PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+target_link_libraries(hymt_core
+  PRIVATE
+    hwy
+    hwy_contrib
+)
+
+if(MSVC)
+  target_compile_options(hymt_core PRIVATE /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX)
+else()
+  target_compile_options(hymt_core PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)
+  if(WIN32)
+    target_compile_definitions(hymt_core PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+  endif()
+endif()
+
+# CLI application
+add_executable(hymt_cli apps/hymt_cli.cpp)
+target_link_libraries(hymt_cli PRIVATE hymt_core)
+if(MSVC)
+  target_compile_options(hymt_cli PRIVATE /O2 /W3 /utf-8 /D_CRT_SECURE_NO_WARNINGS /DNOMINMAX)
+else()
+  target_compile_options(hymt_cli PRIVATE -O3 -Wall -Wextra)
+endif()

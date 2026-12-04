@@ -1,0 +1,24 @@
+# Build outputs
+build/
+out/
+*.exe
+*.obj
+*.o
+*.lib
+*.a
+*.dll
+*.so
+*.dylib
+*.pdb
+*.ilk
+
+# Large model weights
+models/*.gguf
+*.gguf
+
+# IDE / OS
+.vs/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
