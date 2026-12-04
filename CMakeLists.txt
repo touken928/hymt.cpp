@@ -18,12 +18,22 @@ if(HYMT_STATIC_CRT AND (MSVC OR (WIN32 AND CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC"
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
-# Configure Google Highway (only third-party dependency)
-set(HWY_ENABLE_CONTRIB ON CACHE BOOL "" FORCE)
+# Configure Google Highway (only third-party dependency; compile only thread_pool/topology from contrib to skip 60+ unused vqsort TUs)
+set(HWY_ENABLE_CONTRIB OFF CACHE BOOL "" FORCE)
 set(HWY_ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(HWY_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
 set(HWY_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/highway EXCLUDE_FROM_ALL)
+
+find_package(Threads REQUIRED)
+add_library(hwy_thread_pool STATIC
+  third_party/highway/hwy/contrib/thread_pool/thread_pool.cc
+  third_party/highway/hwy/contrib/thread_pool/topology.cc
+)
+target_link_libraries(hwy_thread_pool PUBLIC hwy Threads::Threads)
+if(WIN32 AND NOT MSVC AND NOT CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+  target_link_libraries(hwy_thread_pool PUBLIC synchronization)
+endif()
 
 # Core library
 add_library(hymt_core STATIC
@@ -62,7 +72,7 @@ target_include_directories(hymt_core
 target_link_libraries(hymt_core
   PRIVATE
     hwy
-    hwy_contrib
+    hwy_thread_pool
 )
 
 if(MSVC)
@@ -87,7 +97,6 @@ else()
 endif()
 
 # HTTP/1.1 + JSON + SSE inference server (zero extra third-party dependencies)
-find_package(Threads REQUIRED)
 add_executable(hymt_server apps/hymt_server.cpp)
 target_link_libraries(hymt_server PRIVATE hymt_core Threads::Threads)
 if(WIN32)
