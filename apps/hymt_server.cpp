@@ -390,6 +390,394 @@ void SendJsonResponse(SocketFd fd, int status, const char* status_text, const st
   SendStr(fd, oss.str());
 }
 
+// Embedded single-file minimal modern streaming translation UI (zero external dependencies).
+// Split into adjacent raw string literals to stay well below MSVC's 16,380-byte literal limit.
+constexpr const char kWebUiHtml[] =
+R"HYMT_HTML(<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hymt.cpp — Local Translation</title>
+<style>
+:root{
+  --bg:#f8f9fb;--surface:#ffffff;--surface-2:#f1f3f6;--border:#e2e6ec;
+  --text:#111827;--muted:#6b7280;--accent:#2563eb;--accent-hover:#1d4ed8;
+  --danger:#dc2626;--ok:#16a34a;--shadow:0 1px 2px rgba(0,0,0,.04),0 8px 24px rgba(15,23,42,.05);
+  --radius:14px;
+}
+:root[data-theme="dark"]{
+  --bg:#0b0e14;--surface:#121722;--surface-2:#192030;--border:#242d3f;
+  --text:#f3f4f6;--muted:#94a3b8;--accent:#3b82f6;--accent-hover:#60a5fa;
+  --danger:#ef4444;--ok:#22c55e;--shadow:0 1px 2px rgba(0,0,0,.25),0 10px 30px rgba(0,0,0,.35);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
+  background:var(--bg);color:var(--text);line-height:1.6;
+  display:flex;flex-direction:column;align-items:center;padding:24px 16px 32px;
+  transition:background .2s,color .2s;
+}
+.shell{width:100%;max-width:1080px;display:flex;flex-direction:column;gap:16px;flex:1}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.brand{display:flex;align-items:center;gap:10px}
+.logo{
+  width:32px;height:32px;border-radius:9px;background:var(--accent);color:#fff;
+  display:grid;place-items:center;font-weight:700;font-size:14px;letter-spacing:-.02em;
+}
+.title{font-size:17px;font-weight:650;letter-spacing:-.02em}
+.subtitle{font-size:12px;color:var(--muted)}
+.header-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.pill{
+  display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;
+  background:var(--surface);border:1px solid var(--border);font-size:12px;color:var(--muted);
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--muted)}
+.dot.ok{background:var(--ok)}
+.dot.err{background:var(--danger)}
+.icon-btn{
+  border:1px solid var(--border);background:var(--surface);color:var(--text);
+  border-radius:9px;padding:6px 10px;font-size:12px;cursor:pointer;
+  display:inline-flex;align-items:center;gap:5px;transition:background .15s,border-color .15s;
+}
+.icon-btn:hover{background:var(--surface-2)}
+.toolbar{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);
+  padding:10px 14px;box-shadow:var(--shadow);
+}
+.lang-group{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.lang-label{font-size:12px;color:var(--muted);margin-right:2px}
+.lang-chip{
+  border:1px solid var(--border);background:transparent;color:var(--text);
+  border-radius:8px;padding:5px 10px;font-size:13px;cursor:pointer;transition:all .15s;
+}
+.lang-chip:hover{background:var(--surface-2)}
+.lang-chip.active{background:var(--accent);border-color:var(--accent);color:#fff}
+select.lang-select{
+  border:1px solid var(--border);background:var(--surface-2);color:var(--text);
+  border-radius:8px;padding:5px 10px;font-size:13px;outline:none;cursor:pointer;
+}
+.actions{display:flex;align-items:center;gap:8px}
+.btn-primary{
+  border:none;background:var(--accent);color:#fff;border-radius:9px;
+  padding:7px 16px;font-size:13px;font-weight:600;cursor:pointer;
+  display:inline-flex;align-items:center;gap:6px;transition:background .15s,opacity .15s;
+}
+.btn-primary:hover{background:var(--accent-hover)}
+.btn-primary:disabled{opacity:.55;cursor:not-allowed}
+.btn-stop{
+  border:1px solid var(--danger);background:transparent;color:var(--danger);
+  border-radius:9px;padding:6px 14px;font-size:13px;font-weight:600;cursor:pointer;display:none;
+}
+.btn-stop.show{display:inline-flex;align-items:center;gap:5px}
+.grid{
+  display:grid;grid-template-columns:1fr 1fr;gap:14px;flex:1;min-height:380px;
+}
+@media(max-width:760px){.grid{grid-template-columns:1fr;min-height:auto}}
+.card{
+  background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);
+  box-shadow:var(--shadow);display:flex;flex-direction:column;overflow:hidden;
+}
+.card-head{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:10px 14px;border-bottom:1px solid var(--border);font-size:12px;color:var(--muted);
+}
+.card-tools{display:flex;align-items:center;gap:6px}
+.mini-btn{
+  border:none;background:transparent;color:var(--muted);font-size:12px;
+  padding:3px 7px;border-radius:6px;cursor:pointer;transition:background .15s,color .15s;
+}
+.mini-btn:hover{background:var(--surface-2);color:var(--text)}
+textarea{
+  flex:1;width:100%;min-height:300px;border:none;outline:none;resize:none;
+  background:transparent;color:var(--text);padding:16px;font:inherit;font-size:15px;line-height:1.7;
+}
+textarea::placeholder{color:var(--muted);opacity:.7}
+.output{
+  flex:1;min-height:300px;padding:16px;font-size:15px;line-height:1.7;
+  white-space:pre-wrap;word-break:break-word;overflow-y:auto;
+}
+.output.empty{color:var(--muted);opacity:.65}
+.cursor{
+  display:inline-block;width:2px;height:1.05em;background:var(--accent);
+  vertical-align:-.15em;margin-left:2px;animation:blink .9s steps(1) infinite;
+}
+@keyframes blink{50%{opacity:0}}
+footer{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  font-size:12px;color:var(--muted);padding:0 4px;
+}
+.stats{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.error{color:var(--danger)}
+.kbd{
+  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;
+  padding:1px 5px;border-radius:5px;border:1px solid var(--border);background:var(--surface);
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <header>
+    <div class="brand">
+      <div class="logo">MT</div>
+      <div>
+        <div class="title">hymt.cpp</div>
+        <div class="subtitle">Local Streaming Translation</div>
+      </div>
+    </div>
+    <div class="header-right">
+      <span class="pill"><span id="statusDot" class="dot"></span><span id="modelInfo">Connecting…</span></span>
+      <button id="themeBtn" class="icon-btn" type="button" title="Toggle theme">Theme</button>
+    </div>
+  </header>
+
+  <div class="toolbar">
+    <div class="lang-group">
+      <span class="lang-label">Target</span>
+      <button class="lang-chip active" data-lang="English" type="button">English</button>
+      <button class="lang-chip" data-lang="Chinese" type="button">中文</button>
+      <button class="lang-chip" data-lang="Japanese" type="button">日本語</button>
+      <button class="lang-chip" data-lang="Korean" type="button">한국어</button>
+      <select id="langSelect" class="lang-select" aria-label="More languages">
+        <option value="English" selected>English</option>
+        <option value="Chinese">Chinese (中文)</option>
+        <option value="Traditional Chinese">Traditional Chinese (繁體)</option>
+        <option value="Japanese">Japanese (日本語)</option>
+        <option value="Korean">Korean (한국어)</option>
+        <option value="French">French (Français)</option>
+        <option value="German">German (Deutsch)</option>
+        <option value="Spanish">Spanish (Español)</option>
+        <option value="Portuguese">Portuguese (Português)</option>
+        <option value="Russian">Russian (Русский)</option>
+        <option value="Italian">Italian (Italiano)</option>
+        <option value="Arabic">Arabic (العربية)</option>
+        <option value="Thai">Thai (ไทย)</option>
+        <option value="Vietnamese">Vietnamese (Tiếng Việt)</option>
+        <option value="Indonesian">Indonesian</option>
+      </select>
+    </div>
+    <div class="actions">
+      <button id="stopBtn" class="btn-stop" type="button">Stop</button>
+      <button id="goBtn" class="btn-primary" type="button">Translate</button>
+    </div>
+  </div>
+
+  <main class="grid">
+    <section class="card">
+      <div class="card-head">
+        <span>Source</span>
+        <div class="card-tools">
+          <span id="charCount">0 chars</span>
+          <button id="clearBtn" class="mini-btn" type="button">Clear</button>
+        </div>
+      </div>
+      <textarea id="src" placeholder="Enter text to translate… (Ctrl+Enter)" autofocus></textarea>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <span id="outLabel">Translation · English</span>
+        <div class="card-tools">
+          <button id="swapBtn" class="mini-btn" type="button" title="Use translation as source">Use as Source</button>
+          <button id="copyBtn" class="mini-btn" type="button">Copy</button>
+        </div>
+      </div>
+      <div id="out" class="output empty">Translation will stream here…</div>
+    </section>
+  </main>
+
+  <footer>
+    <div id="stats" class="stats">Ready · Press <span class="kbd">Ctrl</span>+<span class="kbd">Enter</span> to translate</div>
+    <div class="stats">POST /v1/translate · SSE</div>
+  </footer>
+</div>
+)HYMT_HTML"
+R"HYMT_JS(<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const src = $('src'), out = $('out'), goBtn = $('goBtn'), stopBtn = $('stopBtn');
+  const langSelect = $('langSelect'), outLabel = $('outLabel'), stats = $('stats');
+  const charCount = $('charCount'), copyBtn = $('copyBtn'), clearBtn = $('clearBtn');
+  const swapBtn = $('swapBtn'), statusDot = $('statusDot'), modelInfo = $('modelInfo');
+  const themeBtn = $('themeBtn');
+  const chips = [...document.querySelectorAll('.lang-chip')];
+
+  let targetLang = localStorage.getItem('hymt_lang') || 'English';
+  let controller = null;
+  let lastResult = '';
+
+  function applyTheme(t) {
+    document.documentElement.dataset.theme = t;
+    themeBtn.textContent = t === 'dark' ? 'Light' : 'Dark';
+    localStorage.setItem('hymt_theme', t);
+  }
+  const initTheme = localStorage.getItem('hymt_theme') ||
+    (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+  applyTheme(initTheme);
+  themeBtn.onclick = () => applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+
+  function setLang(lang) {
+    targetLang = lang;
+    localStorage.setItem('hymt_lang', lang);
+    langSelect.value = lang;
+    outLabel.textContent = 'Translation · ' + lang;
+    chips.forEach(c => c.classList.toggle('active', c.dataset.lang === lang));
+  }
+  setLang(targetLang);
+  chips.forEach(c => c.onclick = () => setLang(c.dataset.lang));
+  langSelect.onchange = () => setLang(langSelect.value);
+
+  src.oninput = () => { charCount.textContent = src.value.length + ' chars'; };
+  clearBtn.onclick = () => {
+    src.value = ''; charCount.textContent = '0 chars';
+    lastResult = ''; out.className = 'output empty'; out.textContent = 'Translation will stream here…';
+    src.focus();
+  };
+  swapBtn.onclick = () => {
+    if (!lastResult) return;
+    src.value = lastResult; charCount.textContent = src.value.length + ' chars';
+    src.focus();
+  };
+  copyBtn.onclick = async () => {
+    if (!lastResult) return;
+    try {
+      await navigator.clipboard.writeText(lastResult);
+      copyBtn.textContent = 'Copied';
+      setTimeout(() => copyBtn.textContent = 'Copy', 1200);
+    } catch {}
+  };
+
+  async function loadHealth() {
+    try {
+      const r = await fetch('/health');
+      const d = await r.json();
+      statusDot.className = 'dot ok';
+      modelInfo.textContent = (d.model || 'hy-mt') + (d.simd ? ' · ' + d.simd : '');
+    } catch {
+      statusDot.className = 'dot err';
+      modelInfo.textContent = 'Offline';
+    }
+  }
+  loadHealth();
+
+  function setBusy(busy) {
+    goBtn.disabled = busy;
+    stopBtn.classList.toggle('show', busy);
+  }
+
+  function renderOutput(text, streaming) {
+    out.className = text ? 'output' : 'output empty';
+    out.textContent = text || (streaming ? '' : 'Translation will stream here…');
+    if (streaming) {
+      const cur = document.createElement('span');
+      cur.className = 'cursor';
+      out.appendChild(cur);
+    }
+  }
+
+  async function translate() {
+    const text = src.value.trim();
+    if (!text) { src.focus(); return; }
+    if (controller) controller.abort();
+    controller = new AbortController();
+    lastResult = '';
+    setBusy(true);
+    renderOutput('', true);
+    stats.className = 'stats';
+    stats.textContent = 'Translating…';
+    const t0 = performance.now();
+
+    try {
+      const resp = await fetch('/v1/translate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, target_lang: targetLang, stream: true }),
+        signal: controller.signal
+      });
+      if (!resp.ok) {
+        const errText = await resp.text();
+        throw new Error(errText || ('HTTP ' + resp.status));
+      }
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buf = '';
+      let finalInfo = null;
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf('\n\n')) !== -1) {
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          for (const line of block.split('\n')) {
+            if (!line.startsWith('data: ')) continue;
+            const payload = line.slice(6).trim();
+            if (!payload || payload === '[DONE]') continue;
+            try {
+              const obj = JSON.parse(payload);
+              if (obj.delta) {
+                lastResult += obj.delta;
+                renderOutput(lastResult, true);
+              }
+              if (obj.done) finalInfo = obj;
+            } catch {}
+          }
+        }
+      }
+      renderOutput(lastResult, false);
+      const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
+      if (finalInfo && finalInfo.timings && finalInfo.usage) {
+        const u = finalInfo.usage, tm = finalInfo.timings;
+        stats.textContent =
+          `In ${u.prompt_tokens} tok · Out ${u.completion_tokens} tok · ` +
+          `Prefill ${tm.prefill_tok_per_sec.toFixed(1)} tok/s · ` +
+          `Decode ${tm.decode_tok_per_sec.toFixed(1)} tok/s · ${elapsed}s`;
+      } else {
+        stats.textContent = `Done in ${elapsed}s`;
+      }
+    } catch (e) {
+      renderOutput(lastResult, false);
+      if (e.name === 'AbortError') {
+        stats.textContent = 'Stopped';
+      } else {
+        stats.className = 'stats error';
+        stats.textContent = 'Error: ' + (e.message || e);
+      }
+    } finally {
+      controller = null;
+      setBusy(false);
+    }
+  }
+
+  goBtn.onclick = translate;
+  stopBtn.onclick = () => { if (controller) controller.abort(); };
+  src.addEventListener('keydown', e => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); translate(); }
+  });
+})();
+</script>
+</body>
+</html>
+)HYMT_JS";
+
+void SendHtmlResponse(SocketFd fd, const char* html, size_t len) {
+  std::ostringstream oss;
+  oss << "HTTP/1.1 200 OK\r\n"
+      << "Content-Type: text/html; charset=utf-8\r\n"
+      << "Content-Length: " << len << "\r\n"
+      << "Cache-Control: no-cache\r\n"
+      << "Connection: close\r\n\r\n";
+  std::string hdr = oss.str();
+  if (SendStr(fd, hdr)) {
+    SendAll(fd, html, len);
+  }
+}
+
 void SendError(SocketFd fd, int status, const char* status_text, const std::string& msg) {
   std::string body = "{\"error\":{\"message\":" + hymt_json::Quote(msg) +
                      ",\"type\":\"invalid_request_error\"}}";
@@ -832,7 +1220,13 @@ void HandleClient(SocketFd fd, ServerContext* ctx) {
     return;
   }
 
-  if (req.method == "GET" && (req.path == "/health" || req.path == "/")) {
+  if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
+    SendHtmlResponse(fd, kWebUiHtml, sizeof(kWebUiHtml) - 1);
+    CloseSocket(fd);
+    return;
+  }
+
+  if (req.method == "GET" && req.path == "/health") {
     const auto& info = ctx->engine->Info();
     std::string body = "{\"status\":\"ok\",\"model\":" + hymt_json::Quote(ctx->model_id) +
                        ",\"architecture\":" + hymt_json::Quote(info.architecture) +
@@ -1007,8 +1401,8 @@ int main(int argc, char** argv) {
   const auto& info = ctx.engine->Info();
   std::fprintf(stderr,
                "[hymt_server] Loaded %s (%s) | SIMD=%s | slots=%d\n"
-               "[hymt_server] Listening on http://%s:%d\n"
-               "[hymt_server] Endpoints: GET /health, GET /v1/models, POST /v1/translate, POST /v1/chat/completions\n",
+               "[hymt_server] Web UI:    http://%s:%d/\n"
+               "[hymt_server] Endpoints: GET /, GET /health, GET /v1/models, POST /v1/translate, POST /v1/chat/completions\n",
                ctx.model_id.c_str(), info.architecture.c_str(),
                ctx.engine->SimdTargetName().c_str(), std::max(1, slots),
                host.c_str(), port);
