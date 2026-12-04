@@ -168,7 +168,7 @@ jobs:
           CIBW_ENVIRONMENT_WINDOWS: >-
             CMAKE_GENERATOR=Ninja
             CMAKE_ARGS="-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_CXX_FLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
-          CIBW_TEST_COMMAND: 'python -c "import hymt; assert hasattr(hymt, '\''Engine'\''); print(hymt.__all__)"'
+          CIBW_TEST_COMMAND: 'python -c "import hymt; print(hymt.Engine, hymt.__all__)"'
 
       - name: Upload wheel
         uses: actions/upload-artifact@v4
