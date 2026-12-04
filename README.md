@@ -80,6 +80,10 @@ Measured on **AMD Ryzen 7 PRO 5755G**:
 
 | Model File | Quantization | Prefill | Decode |
 | --- | --- | --- | --- |
-| `Hy-MT2-1.8B-2Bit.gguf` (595 MB) | `Q2_0C` + `Q6_K` | **193–202 tok/s** | **53.7–54.6 tok/s** |
-| `Hy-MT2-1.8B-Q4_K_M.gguf` (1.13 GB) | `Q4_K` + `Q6_K` | **108–114 tok/s** | **29.2 tok/s** |
-| `Hy-MT3-1.8B-Q4_K_M.gguf` (1.34 GB) | `Q8_0` + `Q4_K` + `Q6_K` | **104–108 tok/s** | **25.5 tok/s** |
+| [`Hy-MT2-1.8B-2Bit.gguf`](https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF) (595 MB) | `Q2_0C` + `Q6_K` | **193–202 tok/s** | **53.7–54.6 tok/s** |
+| [`Hy-MT2-1.8B-Q4_K_M.gguf`](https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF) (1.13 GB) | `Q4_K` + `Q6_K` | **108–114 tok/s** | **29.2 tok/s** |
+| [`Hy-MT3-1.8B-Q4_K_M.gguf`](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) (1.34 GB) | `Q8_0` + `Q4_K` + `Q6_K` | **104–108 tok/s** | **25.5 tok/s** |
+
+## License
+
+Licensed under the [MIT License](LICENSE).
