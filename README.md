@@ -8,10 +8,13 @@ A lightweight, pure C++17, CPU-only GGUF inference engine for Tencent Hunyuan **
 - **Zero-Copy Loading**: Cross-platform read-only `mmap` (Win32 `MapViewOfFile` / POSIX `mmap`) directly maps GGUF v3 vocabularies and weights.
 - **Regex-Free Tokenizer**: Hand-written UTF-8 Unicode pre-tokenizer state machine + GPT-2 byte-level BPE with built-in Hy-MT translation and chat templates.
 - **High-Throughput Portable SIMD Kernels**:
-  - Native support for `Q2_0C` (2-bit per-channel), `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `F32`.
-  - Dual pure-Highway SIMD kernel paths (zero arch intrinsics): `Dot32` via `SumOfMulQuadAccumulate` (`sdot` on ARM64 DotProd/SVE, `vpdpbusd` on x86 AVX-512 VNNI) and `Pairwise16` via `SatWidenMulPairwiseAdd` (`vpmaddubsw` on SSE4/AVX2 x86 without VNNI).
-  - **128-Token L1-Tiled Batched Prefill**: 64B cache-line aligned block-major activations, zero-spill 2D microkernels with 4-way SIMD horizontal reduction, fused 4-head GQA attention, fused `QKV` / `Gate+Up` scheduling, and RAII `PoolWaitMode::kSpin` barrier synchronization.
-  - **Zero-Allocation Decode**: Read-only shared `Engine` separated from mutable per-request `Session` (64B-aligned F16/F32 KV cache and scratchpad).
+  - Native `Q2_0C`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `F32` support, with L1-tiled 128-token batched prefill, fused 4-head GQA attention, fused `QKV`/`Gate+Up` scheduling, and zero-allocation decode (`Engine` / `Session` split).
+  - Pure-Highway dual-path quantized MatMul (zero arch intrinsics):
+
+  | Kernel Path | Highway Primitive (Instruction) | Highway Targets | Typical CPUs |
+  | --- | --- | --- | --- |
+  | **`Dot32`** | `SumOfMulQuadAccumulate` (`sdot` / `vpdpbusd`) | `NEON_BF16`, `SVE/SVE2`, `AVX3_DL`, `AVX3_ZEN4`, `AVX3_SPR` | Apple M1–M5, Snapdragon X, ARMv9 Android, Graviton, AMD Zen 4/5, Intel Xeon (Ice Lake+) |
+  | **`Pairwise16`** | `SatWidenMulPairwiseAdd` (`vpmaddubsw`) | `SSE4`, `AVX2`, `AVX3` | Intel Core 6th–14th Gen (AVX2), AMD Zen 1–3 |
 
 ## Project Layout
 
