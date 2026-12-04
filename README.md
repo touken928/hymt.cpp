@@ -26,7 +26,9 @@ hymt.cpp/
 │   ├── kernels/               # Isolated Highway SIMD kernel translation units
 │   ├── model/                 # Weight views, F16/F32 KV cache, scratchpad, forward pass, sampler
 │   └── engine.cpp             # Engine / Session facade
-└── apps/hymt_cli.cpp          # CLI translator and benchmark tool
+└── apps/
+    ├── hymt_cli.cpp           # CLI translator and benchmark tool
+    └── hymt_server.cpp        # Zero-dependency HTTP/1.1 + JSON + SSE server
 ```
 
 ## Build
@@ -35,9 +37,9 @@ hymt.cpp/
 # Fetch Highway if not already present
 git clone --depth 1 https://github.com/google/highway.git third_party/highway
 
-# Configure & build (Clang + Ninja example; omit compiler flags on Linux/macOS if desired)
+# Configure & build both CLI and Server (Clang + Ninja example; omit compiler flags on Linux/macOS if desired)
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_C_COMPILER=clang
-cmake --build build --target hymt_cli -j
+cmake --build build --target hymt_cli hymt_server -j
 ```
 
 ## CLI Usage
@@ -51,6 +53,25 @@ cmake --build build --target hymt_cli -j
 
 # Custom sampling (defaults to greedy decoding with --temp 0.0)
 ./build/hymt_cli -m models/Hy-MT2-1.8B-Q4_K_M.gguf -t "Good morning." -l Japanese --temp 0.7 --top-k 20 --top-p 0.8
+```
+
+## HTTP Server Usage
+
+`hymt_server` provides a zero-dependency HTTP/1.1 + JSON + SSE server supporting both a dedicated translation endpoint and an OpenAI-compatible Chat Completions endpoint (`GET /health`, `GET /v1/models`, `POST /v1/translate`, `POST /v1/chat/completions`):
+
+```bash
+# Start server
+./build/hymt_server -m models/Hy-MT2-1.8B-2Bit.gguf --host 127.0.0.1 --port 8080 -j 12
+
+# Translation endpoint (set "stream": true for SSE streaming)
+curl -X POST http://127.0.0.1:8080/v1/translate \
+  -H "Content-Type: application/json" \
+  -d '{"text":"Hello world!","target_lang":"Chinese","stream":false}'
+
+# OpenAI-compatible Chat Completions endpoint (supports "stream": true SSE)
+curl -X POST http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"Hy-MT2-1.8B-2Bit","messages":[{"role":"user","content":"Translate the following segment into Chinese, without additional explanation.\n\nHello world!"}]}'
 ```
 
 ## C++ API Example
