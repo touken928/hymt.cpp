@@ -45,6 +45,7 @@ add_library(hymt_core STATIC
   src/tokenizer/bpe_tokenizer.cpp
 
   # Layer 5: Highway SIMD kernels (isolated compilation units)
+  src/kernels/dispatch.cpp
   src/kernels/elementwise.cpp
   src/kernels/quantize.cpp
   src/kernels/matmul_q2_0c.cpp

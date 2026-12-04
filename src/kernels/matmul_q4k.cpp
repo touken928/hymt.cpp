@@ -15,25 +15,7 @@ namespace HWY_NAMESPACE {
 
 namespace hn = hwy::HWY_NAMESPACE;
 
-#if HWY_TARGET != HWY_SCALAR
-#if !HWY_ARCH_X86 || (HWY_TARGET <= HWY_AVX3_DL)
-#define HYMT_USE_DOT32 1
-#else
-#define HYMT_USE_DOT32 0
-#endif
-
-#if HYMT_USE_DOT32
-template <class D32, class VU8, class VI8, class V32>
-HWY_INLINE V32 DotPos8xI8Acc(D32 d32, VU8 q_u8, VI8 x_i8, V32 acc) {
-#if HWY_ARCH_X86
-  return hn::SumOfMulQuadAccumulate(d32, q_u8, x_i8, acc);
-#else
-  const hn::Repartition<int8_t, D32> di8;
-  return hn::SumOfMulQuadAccumulate(d32, hn::BitCast(di8, q_u8), x_i8, acc);
-#endif
-}
-#endif
-#endif  // HWY_TARGET != HWY_SCALAR
+#include "kernels/common/simd_helpers-inl.h"
 
 HWY_INLINE void GetScaleMinK4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
   if (j < 4) {
@@ -336,28 +318,6 @@ void MatVecRowsQ4KImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_row
 #if HWY_TARGET != HWY_SCALAR
 
 template <class D32, class V32>
-HWY_INLINE hn::Vec<hn::Half<D32>> Hsum4I32x8(D32 d32, V32 x0, V32 x1, V32 x2, V32 x3) {
-  const hn::Repartition<int64_t, D32> d64;
-  const hn::Half<D32> dh32;
-  const auto t0 = hn::Add(hn::InterleaveLower(d32, x0, x1), hn::InterleaveUpper(d32, x0, x1));
-  const auto t1 = hn::Add(hn::InterleaveLower(d32, x2, x3), hn::InterleaveUpper(d32, x2, x3));
-  const auto s8 = hn::Add(
-      hn::BitCast(d32, hn::InterleaveLower(d64, hn::BitCast(d64, t0), hn::BitCast(d64, t1))),
-      hn::BitCast(d32, hn::InterleaveUpper(d64, hn::BitCast(d64, t0), hn::BitCast(d64, t1))));
-  return hn::Add(hn::LowerHalf(dh32, s8), hn::UpperHalf(dh32, s8));
-}
-
-template <class D32, class V32>
-HWY_INLINE V32 Hsum4I32x4(D32 d32, V32 x0, V32 x1, V32 x2, V32 x3) {
-  const hn::Repartition<int64_t, D32> d64;
-  const auto t0 = hn::Add(hn::InterleaveLower(d32, x0, x1), hn::InterleaveUpper(d32, x0, x1));
-  const auto t1 = hn::Add(hn::InterleaveLower(d32, x2, x3), hn::InterleaveUpper(d32, x2, x3));
-  return hn::Add(
-      hn::BitCast(d32, hn::InterleaveLower(d64, hn::BitCast(d64, t0), hn::BitCast(d64, t1))),
-      hn::BitCast(d32, hn::InterleaveUpper(d64, hn::BitCast(d64, t0), hn::BitCast(d64, t1))));
-}
-
-template <class D32, class V32>
 HWY_INLINE void ReduceSum4PairToAccF32(D32 d32, V32 v0, V32 v1, V32 v2, V32 v3,
                                        V32 m0, V32 m1, V32 m2, V32 m3,
                                        float dx, float dmin,
@@ -431,9 +391,6 @@ HWY_NOINLINE void KernelQ4K_2xN(const uint8_t* HWY_RESTRICT uq0,
     auto a00 = hn::Zero(d32), a01 = hn::Zero(d32), a02 = hn::Zero(d32), a03 = hn::Zero(d32);
     auto a10 = hn::Zero(d32), a11 = hn::Zero(d32), a12 = hn::Zero(d32), a13 = hn::Zero(d32);
 
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#endif
     for (int s = 0; s < 8; ++s) {
       const auto vsc0 = hn::Set(d32, static_cast<int32_t>(usc0[s]));
       const auto vsc1 = hn::Set(d32, static_cast<int32_t>(usc1[s]));
@@ -517,9 +474,6 @@ HWY_NOINLINE void KernelQ4K_2xN(const uint8_t* HWY_RESTRICT uq0,
     auto a12 = hn::Zero(d32), a12_1 = hn::Zero(d32);
     auto a13 = hn::Zero(d32), a13_1 = hn::Zero(d32);
 
-#if defined(__clang__)
-#pragma clang loop unroll(disable)
-#endif
     for (int s = 0; s < 8; ++s) {
       const auto vsc0 = hn::Set(d16, usc0[s]);
       const auto vsc1 = hn::Set(d16, usc1[s]);

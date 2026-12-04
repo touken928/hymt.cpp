@@ -15,28 +15,7 @@ namespace HWY_NAMESPACE {
 
 namespace hn = hwy::HWY_NAMESPACE;
 
-#if HWY_TARGET != HWY_SCALAR
-#if !HWY_ARCH_X86 || (HWY_TARGET <= HWY_AVX3_DL)
-#define HYMT_USE_DOT32 1
-#else
-#define HYMT_USE_DOT32 0
-#endif
-
-#if HYMT_USE_DOT32
-// Non-negative quantized weights (0..63) x signed int8 activations -> int32 accumulate:
-// - x86 VNNI: uint8 x int8 -> single vpdpbusd
-// - ARM / SVE / others: int8 x int8 -> single sdot (vdotq_s32)
-template <class D32, class VU8, class VI8, class V32>
-HWY_INLINE V32 DotPos8xI8Acc(D32 d32, VU8 q_u8, VI8 x_i8, V32 acc) {
-#if HWY_ARCH_X86
-  return hn::SumOfMulQuadAccumulate(d32, q_u8, x_i8, acc);
-#else
-  const hn::Repartition<int8_t, D32> di8;
-  return hn::SumOfMulQuadAccumulate(d32, hn::BitCast(di8, q_u8), x_i8, acc);
-#endif
-}
-#endif
-#endif  // HWY_TARGET != HWY_SCALAR
+#include "kernels/common/simd_helpers-inl.h"
 
 // Pure 8-bit quantized dot product:
 // - Dot32 branch (ARM DotProd/SVE, x86 VNNI): single-instruction 8b x 8b -> i32 (sdot / vpdpbusd)
@@ -334,34 +313,17 @@ HWY_INLINE void ReduceSum4I32ToAccF32(D32 d32, V32 v0, V32 v1, V32 v2, V32 v3,
                                       float* acc_out) {
   const size_t N32 = hn::Lanes(d32);
   if (N32 == 4) {
-    const hn::Repartition<int64_t, D32> d64;
     const hn::Rebind<float, D32> df;
-    const auto t0 = hn::Add(hn::InterleaveLower(d32, v0, v1), hn::InterleaveUpper(d32, v0, v1));
-    const auto t1 = hn::Add(hn::InterleaveLower(d32, v2, v3), hn::InterleaveUpper(d32, v2, v3));
-    const auto t0_64 = hn::BitCast(d64, t0);
-    const auto t1_64 = hn::BitCast(d64, t1);
-    const auto sums4 = hn::Add(
-        hn::BitCast(d32, hn::InterleaveLower(d64, t0_64, t1_64)),
-        hn::BitCast(d32, hn::InterleaveUpper(d64, t0_64, t1_64)));
-    const auto fsums = hn::ConvertTo(df, sums4);
+    const auto fsums = hn::ConvertTo(df, Hsum4I32x4(d32, v0, v1, v2, v3));
     const auto vsc = hn::LoadU(df, scale2);
     const auto vbi = hn::LoadU(df, bias3);
     const auto vdw = hn::Set(df, dw);
     const auto vacc = hn::LoadU(df, acc_out);
     hn::StoreU(hn::MulAdd(vdw, hn::MulSub(fsums, vsc, vbi), vacc), df, acc_out);
   } else if (N32 == 8) {
-    const hn::Repartition<int64_t, D32> d64;
     const hn::Half<D32> dh32;
     const hn::Rebind<float, decltype(dh32)> dhf;
-    const auto t0 = hn::Add(hn::InterleaveLower(d32, v0, v1), hn::InterleaveUpper(d32, v0, v1));
-    const auto t1 = hn::Add(hn::InterleaveLower(d32, v2, v3), hn::InterleaveUpper(d32, v2, v3));
-    const auto t0_64 = hn::BitCast(d64, t0);
-    const auto t1_64 = hn::BitCast(d64, t1);
-    const auto s8 = hn::Add(
-        hn::BitCast(d32, hn::InterleaveLower(d64, t0_64, t1_64)),
-        hn::BitCast(d32, hn::InterleaveUpper(d64, t0_64, t1_64)));
-    const auto sums4 = hn::Add(hn::LowerHalf(dh32, s8), hn::UpperHalf(dh32, s8));
-    const auto fsums = hn::ConvertTo(dhf, sums4);
+    const auto fsums = hn::ConvertTo(dhf, Hsum4I32x8(d32, v0, v1, v2, v3));
     const auto vsc = hn::LoadU(dhf, scale2);
     const auto vbi = hn::LoadU(dhf, bias3);
     const auto vdw = hn::Set(dhf, dw);
@@ -425,9 +387,6 @@ HWY_NOINLINE void KernelQ2_0C_2xN(const uint8_t* HWY_RESTRICT uq0,
     const int8_t* xp2 = k2.qs0;
     const int8_t* xp3 = k3.qs0;
 
-#if defined(__clang__)
-#pragma clang loop unroll_count(2)
-#endif
     for (size_t i = 0; i < 256; i += N8) {
       const auto vx0 = hn::LoadU(di8, xp0 + i);
       const auto vx1 = hn::LoadU(di8, xp1 + i);
@@ -486,9 +445,6 @@ HWY_NOINLINE void KernelQ2_0C_2xN(const uint8_t* HWY_RESTRICT uq0,
 
     // All 4 bit-planes are laid out contiguously in ActQ2_0C (qs0..qs3 = 256 contiguous bytes)
     // and in uq0/uq1 (256 contiguous bytes)! Single tight loop with zero register spilling.
-#if defined(__clang__)
-#pragma clang loop unroll_count(2)
-#endif
     for (size_t i = 0; i < 256; i += N8) {
       const auto vx0 = hn::LoadU(di8, xp0 + i);
       const auto vx1 = hn::LoadU(di8, xp1 + i);

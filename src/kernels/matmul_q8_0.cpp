@@ -15,6 +15,8 @@ namespace HWY_NAMESPACE {
 
 namespace hn = hwy::HWY_NAMESPACE;
 
+#include "kernels/common/simd_helpers-inl.h"
+
 #if HWY_TARGET != HWY_SCALAR
 // Signed i8 x i8 -> i32 dot product: native single-instruction sdot on ARM/SVE;
 // x86 keeps widening int16 -> int32 (vpmaddwd) since AVX2/AVX-512 VNNI lacks signed i8 x i8.
@@ -175,28 +177,16 @@ HWY_INLINE void ReduceSum4Q8ToAccF32(D32 d32, V32 v0, V32 v1, V32 v2, V32 v3,
                                      float dx, const float* yd4, float* acc_out) {
   const size_t N32 = hn::Lanes(d32);
   if (N32 == 4) {
-    const hn::Repartition<int64_t, D32> d64;
     const hn::Rebind<float, D32> df;
-    const auto t0 = hn::Add(hn::InterleaveLower(d32, v0, v1), hn::InterleaveUpper(d32, v0, v1));
-    const auto t1 = hn::Add(hn::InterleaveLower(d32, v2, v3), hn::InterleaveUpper(d32, v2, v3));
-    const auto sums4 = hn::Add(
-        hn::BitCast(d32, hn::InterleaveLower(d64, hn::BitCast(d64, t0), hn::BitCast(d64, t1))),
-        hn::BitCast(d32, hn::InterleaveUpper(d64, hn::BitCast(d64, t0), hn::BitCast(d64, t1))));
-    const auto fsum = hn::ConvertTo(df, sums4);
+    const auto fsum = hn::ConvertTo(df, Hsum4I32x4(d32, v0, v1, v2, v3));
     const auto vyd = hn::LoadU(df, yd4);
     const auto vdx = hn::Set(df, dx);
     const auto vacc = hn::LoadU(df, acc_out);
     hn::StoreU(hn::MulAdd(hn::Mul(vdx, vyd), fsum, vacc), df, acc_out);
   } else if (N32 == 8) {
-    const hn::Repartition<int64_t, D32> d64;
     const hn::Half<D32> dh32;
     const hn::Rebind<float, decltype(dh32)> dhf;
-    const auto t0 = hn::Add(hn::InterleaveLower(d32, v0, v1), hn::InterleaveUpper(d32, v0, v1));
-    const auto t1 = hn::Add(hn::InterleaveLower(d32, v2, v3), hn::InterleaveUpper(d32, v2, v3));
-    const auto s8 = hn::Add(
-        hn::BitCast(d32, hn::InterleaveLower(d64, hn::BitCast(d64, t0), hn::BitCast(d64, t1))),
-        hn::BitCast(d32, hn::InterleaveUpper(d64, hn::BitCast(d64, t0), hn::BitCast(d64, t1))));
-    const auto fsum = hn::ConvertTo(dhf, hn::Add(hn::LowerHalf(dh32, s8), hn::UpperHalf(dh32, s8)));
+    const auto fsum = hn::ConvertTo(dhf, Hsum4I32x8(d32, v0, v1, v2, v3));
     const auto vyd = hn::LoadU(dhf, yd4);
     const auto vdx = hn::Set(dhf, dx);
     const auto vacc = hn::LoadU(dhf, acc_out);
@@ -467,6 +457,7 @@ void MatMulBatchQ8_0Impl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_r
 }
 
 #undef HYMT_Q8_USE_DOT32
+#undef HYMT_USE_DOT32
 
 }  // namespace HWY_NAMESPACE
 }  // namespace kernels
