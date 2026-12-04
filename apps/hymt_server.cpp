@@ -412,15 +412,16 @@ R"HYMT_HTML(<!DOCTYPE html>
   --danger:#ef4444;--ok:#22c55e;--shadow:0 1px 2px rgba(0,0,0,.25),0 10px 30px rgba(0,0,0,.35);
 }
 *{box-sizing:border-box;margin:0;padding:0}
-html,body{height:100%}
+html,body{height:100%;overflow:hidden}
 body{
   font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
   background:var(--bg);color:var(--text);line-height:1.6;
-  display:flex;flex-direction:column;align-items:center;padding:24px 16px 32px;
+  height:100dvh;overflow:hidden;
+  display:flex;flex-direction:column;align-items:center;padding:20px 16px;
   transition:background .2s,color .2s;
 }
-.shell{width:100%;max-width:1080px;display:flex;flex-direction:column;gap:16px;flex:1}
-header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.shell{width:100%;max-width:1080px;height:100%;min-height:0;display:flex;flex-direction:column;gap:14px;overflow:hidden}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;flex-shrink:0}
 .brand{display:flex;align-items:center;gap:10px}
 .logo{
   width:32px;height:32px;border-radius:9px;background:var(--accent);color:#fff;
@@ -444,7 +445,7 @@ header{display:flex;align-items:center;justify-content:space-between;gap:12px;fl
 }
 .icon-btn:hover{background:var(--surface-2)}
 .toolbar{
-  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;flex-shrink:0;
   background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);
   padding:10px 14px;box-shadow:var(--shadow);
 }
@@ -474,15 +475,16 @@ select.lang-select{
 }
 .btn-stop.show{display:inline-flex;align-items:center;gap:5px}
 .grid{
-  display:grid;grid-template-columns:1fr 1fr;gap:14px;flex:1;min-height:380px;
+  display:grid;grid-template-columns:1fr 1fr;grid-template-rows:minmax(0,1fr);
+  gap:14px;flex:1;min-height:0;overflow:hidden;
 }
-@media(max-width:760px){.grid{grid-template-columns:1fr;min-height:auto}}
+@media(max-width:760px){.grid{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr) minmax(0,1fr)}}
 .card{
   background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);
-  box-shadow:var(--shadow);display:flex;flex-direction:column;overflow:hidden;
+  box-shadow:var(--shadow);display:flex;flex-direction:column;min-height:0;overflow:hidden;
 }
 .card-head{
-  display:flex;align-items:center;justify-content:space-between;
+  display:flex;align-items:center;justify-content:space-between;flex-shrink:0;
   padding:10px 14px;border-bottom:1px solid var(--border);font-size:12px;color:var(--muted);
 }
 .card-tools{display:flex;align-items:center;gap:6px}
@@ -492,14 +494,19 @@ select.lang-select{
 }
 .mini-btn:hover{background:var(--surface-2);color:var(--text)}
 textarea{
-  flex:1;width:100%;min-height:300px;border:none;outline:none;resize:none;
+  flex:1;width:100%;height:100%;min-height:0;border:none;outline:none;resize:none;
   background:transparent;color:var(--text);padding:16px;font:inherit;font-size:15px;line-height:1.7;
+  overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--border) transparent;
 }
 textarea::placeholder{color:var(--muted);opacity:.7}
 .output{
-  flex:1;min-height:300px;padding:16px;font-size:15px;line-height:1.7;
+  flex:1;min-height:0;padding:16px;font-size:15px;line-height:1.7;
   white-space:pre-wrap;word-break:break-word;overflow-y:auto;
+  scrollbar-width:thin;scrollbar-color:var(--border) transparent;
 }
+textarea::-webkit-scrollbar,.output::-webkit-scrollbar{width:6px}
+textarea::-webkit-scrollbar-track,.output::-webkit-scrollbar-track{background:transparent}
+textarea::-webkit-scrollbar-thumb,.output::-webkit-scrollbar-thumb{background:var(--border);border-radius:999px}
 .output.empty{color:var(--muted);opacity:.65}
 .cursor{
   display:inline-block;width:2px;height:1.05em;background:var(--accent);
@@ -507,7 +514,7 @@ textarea::placeholder{color:var(--muted);opacity:.7}
 }
 @keyframes blink{50%{opacity:0}}
 footer{
-  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
+  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;flex-shrink:0;
   font-size:12px;color:var(--muted);padding:0 4px;
 }
 .stats{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
@@ -669,12 +676,14 @@ R"HYMT_JS(<script>
   }
 
   function renderOutput(text, streaming) {
+    const stick = (out.scrollHeight - out.scrollTop - out.clientHeight) < 60;
     out.className = text ? 'output' : 'output empty';
     out.textContent = text || (streaming ? '' : 'Translation will stream here…');
     if (streaming) {
       const cur = document.createElement('span');
       cur.className = 'cursor';
       out.appendChild(cur);
+      if (stick) out.scrollTop = out.scrollHeight;
     }
   }
 
