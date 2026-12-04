@@ -26,7 +26,7 @@ if(HYMT_STATIC_CRT AND (MSVC OR (WIN32 AND CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC"
 endif()
 
 if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-  add_compile_definitions(_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH)
+  string(APPEND CMAKE_CXX_FLAGS " /D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH")
 endif()
 
 # Configure Google Highway (only third-party dependency; compile only thread_pool/topology from contrib to skip 60+ unused vqsort TUs)
