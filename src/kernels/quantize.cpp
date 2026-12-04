@@ -17,7 +17,7 @@ namespace HWY_NAMESPACE {
 
 namespace hn = hwy::HWY_NAMESPACE;
 
-void QuantizeRowActQ8_0Impl(const float* x, ActQ8_0* out, int k) {
+void QuantizeRowActQ8_0Impl(const float* x, ActQ8_0* out, int k, size_t block_stride) {
   const hn::ScalableTag<float> df;
   const hn::Rebind<int8_t, decltype(df)> di8;
   const size_t N = hn::Lanes(df);
@@ -25,6 +25,7 @@ void QuantizeRowActQ8_0Impl(const float* x, ActQ8_0* out, int k) {
 
   for (int b = 0; b < nb; ++b) {
     const float* xb = x + b * kQk8_0;
+    ActQ8_0& dst = out[static_cast<size_t>(b) * block_stride];
     auto vmax = hn::Zero(df);
     int i = 0;
     for (; i + static_cast<int>(N) <= kQk8_0; i += static_cast<int>(N)) {
@@ -38,24 +39,24 @@ void QuantizeRowActQ8_0Impl(const float* x, ActQ8_0* out, int k) {
 
     const float d = amax / 127.0f;
     const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
-    out[b].d = d;
+    dst.d = d;
 
     const auto vid = hn::Set(df, id);
     i = 0;
     for (; i + static_cast<int>(N) <= kQk8_0; i += static_cast<int>(N)) {
       const auto v = hn::NearestInt(hn::Mul(hn::LoadU(df, xb + i), vid));
-      hn::StoreU(hn::DemoteTo(di8, v), di8, out[b].qs + i);
+      hn::StoreU(hn::DemoteTo(di8, v), di8, dst.qs + i);
     }
     for (; i < kQk8_0; ++i) {
       int32_t q = static_cast<int32_t>(std::lrintf(xb[i] * id));
       if (q > 127) q = 127;
       if (q < -127) q = -127;
-      out[b].qs[i] = static_cast<int8_t>(q);
+      dst.qs[i] = static_cast<int8_t>(q);
     }
   }
 }
 
-void QuantizeRowActQ2_0CImpl(const float* x, ActQ2_0C* out, int k) {
+void QuantizeRowActQ2_0CImpl(const float* x, ActQ2_0C* out, int k, size_t block_stride) {
   const hn::ScalableTag<float> df;
   const hn::Rebind<int8_t, decltype(df)> di8;
   const size_t N = hn::Lanes(df);
@@ -64,6 +65,7 @@ void QuantizeRowActQ2_0CImpl(const float* x, ActQ2_0C* out, int k) {
 
   for (int b = 0; b < nb; ++b) {
     const float* xb = x + b * kActQ2_0CBlock;
+    ActQ2_0C& dst = out[static_cast<size_t>(b) * block_stride];
     auto vmax = hn::Zero(df);
     int i = 0;
     for (; i + static_cast<int>(N) <= kActQ2_0CBlock; i += static_cast<int>(N)) {
@@ -77,7 +79,7 @@ void QuantizeRowActQ2_0CImpl(const float* x, ActQ2_0C* out, int k) {
 
     const float d = amax / 127.0f;
     const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
-    out[b].d = d;
+    dst.d = d;
 
     const auto vid = hn::Set(df, id);
     i = 0;
@@ -100,17 +102,17 @@ void QuantizeRowActQ2_0CImpl(const float* x, ActQ2_0C* out, int k) {
       const int8_t a1 = tmp[4 * j + 1];
       const int8_t a2 = tmp[4 * j + 2];
       const int8_t a3 = tmp[4 * j + 3];
-      out[b].qs0[j] = a0;
-      out[b].qs1[j] = a1;
-      out[b].qs2[j] = a2;
-      out[b].qs3[j] = a3;
+      dst.qs0[j] = a0;
+      dst.qs1[j] = a1;
+      dst.qs2[j] = a2;
+      dst.qs3[j] = a3;
       sum += static_cast<int32_t>(a0) + a1 + a2 + a3;
     }
-    out[b].sum = sum;
+    dst.sum = sum;
   }
 }
 
-void QuantizeRowQ8KImpl(const float* x, BlockQ8K* out, int k) {
+void QuantizeRowQ8KImpl(const float* x, BlockQ8K* out, int k, size_t block_stride) {
   const hn::ScalableTag<float> df;
   const hn::Rebind<int32_t, decltype(df)> di32;
   const hn::Rebind<int8_t, decltype(df)> di8;
@@ -119,6 +121,7 @@ void QuantizeRowQ8KImpl(const float* x, BlockQ8K* out, int k) {
 
   for (int b = 0; b < nb; ++b) {
     const float* xb = x + b * kQkK;
+    BlockQ8K& dst = out[static_cast<size_t>(b) * block_stride];
     // SIMD max-abs + signed max value search (matches GGML quantize_row_q8_K)
     auto vmax_abs = hn::Zero(df);
     int i = 0;
@@ -127,9 +130,9 @@ void QuantizeRowQ8KImpl(const float* x, BlockQ8K* out, int k) {
     }
     float amax = hn::ReduceMax(df, vmax_abs);
     if (amax == 0.0f) {
-      out[b].d = 0.0f;
-      std::memset(out[b].qs, 0, sizeof(out[b].qs));
-      std::memset(out[b].bsums, 0, sizeof(out[b].bsums));
+      dst.d = 0.0f;
+      std::memset(dst.qs, 0, sizeof(dst.qs));
+      std::memset(dst.bsums, 0, sizeof(dst.bsums));
       continue;
     }
     float max_val = amax;
@@ -141,7 +144,7 @@ void QuantizeRowQ8KImpl(const float* x, BlockQ8K* out, int k) {
     }
 
     const float iscale = -127.0f / max_val;
-    out[b].d = 1.0f / iscale;
+    dst.d = 1.0f / iscale;
     const auto viscale = hn::Set(df, iscale);
     const auto vmin_v = hn::Set(df, -128.0f);
     const auto vmax_v = hn::Set(df, 127.0f);
@@ -151,20 +154,20 @@ void QuantizeRowQ8KImpl(const float* x, BlockQ8K* out, int k) {
       const auto scaled = hn::Clamp(hn::Round(hn::Mul(hn::LoadU(df, xb + i), viscale)),
                                     vmin_v, vmax_v);
       const auto vi32 = hn::ConvertTo(di32, scaled);
-      hn::StoreU(hn::DemoteTo(di8, vi32), di8, out[b].qs + i);
+      hn::StoreU(hn::DemoteTo(di8, vi32), di8, dst.qs + i);
     }
     for (; i < kQkK; ++i) {
       int32_t v = static_cast<int32_t>(std::lrintf(xb[i] * iscale));
       if (v > 127) v = 127;
       if (v < -128) v = -128;
-      out[b].qs[i] = static_cast<int8_t>(v);
+      dst.qs[i] = static_cast<int8_t>(v);
     }
 
     for (int j = 0; j < kQkK / 16; ++j) {
-      const int8_t* qj = out[b].qs + j * 16;
+      const int8_t* qj = dst.qs + j * 16;
       int sum = 0;
       for (int l = 0; l < 16; ++l) sum += qj[l];
-      out[b].bsums[j] = static_cast<int16_t>(sum);
+      dst.bsums[j] = static_cast<int16_t>(sum);
     }
   }
 }
@@ -201,18 +204,48 @@ size_t QuantizedInputBytes(GgmlType weight_type, int cols) {
 void QuantizeInputFor(GgmlType weight_type, const float* x, int cols, void* q_scratch) {
   switch (weight_type) {
     case GgmlType::Q2_0C:
-      HWY_DYNAMIC_DISPATCH(QuantizeRowActQ2_0CImpl)(x, static_cast<ActQ2_0C*>(q_scratch), cols);
+      HWY_DYNAMIC_DISPATCH(QuantizeRowActQ2_0CImpl)(x, static_cast<ActQ2_0C*>(q_scratch), cols, 1);
       break;
     case GgmlType::Q8_0:
-      HWY_DYNAMIC_DISPATCH(QuantizeRowActQ8_0Impl)(x, static_cast<ActQ8_0*>(q_scratch), cols);
+      HWY_DYNAMIC_DISPATCH(QuantizeRowActQ8_0Impl)(x, static_cast<ActQ8_0*>(q_scratch), cols, 1);
       break;
     case GgmlType::Q4_K:
     case GgmlType::Q6_K:
-      HWY_DYNAMIC_DISPATCH(QuantizeRowQ8KImpl)(x, static_cast<BlockQ8K*>(q_scratch), cols);
+      HWY_DYNAMIC_DISPATCH(QuantizeRowQ8KImpl)(x, static_cast<BlockQ8K*>(q_scratch), cols, 1);
       break;
     case GgmlType::F32:
     case GgmlType::F16:
       std::memcpy(q_scratch, x, static_cast<size_t>(cols) * sizeof(float));
+      break;
+    default:
+      break;
+  }
+}
+
+void QuantizeInputPacked(GgmlType weight_type, const float* x, int cols,
+                         uint8_t* q_buf, size_t q_stride, int tok_idx, int batch) {
+  const size_t stride_blocks = static_cast<size_t>(batch);
+  switch (weight_type) {
+    case GgmlType::Q2_0C: {
+      auto* dst = reinterpret_cast<ActQ2_0C*>(q_buf) + tok_idx;
+      HWY_DYNAMIC_DISPATCH(QuantizeRowActQ2_0CImpl)(x, dst, cols, stride_blocks);
+      break;
+    }
+    case GgmlType::Q8_0: {
+      auto* dst = reinterpret_cast<ActQ8_0*>(q_buf) + tok_idx;
+      HWY_DYNAMIC_DISPATCH(QuantizeRowActQ8_0Impl)(x, dst, cols, stride_blocks);
+      break;
+    }
+    case GgmlType::Q4_K:
+    case GgmlType::Q6_K: {
+      auto* dst = reinterpret_cast<BlockQ8K*>(q_buf) + tok_idx;
+      HWY_DYNAMIC_DISPATCH(QuantizeRowQ8KImpl)(x, dst, cols, stride_blocks);
+      break;
+    }
+    case GgmlType::F32:
+    case GgmlType::F16:
+      std::memcpy(q_buf + static_cast<size_t>(tok_idx) * q_stride, x,
+                  static_cast<size_t>(cols) * sizeof(float));
       break;
     default:
       break;

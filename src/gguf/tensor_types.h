@@ -101,14 +101,6 @@ struct BlockQ8_0 {
 };
 static_assert(sizeof(BlockQ8_0) == 34, "BlockQ8_0 size mismatch");
 
-// Q8_K: 256 int8 weights + 1 fp32 scale + 16 int16 sub-block sums = 292 bytes
-struct BlockQ8K {
-  float d;
-  int8_t qs[kQkK];
-  int16_t bsums[kQkK / 16];
-};
-static_assert(sizeof(BlockQ8K) == 292, "BlockQ8K size mismatch");
-
 // Q4_K: 256 4-bit weights = 144 bytes
 struct BlockQ4K {
   uint16_t d;
@@ -136,25 +128,36 @@ static_assert(sizeof(BlockQ2_0C) == 130, "BlockQ2_0C size mismatch");
 
 #pragma pack(pop)
 
-// Internal aligned activation structs (zero Fp16ToFp32 overhead in matmul inner loops)
-struct alignas(16) ActQ8_0 {
-  float d;
-  int8_t qs[kQk8_0];
+// Internal 64-byte cache-line-aligned activation structs (qs at offset 0 -> ZERO 64B split loads!)
+
+// Q8_K activation block (used internally for Q4_K and Q6_K; padded to 320B = 5 exact cache lines)
+struct alignas(64) BlockQ8K {
+  int8_t qs[kQkK];            // offset 0..255 (4 exact 64B cache lines)
+  int16_t bsums[kQkK / 16];   // offset 256..287 (32B aligned)
+  float d;                    // offset 288..291
 };
+static_assert(sizeof(BlockQ8K) == 320, "BlockQ8K alignment mismatch");
+
+struct alignas(64) ActQ8_0 {
+  int8_t qs[kQk8_0];          // offset 0..31 (32B aligned)
+  float d;                    // offset 32..35
+};
+static_assert(sizeof(ActQ8_0) == 64, "ActQ8_0 alignment mismatch");
 
 // Pre-deinterleaved 256-element Q8 activation block for Q2_0C (matches Q8_K granularity):
 // 256 weights = 64 packed bytes of Q2_0C -> 2 full 256-bit vpmaddubsw passes on AVX2!
 // Overflow proof: max int16 lane = 2 passes * 4 bit-planes * (2 * 3 * 127) = 6,096 << 32,767!
 // Precomputes `sum` so sum((2*q - 3)*x) = 2*sum(q*x) - 3*sum(x) (q in {0,1,2,3}).
 constexpr int kActQ2_0CBlock = 256;
-struct alignas(32) ActQ2_0C {
-  float d;
-  int32_t sum;
-  int8_t qs0[64];  // indices 0, 4, 8, ..., 252
-  int8_t qs1[64];  // indices 1, 5, 9, ..., 253
-  int8_t qs2[64];  // indices 2, 6, 10, ..., 254
-  int8_t qs3[64];  // indices 3, 7, 11, ..., 255
+struct alignas(64) ActQ2_0C {
+  int8_t qs0[64];  // offset 0..63   (indices 0, 4, 8, ..., 252)
+  int8_t qs1[64];  // offset 64..127 (indices 1, 5, 9, ..., 253)
+  int8_t qs2[64];  // offset 128..191 (indices 2, 6, 10, ..., 254)
+  int8_t qs3[64];  // offset 192..255 (indices 3, 7, 11, ..., 255)
+  float d;         // offset 256..259
+  int32_t sum;     // offset 260..263
 };
+static_assert(sizeof(ActQ2_0C) == 320, "ActQ2_0C alignment mismatch");
 
 inline size_t BlockSize(GgmlType t) {
   switch (t) {

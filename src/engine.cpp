@@ -127,7 +127,7 @@ std::unique_ptr<Session> Engine::CreateSession(int max_context) const {
   int ctx = max_context > 0 ? max_context : impl_->opts.max_context;
   ctx = std::min(ctx, impl_->weights.config.max_position_embeddings);
   s_impl->kv.Init(impl_->weights.config, ctx, impl_->opts.use_fp16_kv);
-  s_impl->sp.Init(impl_->weights.config, ctx);
+  s_impl->sp.Init(impl_->weights.config, ctx, impl_->pool->NumWorkers());
   return std::unique_ptr<Session>(new Session(std::move(s_impl)));
 }
 
@@ -183,7 +183,7 @@ std::vector<int32_t> Session::GenerateTokens(
   using Clock = std::chrono::steady_clock;
   const auto t_prefill_start = Clock::now();
 
-  // 1. Batched Prefill (4-token GEMM chunks, computing logits only on the final prompt token)
+  // 1. Batched Prefill (up to 128-token L1-tiled 2D GEMM chunks, computing logits only on the final prompt token)
   ForwardPrefill(eng.weights, impl_->kv, impl_->sp, *eng.pool, prompt_tokens.data(), n_prompt);
   const auto t_prefill_end = Clock::now();
 

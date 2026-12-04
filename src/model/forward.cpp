@@ -10,6 +10,13 @@ namespace hymt {
 
 namespace {
 
+inline bool SameInputQuant(GgmlType a, GgmlType b) {
+  if (a == b) return true;
+  const bool a_q8k = (a == GgmlType::Q4_K || a == GgmlType::Q6_K);
+  const bool b_q8k = (b == GgmlType::Q4_K || b == GgmlType::Q6_K);
+  return a_q8k && b_q8k;
+}
+
 // Hybrid-aware coarse dynamic partitioning:
 // Uses 4x tasks per worker (aligned to 16 rows = 64B cache line) so fast P-cores
 // automatically take more chunks than slower E-cores while keeping each chunk large
@@ -183,11 +190,23 @@ void ForwardToken(const ModelWeights& model,
       MatMul3Fused(pool, lw.attn_q, q, lw.attn_k, k, lw.attn_v, v, q_buf);
     } else if (lw.attn_q.type == lw.attn_k.type) {
       MatMul2Fused(pool, lw.attn_q, q, lw.attn_k, k, q_buf);
-      MatMulParallel(pool, lw.attn_v, xb, v, q_buf);
+      if (SameInputQuant(lw.attn_q.type, lw.attn_v.type)) {
+        MatMulPreQuantized(pool, lw.attn_v, q_buf, v);
+      } else {
+        MatMulParallel(pool, lw.attn_v, xb, v, q_buf);
+      }
     } else {
       MatMulPreQuantized(pool, lw.attn_q, q_buf, q);
-      MatMulParallel(pool, lw.attn_k, xb, k, q_buf);
-      MatMulParallel(pool, lw.attn_v, xb, v, q_buf);
+      if (SameInputQuant(lw.attn_q.type, lw.attn_k.type)) {
+        MatMulPreQuantized(pool, lw.attn_k, q_buf, k);
+      } else {
+        MatMulParallel(pool, lw.attn_k, xb, k, q_buf);
+      }
+      if (SameInputQuant(lw.attn_k.type, lw.attn_v.type)) {
+        MatMulPreQuantized(pool, lw.attn_v, q_buf, v);
+      } else {
+        MatMulParallel(pool, lw.attn_v, xb, v, q_buf);
+      }
     }
 
     // 2c. Per-head RoPE (precomputed cos/sin) + per-head QK-Norm (hunyuan-dense order)
@@ -209,40 +228,22 @@ void ForwardToken(const ModelWeights& model,
     // 2d. Write K, V to cache
     kv.Store(l, pos, k, v);
 
-    // 2e. Multi-head Grouped-Query Attention (parallelized across query heads)
+    // 2e. Multi-head Grouped-Query Attention (parallelized across query heads, single-dispatch kernel)
     const int max_seq = kv.max_seq_len();
     const bool fp16_kv = kv.use_fp16();
-    pool.Run(0, static_cast<uint64_t>(num_heads), [&](uint64_t h_u64, size_t /*tid*/) {
+    pool.Run(0, static_cast<uint64_t>(num_heads), [&](uint64_t h_u64, size_t tid) {
       const int h = static_cast<int>(h_u64);
       const int kvh = h / kv_group;
       const float* qh = q + static_cast<size_t>(h) * head_dim;
-      float* att = att_all + static_cast<size_t>(h) * max_seq;
+      float* att = att_all + tid * static_cast<size_t>(max_seq);
       float* out_h = xb + static_cast<size_t>(h) * head_dim;
 
       if (fp16_kv) {
-        const uint16_t* k_base = kv.KeyPtrF16(l, kvh, 0);
-        for (int t = 0; t < seq_len; ++t) {
-          att[t] = kernels::DotF32F16(qh, k_base + static_cast<size_t>(t) * head_dim, head_dim) *
-                   inv_sqrt_hd;
-        }
-        kernels::Softmax(att, seq_len);
-        std::memset(out_h, 0, static_cast<size_t>(head_dim) * sizeof(float));
-        const uint16_t* v_base = kv.ValPtrF16(l, kvh, 0);
-        for (int t = 0; t < seq_len; ++t) {
-          kernels::AxpyF32F16(out_h, att[t], v_base + static_cast<size_t>(t) * head_dim, head_dim);
-        }
+        kernels::AttentionHeadF16(qh, kv.KeyPtrF16(l, kvh, 0), kv.ValPtrF16(l, kvh, 0),
+                                  seq_len, head_dim, inv_sqrt_hd, att, out_h);
       } else {
-        const float* k_base = kv.KeyPtrF32(l, kvh, 0);
-        for (int t = 0; t < seq_len; ++t) {
-          att[t] = kernels::DotF32(qh, k_base + static_cast<size_t>(t) * head_dim, head_dim) *
-                   inv_sqrt_hd;
-        }
-        kernels::Softmax(att, seq_len);
-        std::memset(out_h, 0, static_cast<size_t>(head_dim) * sizeof(float));
-        const float* v_base = kv.ValPtrF32(l, kvh, 0);
-        for (int t = 0; t < seq_len; ++t) {
-          kernels::AxpyF32(out_h, att[t], v_base + static_cast<size_t>(t) * head_dim, head_dim);
-        }
+        kernels::AttentionHeadF32(qh, kv.KeyPtrF32(l, kvh, 0), kv.ValPtrF32(l, kvh, 0),
+                                  seq_len, head_dim, inv_sqrt_hd, att, out_h);
       }
     });
 
@@ -279,12 +280,27 @@ void ForwardToken(const ModelWeights& model,
 
 namespace {
 
-void QuantizeBatch(GgmlType wtype, const float* x_batch, int batch, int cols,
-                   uint8_t* q_buf, size_t q_stride) {
-  for (int t = 0; t < batch; ++t) {
-    kernels::QuantizeInputFor(wtype, x_batch + static_cast<size_t>(t) * cols, cols,
-                              q_buf + static_cast<size_t>(t) * q_stride);
+template <class Fn>
+void ParallelTokens(hwy::ThreadPool& pool, int batch, const Fn& fn) {
+  const uint64_t n_workers = std::max<uint64_t>(1, static_cast<uint64_t>(pool.NumWorkers()));
+  if (batch <= 4 || n_workers <= 1) {
+    for (int t = 0; t < batch; ++t) fn(t);
+    return;
   }
+  const uint64_t tasks = std::min<uint64_t>(n_workers, static_cast<uint64_t>(batch));
+  pool.Run(0, tasks, [&](uint64_t tid, size_t /*worker*/) {
+    const int t0 = static_cast<int>((static_cast<uint64_t>(batch) * tid) / tasks);
+    const int t1 = static_cast<int>((static_cast<uint64_t>(batch) * (tid + 1)) / tasks);
+    for (int t = t0; t < t1; ++t) fn(t);
+  });
+}
+
+void QuantizeBatchPacked(hwy::ThreadPool& pool, GgmlType wtype, const float* x_batch,
+                         int batch, int cols, uint8_t* q_buf, size_t q_stride) {
+  ParallelTokens(pool, batch, [&](int t) {
+    kernels::QuantizeInputPacked(wtype, x_batch + static_cast<size_t>(t) * cols, cols,
+                                 q_buf, q_stride, t, batch);
+  });
 }
 
 void MatMulBatchPreQuantized(hwy::ThreadPool& pool,
@@ -422,139 +438,177 @@ void ForwardBatchChunk(const ModelWeights& model,
   float* rope_sin = sp.rope_sin.get();
   uint8_t* q_buf = sp.q_buf.get();
 
-  // 1. Token embeddings for all `batch` tokens
-  for (int t = 0; t < batch; ++t) {
+  // 1. Token embeddings + RoPE cos/sin tables computed ONCE for the whole chunk (reused across all 32 layers)
+  const int half_hd = head_dim / 2;
+  ParallelTokens(pool, batch, [&](int t) {
     const int32_t tok = tokens[t];
     const uint64_t safe_tok = (tok >= 0 && tok < cfg.vocab_size) ? static_cast<uint64_t>(tok) : 0;
     kernels::DequantizeRow(model.token_embd.type, model.token_embd.RowPtr(safe_tok),
                            x + static_cast<size_t>(t) * hidden, hidden);
-  }
+    kernels::ComputeRopeCosSin(rope_cos + static_cast<size_t>(t) * half_hd,
+                               rope_sin + static_cast<size_t>(t) * half_hd,
+                               head_dim, pos0 + t, cfg.rope_freq_base);
+  });
 
   // 2. Transformer layers (reading each weight matrix ONCE for all `batch` tokens!)
   for (int l = 0; l < cfg.num_layers; ++l) {
     const LayerWeights& lw = model.layers[static_cast<size_t>(l)];
 
-    // 2a. Pre-attention RMSNorm
-    for (int t = 0; t < batch; ++t) {
-      kernels::RmsNorm(xb + static_cast<size_t>(t) * hidden,
-                       x + static_cast<size_t>(t) * hidden,
-                       lw.attn_norm.AsF32(), hidden, cfg.rms_norm_eps);
+    // 2a. Fused [prev layer FFN residual add +] Pre-attention RMSNorm + Packed Activation Quantization
+    const float* attn_norm_w = lw.attn_norm.AsF32();
+    const GgmlType q_type = lw.attn_q.type;
+    if (l == 0) {
+      ParallelTokens(pool, batch, [&](int t) {
+        float* xbt = xb + static_cast<size_t>(t) * hidden;
+        kernels::RmsNorm(xbt, x + static_cast<size_t>(t) * hidden,
+                         attn_norm_w, hidden, cfg.rms_norm_eps);
+        kernels::QuantizeInputPacked(q_type, xbt, hidden, q_buf, q_stride, t, batch);
+      });
+    } else {
+      ParallelTokens(pool, batch, [&](int t) {
+        float* xt = x + static_cast<size_t>(t) * hidden;
+        float* xbt = xb + static_cast<size_t>(t) * hidden;
+        kernels::VecAdd(xt, xb2 + static_cast<size_t>(t) * hidden, hidden);
+        kernels::RmsNorm(xbt, xt, attn_norm_w, hidden, cfg.rms_norm_eps);
+        kernels::QuantizeInputPacked(q_type, xbt, hidden, q_buf, q_stride, t, batch);
+      });
     }
 
     // 2b. Batched Q, K, V projections
-    QuantizeBatch(lw.attn_q.type, xb, batch, hidden, q_buf, q_stride);
     if (lw.attn_q.type == lw.attn_k.type && lw.attn_q.type == lw.attn_v.type) {
       MatMulBatch3Fused(pool, lw.attn_q, q, q_dim, lw.attn_k, k, kv_dim, lw.attn_v, v, kv_dim,
                         q_buf, q_stride, batch);
     } else if (lw.attn_q.type == lw.attn_k.type) {
       MatMulBatch2Fused(pool, lw.attn_q, q, q_dim, lw.attn_k, k, kv_dim, q_buf, q_stride, batch);
-      QuantizeBatch(lw.attn_v.type, xb, batch, hidden, q_buf, q_stride);
+      if (!SameInputQuant(lw.attn_q.type, lw.attn_v.type)) {
+        QuantizeBatchPacked(pool, lw.attn_v.type, xb, batch, hidden, q_buf, q_stride);
+      }
       MatMulBatchPreQuantized(pool, lw.attn_v, q_buf, q_stride, batch, v, kv_dim);
     } else {
       MatMulBatchPreQuantized(pool, lw.attn_q, q_buf, q_stride, batch, q, q_dim);
-      QuantizeBatch(lw.attn_k.type, xb, batch, hidden, q_buf, q_stride);
+      if (!SameInputQuant(lw.attn_q.type, lw.attn_k.type)) {
+        QuantizeBatchPacked(pool, lw.attn_k.type, xb, batch, hidden, q_buf, q_stride);
+      }
       MatMulBatchPreQuantized(pool, lw.attn_k, q_buf, q_stride, batch, k, kv_dim);
-      QuantizeBatch(lw.attn_v.type, xb, batch, hidden, q_buf, q_stride);
+      if (!SameInputQuant(lw.attn_k.type, lw.attn_v.type)) {
+        QuantizeBatchPacked(pool, lw.attn_v.type, xb, batch, hidden, q_buf, q_stride);
+      }
       MatMulBatchPreQuantized(pool, lw.attn_v, q_buf, q_stride, batch, v, kv_dim);
     }
 
-    // 2c & 2d. RoPE + QK-Norm + KV store for each token in the batch
-    for (int t = 0; t < batch; ++t) {
-      const int pos = pos0 + t;
-      kernels::ComputeRopeCosSin(rope_cos, rope_sin, head_dim, pos, cfg.rope_freq_base);
+    // 2c & 2d. Parallel RoPE (precomputed) + QK-Norm + KV store
+    const bool has_q_norm = lw.attn_q_norm.Valid();
+    const bool has_k_norm = lw.attn_k_norm.Valid();
+    const float* q_norm_w = has_q_norm ? lw.attn_q_norm.AsF32() : nullptr;
+    const float* k_norm_w = has_k_norm ? lw.attn_k_norm.AsF32() : nullptr;
+    ParallelTokens(pool, batch, [&](int t) {
+      const float* ct = rope_cos + static_cast<size_t>(t) * half_hd;
+      const float* st = rope_sin + static_cast<size_t>(t) * half_hd;
       float* qt = q + static_cast<size_t>(t) * q_dim;
       float* kt = k + static_cast<size_t>(t) * kv_dim;
       float* vt = v + static_cast<size_t>(t) * kv_dim;
       for (int h = 0; h < num_heads; ++h) {
         float* qh = qt + static_cast<size_t>(h) * head_dim;
-        kernels::ApplyRopeNeoxPrecomputed(qh, rope_cos, rope_sin, head_dim);
-        if (lw.attn_q_norm.Valid()) {
-          kernels::RmsNorm(qh, qh, lw.attn_q_norm.AsF32(), head_dim, cfg.rms_norm_eps);
+        kernels::ApplyRopeNeoxPrecomputed(qh, ct, st, head_dim);
+        if (has_q_norm) {
+          kernels::RmsNorm(qh, qh, q_norm_w, head_dim, cfg.rms_norm_eps);
         }
       }
       for (int h = 0; h < num_kv_heads; ++h) {
         float* kh = kt + static_cast<size_t>(h) * head_dim;
-        kernels::ApplyRopeNeoxPrecomputed(kh, rope_cos, rope_sin, head_dim);
-        if (lw.attn_k_norm.Valid()) {
-          kernels::RmsNorm(kh, kh, lw.attn_k_norm.AsF32(), head_dim, cfg.rms_norm_eps);
+        kernels::ApplyRopeNeoxPrecomputed(kh, ct, st, head_dim);
+        if (has_k_norm) {
+          kernels::RmsNorm(kh, kh, k_norm_w, head_dim, cfg.rms_norm_eps);
         }
       }
-      kv.Store(l, pos, kt, vt);
-    }
-
-    // 2e. Causal GQA Attention parallelized across (batch * num_heads)
-    const int max_seq = kv.max_seq_len();
-    const bool fp16_kv = kv.use_fp16();
-    pool.Run(0, static_cast<uint64_t>(batch * num_heads), [&](uint64_t idx, size_t /*tid*/) {
-      const int t = static_cast<int>(idx) / num_heads;
-      const int h = static_cast<int>(idx) % num_heads;
-      const int kvh = h / kv_group;
-      const int seq_len = pos0 + t + 1;
-      const float* qh = q + (static_cast<size_t>(t) * num_heads + h) * head_dim;
-      float* att = att_all + (static_cast<size_t>(t) * num_heads + h) * max_seq;
-      float* out_h = xb + (static_cast<size_t>(t) * num_heads + h) * head_dim;
-
-      if (fp16_kv) {
-        const uint16_t* k_base = kv.KeyPtrF16(l, kvh, 0);
-        for (int s = 0; s < seq_len; ++s) {
-          att[s] = kernels::DotF32F16(qh, k_base + static_cast<size_t>(s) * head_dim, head_dim) *
-                   inv_sqrt_hd;
-        }
-        kernels::Softmax(att, seq_len);
-        std::memset(out_h, 0, static_cast<size_t>(head_dim) * sizeof(float));
-        const uint16_t* v_base = kv.ValPtrF16(l, kvh, 0);
-        for (int s = 0; s < seq_len; ++s) {
-          kernels::AxpyF32F16(out_h, att[s], v_base + static_cast<size_t>(s) * head_dim, head_dim);
-        }
-      } else {
-        const float* k_base = kv.KeyPtrF32(l, kvh, 0);
-        for (int s = 0; s < seq_len; ++s) {
-          att[s] = kernels::DotF32(qh, k_base + static_cast<size_t>(s) * head_dim, head_dim) *
-                   inv_sqrt_hd;
-        }
-        kernels::Softmax(att, seq_len);
-        std::memset(out_h, 0, static_cast<size_t>(head_dim) * sizeof(float));
-        const float* v_base = kv.ValPtrF32(l, kvh, 0);
-        for (int s = 0; s < seq_len; ++s) {
-          kernels::AxpyF32(out_h, att[s], v_base + static_cast<size_t>(s) * head_dim, head_dim);
-        }
-      }
+      kv.Store(l, pos0 + t, kt, vt);
     });
 
-    // 2f. Batched attention output projection + residual
-    QuantizeBatch(lw.attn_output.type, xb, batch, hidden, q_buf, q_stride);
-    MatMulBatchPreQuantized(pool, lw.attn_output, q_buf, q_stride, batch, xb2, hidden);
-    kernels::VecAdd(x, xb2, batch * hidden);
+    // 2e. Causal GQA Attention: fuse 4 query heads per KV head when kv_group == 4 (4x fewer K/V loads & FP16 conversions!)
+    const int max_seq = kv.max_seq_len();
+    const bool fp16_kv = kv.use_fp16();
+    if (kv_group == 4 && batch >= 4) {
+      pool.Run(0, static_cast<uint64_t>(batch * num_kv_heads), [&](uint64_t idx, size_t tid) {
+        const int t = static_cast<int>(idx) / num_kv_heads;
+        const int kvh = static_cast<int>(idx) % num_kv_heads;
+        const int h0 = kvh * 4;
+        const int seq_len = pos0 + t + 1;
+        const float* q4 = q + (static_cast<size_t>(t) * num_heads + h0) * head_dim;
+        float* att4 = att_all + tid * static_cast<size_t>(4) * max_seq;
+        float* out4 = xb + (static_cast<size_t>(t) * num_heads + h0) * head_dim;
 
-    // 2g. Pre-FFN RMSNorm
-    for (int t = 0; t < batch; ++t) {
-      kernels::RmsNorm(xb + static_cast<size_t>(t) * hidden,
-                       x + static_cast<size_t>(t) * hidden,
-                       lw.ffn_norm.AsF32(), hidden, cfg.rms_norm_eps);
+        if (fp16_kv) {
+          kernels::AttentionGqa4F16(q4, kv.KeyPtrF16(l, kvh, 0), kv.ValPtrF16(l, kvh, 0),
+                                    seq_len, head_dim, inv_sqrt_hd, att4, out4);
+        } else {
+          kernels::AttentionGqa4F32(q4, kv.KeyPtrF32(l, kvh, 0), kv.ValPtrF32(l, kvh, 0),
+                                    seq_len, head_dim, inv_sqrt_hd, att4, out4);
+        }
+      });
+    } else {
+      pool.Run(0, static_cast<uint64_t>(batch * num_heads), [&](uint64_t idx, size_t tid) {
+        const int t = static_cast<int>(idx) / num_heads;
+        const int h = static_cast<int>(idx) % num_heads;
+        const int kvh = h / kv_group;
+        const int seq_len = pos0 + t + 1;
+        const float* qh = q + (static_cast<size_t>(t) * num_heads + h) * head_dim;
+        float* att = att_all + tid * static_cast<size_t>(4) * max_seq;
+        float* out_h = xb + (static_cast<size_t>(t) * num_heads + h) * head_dim;
+
+        if (fp16_kv) {
+          kernels::AttentionHeadF16(qh, kv.KeyPtrF16(l, kvh, 0), kv.ValPtrF16(l, kvh, 0),
+                                    seq_len, head_dim, inv_sqrt_hd, att, out_h);
+        } else {
+          kernels::AttentionHeadF32(qh, kv.KeyPtrF32(l, kvh, 0), kv.ValPtrF32(l, kvh, 0),
+                                    seq_len, head_dim, inv_sqrt_hd, att, out_h);
+        }
+      });
     }
 
+    // 2f. Batched attention output projection
+    QuantizeBatchPacked(pool, lw.attn_output.type, xb, batch, hidden, q_buf, q_stride);
+    MatMulBatchPreQuantized(pool, lw.attn_output, q_buf, q_stride, batch, xb2, hidden);
+
+    // 2g. Fused Attention Residual Add + Pre-FFN RMSNorm + Packed Activation Quantization
+    const float* ffn_norm_w = lw.ffn_norm.AsF32();
+    const GgmlType gate_type = lw.ffn_gate.type;
+    ParallelTokens(pool, batch, [&](int t) {
+      float* xt = x + static_cast<size_t>(t) * hidden;
+      float* xbt = xb + static_cast<size_t>(t) * hidden;
+      kernels::VecAdd(xt, xb2 + static_cast<size_t>(t) * hidden, hidden);
+      kernels::RmsNorm(xbt, xt, ffn_norm_w, hidden, cfg.rms_norm_eps);
+      kernels::QuantizeInputPacked(gate_type, xbt, hidden, q_buf, q_stride, t, batch);
+    });
+
     // 2h. Batched Fused FFN Gate + Up projections
-    QuantizeBatch(lw.ffn_gate.type, xb, batch, hidden, q_buf, q_stride);
     if (lw.ffn_gate.type == lw.ffn_up.type) {
       MatMulBatch2Fused(pool, lw.ffn_gate, hb, inter, lw.ffn_up, hb2, inter, q_buf, q_stride, batch);
     } else {
       MatMulBatchPreQuantized(pool, lw.ffn_gate, q_buf, q_stride, batch, hb, inter);
-      QuantizeBatch(lw.ffn_up.type, xb, batch, hidden, q_buf, q_stride);
+      if (!SameInputQuant(lw.ffn_gate.type, lw.ffn_up.type)) {
+        QuantizeBatchPacked(pool, lw.ffn_up.type, xb, batch, hidden, q_buf, q_stride);
+      }
       MatMulBatchPreQuantized(pool, lw.ffn_up, q_buf, q_stride, batch, hb2, inter);
     }
 
-    // 2i. SwiGLU + Batched Down projection + residual
-    kernels::SwiGLU(hb, hb, hb2, batch * inter);
-    QuantizeBatch(lw.ffn_down.type, hb, batch, inter, q_buf, q_stride);
-    MatMulBatchPreQuantized(pool, lw.ffn_down, q_buf, q_stride, batch, xb, hidden);
-    kernels::VecAdd(x, xb, batch * hidden);
+    // 2i. Fused SwiGLU + Packed Activation Quantization -> Batched Down projection (into xb2, fused into next layer!)
+    const GgmlType down_type = lw.ffn_down.type;
+    ParallelTokens(pool, batch, [&](int t) {
+      float* hbt = hb + static_cast<size_t>(t) * inter;
+      const float* hb2t = hb2 + static_cast<size_t>(t) * inter;
+      kernels::SwiGLU(hbt, hbt, hb2t, inter);
+      kernels::QuantizeInputPacked(down_type, hbt, inter, q_buf, q_stride, t, batch);
+    });
+    MatMulBatchPreQuantized(pool, lw.ffn_down, q_buf, q_stride, batch, xb2, hidden);
   }
 
   kv.set_current_len(pos0 + batch);
 
-  // 3. Final RMSNorm + LM Head on the LAST token only
+  // 3. Final FFN residual + Final RMSNorm + LM Head on the LAST token only
   if (compute_last_logits) {
     float* x_last = x + static_cast<size_t>(batch - 1) * hidden;
+    const float* xb2_last = xb2 + static_cast<size_t>(batch - 1) * hidden;
+    kernels::VecAdd(x_last, xb2_last, hidden);
     kernels::RmsNorm(x_last, x_last, model.output_norm.AsF32(), hidden, cfg.rms_norm_eps);
     MatMulParallel(pool, model.output, x_last, sp.logits.get(), q_buf);
   }
@@ -569,19 +623,15 @@ void ForwardPrefill(const ModelWeights& model,
                     const int32_t* tokens,
                     int n_tokens) {
   int pos = 0;
-  while (pos + Scratchpad::kPrefillBatch <= n_tokens) {
-    const bool is_last_chunk = (pos + Scratchpad::kPrefillBatch == n_tokens);
-    ForwardBatchChunk(model, kv, sp, pool, tokens + pos, pos,
-                      Scratchpad::kPrefillBatch, is_last_chunk);
-    pos += Scratchpad::kPrefillBatch;
-  }
-  if (pos + 4 <= n_tokens) {
-    const bool is_last_chunk = (pos + 4 == n_tokens);
-    ForwardBatchChunk(model, kv, sp, pool, tokens + pos, pos, 4, is_last_chunk);
-    pos += 4;
-  }
-  for (; pos < n_tokens; ++pos) {
-    ForwardToken(model, kv, sp, pool, tokens[pos], pos, pos + 1 == n_tokens);
+  while (pos < n_tokens) {
+    const int chunk = std::min(Scratchpad::kPrefillBatch, n_tokens - pos);
+    const bool is_last = (pos + chunk == n_tokens);
+    if (chunk == 1) {
+      ForwardToken(model, kv, sp, pool, tokens[pos], pos, is_last);
+    } else {
+      ForwardBatchChunk(model, kv, sp, pool, tokens + pos, pos, chunk, is_last);
+    }
+    pos += chunk;
   }
 }
 
