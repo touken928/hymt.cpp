@@ -28,7 +28,7 @@ hymt.cpp/
 │   └── engine.cpp             # Engine / Session facade
 └── apps/
     ├── hymt_cli.cpp           # CLI translator and benchmark tool
-    └── hymt_server.cpp        # Zero-dependency HTTP/1.1 + JSON + SSE server
+    └── hymt_server.cpp        # Zero-dependency HTTP/1.1 + JSON + SSE server & built-in Web UI
 ```
 
 ## Build
@@ -42,37 +42,31 @@ cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ 
 cmake --build build --target hymt_cli hymt_server -j
 ```
 
-## CLI Usage
+## Usage
+
+Run `--help` on either binary for full command-line options (model path, threads, context length, sampling parameters, host/port, etc.):
 
 ```bash
-# Chinese -> English (2-bit Q2_0C)
-./build/hymt_cli -m models/Hy-MT2-1.8B-2Bit.gguf -t "人工智能正在深刻改变软件开发与跨语言交流的方式。" -l English
+# CLI translation
+./build/hymt_cli -m models/Hy-MT2-1.8B-2Bit.gguf -t "Hello world!" -l Chinese
+./build/hymt_cli --help
 
-# English -> Chinese with explicit thread count
-./build/hymt_cli -m models/Hy-MT3-1.8B-Q4_K_M.gguf -j 12 -t "Hello world, how are you today?" -l Chinese
-
-# Custom sampling (defaults to greedy decoding with --temp 0.0)
-./build/hymt_cli -m models/Hy-MT3-7B-Q4_K_M.gguf -t "Good morning." -l Japanese --temp 0.7 --top-k 20 --top-p 0.8
+# HTTP server (built-in streaming Web UI at http://127.0.0.1:8080/ + REST/SSE/OpenAI-compatible API)
+./build/hymt_server -m models/Hy-MT2-1.8B-2Bit.gguf --host 127.0.0.1 --port 8080
+./build/hymt_server --help
 ```
 
-## HTTP Server Usage
+`hymt_server` exposes `GET /` (streaming Web UI), `GET /health`, `GET /v1/models`, `POST /v1/translate`, and `POST /v1/chat/completions`.
 
-`hymt_server` provides a zero-dependency HTTP/1.1 + JSON + SSE server supporting both a dedicated translation endpoint and an OpenAI-compatible Chat Completions endpoint (`GET /health`, `GET /v1/models`, `POST /v1/translate`, `POST /v1/chat/completions`):
+## Docker
+
+Multi-arch (`linux/amd64` and `linux/arm64`) images come bundled with `Hy-MT2-1.8B-2Bit.gguf` and start `hymt_server` on port `8080`:
 
 ```bash
-# Start server
-./build/hymt_server -m models/Hy-MT2-1.8B-2Bit.gguf --host 127.0.0.1 --port 8080 -j 12
-
-# Translation endpoint (set "stream": true for SSE streaming)
-curl -X POST http://127.0.0.1:8080/v1/translate \
-  -H "Content-Type: application/json" \
-  -d '{"text":"Hello world!","target_lang":"Chinese","stream":false}'
-
-# OpenAI-compatible Chat Completions endpoint (supports "stream": true SSE)
-curl -X POST http://127.0.0.1:8080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{"model":"Hy-MT2-1.8B-2Bit","messages":[{"role":"user","content":"Translate the following segment into Chinese, without additional explanation.\n\nHello world!"}]}'
+docker run -d --name hymt -p 8080:8080 ghcr.io/touken928/hymt.cpp:latest
 ```
+
+Then open `http://localhost:8080/` for the Web UI or call `/v1/translate` and `/v1/chat/completions`. You can also build locally with `docker build -t hymt-server .` or override server flags (e.g. `-j 8` or mounting another GGUF model).
 
 ## C++ API Example
 
