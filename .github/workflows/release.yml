@@ -31,20 +31,22 @@ jobs:
       - name: Set up ccache
         uses: hendrikmuhs/ccache-action@v1.2
         with:
-          key: windows-amd64-clang
+          key: windows-amd64-clang-cl
           max-size: 500M
 
-      - name: Configure & build (Clang + Ninja, static /MT)
+      - name: Configure & build (clang-cl + Ninja, static /MT)
         shell: pwsh
         run: |
           cmake -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
-            -DCMAKE_C_COMPILER=clang `
-            -DCMAKE_CXX_COMPILER=clang++ `
+            -DCMAKE_C_COMPILER=clang-cl `
+            -DCMAKE_CXX_COMPILER=clang-cl `
             -DCMAKE_C_COMPILER_LAUNCHER=ccache `
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache `
             -DHYMT_STATIC_CRT=ON
           cmake --build build --target hymt_cli hymt_server -j
+          ./build/hymt_cli.exe --help
+          ./build/hymt_server.exe --help
 
       - name: Package Windows amd64 archive
         shell: pwsh
