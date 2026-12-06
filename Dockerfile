@@ -6,7 +6,10 @@ ARG MODEL_URL="https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF/resolve/main
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /models \
-    && curl -fL --retry 3 --retry-delay 5 "${MODEL_URL}" -o /models/Hy-MT2-1.8B-2Bit.gguf
+    && curl -fL --retry 3 --retry-delay 5 "${MODEL_URL}" -o /models/Hy-MT2-1.8B-2Bit.gguf \
+    && chmod 0755 /models \
+    && chmod 0644 /models/Hy-MT2-1.8B-2Bit.gguf \
+    && touch -d @0 /models/Hy-MT2-1.8B-2Bit.gguf /models
 
 # Stage 2: Native or cross-compile hymt_server (no QEMU emulation needed for linux/arm64)
 FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS builder
@@ -55,9 +58,9 @@ RUN set -eu; \
       strip build/hymt_server; \
     fi
 
-# Stage 3: Minimal runtime image (model layer first so code updates reuse the cached model layer)
+# Stage 3: Minimal runtime image (deterministic model layer first so upgrades only pull the ~0.7 MB binary)
 FROM debian:bookworm-slim AS runtime
-COPY --from=model /models/Hy-MT2-1.8B-2Bit.gguf /models/Hy-MT2-1.8B-2Bit.gguf
+COPY --from=model /models /models
 COPY --from=builder /src/build/hymt_server /usr/local/bin/hymt_server
 
 EXPOSE 8080
