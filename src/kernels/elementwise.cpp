@@ -214,32 +214,28 @@ float QuantizeF32ToQ8Impl(int8_t* dst, const float* src, int n) {
   const hn::ScalableTag<float> df;
   const hn::Rebind<int8_t, decltype(df)> di8;
   const size_t N = hn::Lanes(df);
+  const size_t un = static_cast<size_t>(n);
 
   auto vmax = hn::Zero(df);
-  int i = 0;
-  for (; i + static_cast<int>(N) <= n; i += static_cast<int>(N)) {
+  size_t i = 0;
+  for (; i + N <= un; i += N) {
     vmax = hn::Max(vmax, hn::Abs(hn::LoadU(df, src + i)));
   }
   float max_abs = hn::ReduceMax(df, vmax);
-  for (; i < n; ++i) {
+  for (; i < un; ++i) {
     const float a = std::fabs(src[i]);
     if (a > max_abs) max_abs = a;
   }
 
-  if (max_abs == 0.0f) {
-    std::memset(dst, 0, static_cast<size_t>(n));
-    return 0.0f;
-  }
-
   const float scale = max_abs / 127.0f;
-  const float inv_scale = 127.0f / max_abs;
+  const float inv_scale = (scale != 0.0f) ? (1.0f / scale) : 0.0f;
   const auto vinv = hn::Set(df, inv_scale);
   i = 0;
-  for (; i + static_cast<int>(N) <= n; i += static_cast<int>(N)) {
+  for (; i + N <= un; i += N) {
     const auto q32 = hn::NearestInt(hn::Mul(hn::LoadU(df, src + i), vinv));
     hn::StoreU(hn::DemoteTo(di8, q32), di8, dst + i);
   }
-  for (; i < n; ++i) {
+  for (; i < un; ++i) {
     int v = static_cast<int>(std::lrintf(src[i] * inv_scale));
     if (v > 127) v = 127;
     if (v < -127) v = -127;
@@ -252,6 +248,7 @@ float QuantizeF32ToQ8Impl(int8_t* dst, const float* src, int n) {
 // - ARM / SVE: native single-instruction sdot (SumOfMulQuadAccumulate)
 // - x86: widening int16 -> int32 (ReorderWidenMulAccumulate / vpmaddwd)
 HWY_INLINE int32_t DotI8I8(const int8_t* a, const int8_t* b, int n) {
+  const size_t un = static_cast<size_t>(n);
 #if HWY_TARGET != HWY_SCALAR
 #if !HWY_ARCH_X86
   const hn::ScalableTag<int32_t> d32;
@@ -259,13 +256,13 @@ HWY_INLINE int32_t DotI8I8(const int8_t* a, const int8_t* b, int n) {
   const size_t N8 = hn::Lanes(di8);
   auto acc0 = hn::Zero(d32);
   auto acc1 = hn::Zero(d32);
-  int i = 0;
-  for (; i + static_cast<int>(N8 * 2) <= n; i += static_cast<int>(N8 * 2)) {
+  size_t i = 0;
+  for (; i + N8 * 2 <= un; i += N8 * 2) {
     acc0 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, a + i), hn::LoadU(di8, b + i), acc0);
     acc1 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, a + i + N8),
                                       hn::LoadU(di8, b + i + N8), acc1);
   }
-  for (; i + static_cast<int>(N8) <= n; i += static_cast<int>(N8)) {
+  for (; i + N8 <= un; i += N8) {
     acc0 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, a + i), hn::LoadU(di8, b + i), acc0);
   }
   int32_t sum = hn::ReduceSum(d32, hn::Add(acc0, acc1));
@@ -276,21 +273,21 @@ HWY_INLINE int32_t DotI8I8(const int8_t* a, const int8_t* b, int n) {
   const size_t N16 = hn::Lanes(d16);
   auto acc0 = hn::Zero(d32);
   auto acc1 = hn::Zero(d32);
-  int i = 0;
-  for (; i + static_cast<int>(N16) <= n; i += static_cast<int>(N16)) {
+  size_t i = 0;
+  for (; i + N16 <= un; i += N16) {
     const auto va = hn::PromoteTo(d16, hn::LoadU(di8, a + i));
     const auto vb = hn::PromoteTo(d16, hn::LoadU(di8, b + i));
     acc0 = hn::ReorderWidenMulAccumulate(d32, va, vb, acc0, acc1);
   }
   int32_t sum = hn::ReduceSum(d32, hn::Add(acc0, acc1));
 #endif
-  for (; i < n; ++i) {
+  for (; i < un; ++i) {
     sum += static_cast<int32_t>(a[i]) * static_cast<int32_t>(b[i]);
   }
   return sum;
 #else
   int32_t sum = 0;
-  for (int i = 0; i < n; ++i) {
+  for (size_t i = 0; i < un; ++i) {
     sum += static_cast<int32_t>(a[i]) * static_cast<int32_t>(b[i]);
   }
   return sum;
@@ -328,14 +325,15 @@ HWY_INLINE void Reduce4I32(D32 d32, V32 s0, V32 s1, V32 s2, V32 s3,
 HWY_INLINE void Dot1x4I8I8(const int8_t* shared,
                            const int8_t* v0, const int8_t* v1, const int8_t* v2, const int8_t* v3,
                            int n, int32_t& r0, int32_t& r1, int32_t& r2, int32_t& r3) {
+  const size_t un = static_cast<size_t>(n);
 #if HWY_TARGET != HWY_SCALAR
 #if !HWY_ARCH_X86
   const hn::ScalableTag<int32_t> d32;
   const hn::Repartition<int8_t, decltype(d32)> di8;
   const size_t N8 = hn::Lanes(di8);
   auto s0 = hn::Zero(d32), s1 = hn::Zero(d32), s2 = hn::Zero(d32), s3 = hn::Zero(d32);
-  int i = 0;
-  for (; i + static_cast<int>(N8) <= n; i += static_cast<int>(N8)) {
+  size_t i = 0;
+  for (; i + N8 <= un; i += N8) {
     const auto vs = hn::LoadU(di8, shared + i);
     s0 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, v0 + i), vs, s0);
     s1 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, v1 + i), vs, s1);
@@ -352,8 +350,8 @@ HWY_INLINE void Dot1x4I8I8(const int8_t* shared,
   auto s1a = hn::Zero(d32), s1b = hn::Zero(d32);
   auto s2a = hn::Zero(d32), s2b = hn::Zero(d32);
   auto s3a = hn::Zero(d32), s3b = hn::Zero(d32);
-  int i = 0;
-  for (; i + static_cast<int>(N16) <= n; i += static_cast<int>(N16)) {
+  size_t i = 0;
+  for (; i + N16 <= un; i += N16) {
     const auto vs = hn::PromoteTo(d16, hn::LoadU(di8, shared + i));
     s0a = hn::ReorderWidenMulAccumulate(d32, hn::PromoteTo(d16, hn::LoadU(di8, v0 + i)), vs, s0a, s0b);
     s1a = hn::ReorderWidenMulAccumulate(d32, hn::PromoteTo(d16, hn::LoadU(di8, v1 + i)), vs, s1a, s1b);
@@ -363,7 +361,7 @@ HWY_INLINE void Dot1x4I8I8(const int8_t* shared,
   Reduce4I32(d32, hn::Add(s0a, s0b), hn::Add(s1a, s1b), hn::Add(s2a, s2b), hn::Add(s3a, s3b),
              r0, r1, r2, r3);
 #endif
-  for (; i < n; ++i) {
+  for (; i < un; ++i) {
     const int32_t sv = static_cast<int32_t>(shared[i]);
     r0 += static_cast<int32_t>(v0[i]) * sv;
     r1 += static_cast<int32_t>(v1[i]) * sv;
@@ -372,7 +370,7 @@ HWY_INLINE void Dot1x4I8I8(const int8_t* shared,
   }
 #else
   r0 = r1 = r2 = r3 = 0;
-  for (int i = 0; i < n; ++i) {
+  for (size_t i = 0; i < un; ++i) {
     const int32_t sv = static_cast<int32_t>(shared[i]);
     r0 += static_cast<int32_t>(v0[i]) * sv;
     r1 += static_cast<int32_t>(v1[i]) * sv;
@@ -427,12 +425,13 @@ void AttentionHeadQ8Impl(const float* q, const int8_t* k_base, const float* k_sc
   const hn::Repartition<int16_t, decltype(df)> d16_full;
   const hn::Repartition<int8_t, decltype(df)> d8_full;
   const size_t N8 = hn::Lanes(d8_full);  // 4 * N
-  int i = 0;
-  for (; i + static_cast<int>(N8) <= head_dim; i += static_cast<int>(N8)) {
+  const size_t hd = static_cast<size_t>(head_dim);
+  size_t i = 0;
+  for (; i + N8 <= hd; i += N8) {
     auto y0 = hn::Zero(df), y1 = hn::Zero(df), y2 = hn::Zero(df), y3 = hn::Zero(df);
     for (int t = 0; t < seq_len; ++t) {
       const auto vw = hn::Set(df, att_buf[t]);
-      const auto v8 = hn::LoadU(d8_full, v_base + static_cast<size_t>(t) * head_dim + i);
+      const auto v8 = hn::LoadU(d8_full, v_base + static_cast<size_t>(t) * hd + i);
       const auto v16_lo = hn::PromoteLowerTo(d16_full, v8);
       const auto v16_hi = hn::PromoteUpperTo(d16_full, v8);
       y0 = hn::MulAdd(vw, hn::ConvertTo(df, hn::PromoteLowerTo(di32, v16_lo)), y0);
@@ -445,20 +444,20 @@ void AttentionHeadQ8Impl(const float* q, const int8_t* k_base, const float* k_sc
     hn::StoreU(y2, df, out + i + N * 2);
     hn::StoreU(y3, df, out + i + N * 3);
   }
-  for (; i + static_cast<int>(N) <= head_dim; i += static_cast<int>(N)) {
+  for (; i + N <= hd; i += N) {
     auto y0 = hn::Zero(df);
     for (int t = 0; t < seq_len; ++t) {
       const auto vw = hn::Set(df, att_buf[t]);
       const auto vf = hn::ConvertTo(
-          df, hn::PromoteTo(di32, hn::LoadU(di8, v_base + static_cast<size_t>(t) * head_dim + i)));
+          df, hn::PromoteTo(di32, hn::LoadU(di8, v_base + static_cast<size_t>(t) * hd + i)));
       y0 = hn::MulAdd(vw, vf, y0);
     }
     hn::StoreU(y0, df, out + i);
   }
-  for (; i < head_dim; ++i) {
+  for (; i < hd; ++i) {
     float r = 0.0f;
     for (int t = 0; t < seq_len; ++t) {
-      r += att_buf[t] * static_cast<float>(v_base[static_cast<size_t>(t) * head_dim + i]);
+      r += att_buf[t] * static_cast<float>(v_base[static_cast<size_t>(t) * hd + i]);
     }
     out[i] = r;
   }
@@ -525,16 +524,17 @@ void AttentionGqa4Q8Impl(const float* q4, const int8_t* k_base, const float* k_s
   float* o3 = out4 + 3 * head_dim;
   const hn::Repartition<int16_t, decltype(df)> d16_full;
   const hn::Rebind<int8_t, decltype(d16_full)> d8_half;  // 2 * N bytes
-  const int step2 = static_cast<int>(N * 2);
-  int i = 0;
-  for (; i + step2 <= head_dim; i += step2) {
+  const size_t step2 = N * 2;
+  const size_t hd = static_cast<size_t>(head_dim);
+  size_t i = 0;
+  for (; i + step2 <= hd; i += step2) {
     auto y0a = hn::Zero(df), y0b = hn::Zero(df);
     auto y1a = hn::Zero(df), y1b = hn::Zero(df);
     auto y2a = hn::Zero(df), y2b = hn::Zero(df);
     auto y3a = hn::Zero(df), y3b = hn::Zero(df);
     for (int t = 0; t < seq_len; ++t) {
       const auto v16 = hn::PromoteTo(
-          d16_full, hn::LoadU(d8_half, v_base + static_cast<size_t>(t) * head_dim + i));
+          d16_full, hn::LoadU(d8_half, v_base + static_cast<size_t>(t) * hd + i));
       const auto va = hn::ConvertTo(df, hn::PromoteLowerTo(di32, v16));
       const auto vb = hn::ConvertTo(df, hn::PromoteUpperTo(di32, v16));
       const auto w0 = hn::Set(df, a0[t]);
@@ -551,11 +551,11 @@ void AttentionGqa4Q8Impl(const float* q4, const int8_t* k_base, const float* k_s
     hn::StoreU(y2a, df, o2 + i); hn::StoreU(y2b, df, o2 + i + N);
     hn::StoreU(y3a, df, o3 + i); hn::StoreU(y3b, df, o3 + i + N);
   }
-  for (; i + static_cast<int>(N) <= head_dim; i += static_cast<int>(N)) {
+  for (; i + N <= hd; i += N) {
     auto y0 = hn::Zero(df), y1 = hn::Zero(df), y2 = hn::Zero(df), y3 = hn::Zero(df);
     for (int t = 0; t < seq_len; ++t) {
       const auto vv = hn::ConvertTo(
-          df, hn::PromoteTo(di32, hn::LoadU(di8, v_base + static_cast<size_t>(t) * head_dim + i)));
+          df, hn::PromoteTo(di32, hn::LoadU(di8, v_base + static_cast<size_t>(t) * hd + i)));
       y0 = hn::MulAdd(hn::Set(df, a0[t]), vv, y0);
       y1 = hn::MulAdd(hn::Set(df, a1[t]), vv, y1);
       y2 = hn::MulAdd(hn::Set(df, a2[t]), vv, y2);
@@ -566,10 +566,10 @@ void AttentionGqa4Q8Impl(const float* q4, const int8_t* k_base, const float* k_s
     hn::StoreU(y2, df, o2 + i);
     hn::StoreU(y3, df, o3 + i);
   }
-  for (; i < head_dim; ++i) {
+  for (; i < hd; ++i) {
     float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
     for (int t = 0; t < seq_len; ++t) {
-      const float vf = static_cast<float>(v_base[static_cast<size_t>(t) * head_dim + i]);
+      const float vf = static_cast<float>(v_base[static_cast<size_t>(t) * hd + i]);
       r0 += a0[t] * vf; r1 += a1[t] * vf; r2 += a2[t] * vf; r3 += a3[t] * vf;
     }
     o0[i] = r0; o1[i] = r1; o2[i] = r2; o3[i] = r3;
