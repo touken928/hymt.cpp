@@ -28,7 +28,8 @@ void PrintUsage(const char* prog) {
             << "  --top-k <N>            Top-K sampling (default: 20)\n"
             << "  --top-p <F>            Top-P nucleus sampling (default: 0.8)\n"
             << "  --rep-penalty <F>      Repetition penalty (default: 1.05)\n"
-            << "  --ctx <N>              Max context length (default: 4096)\n"
+            << "  --ctx <N>              Max context length (default: "
+            << hymt::EngineOptions{}.max_context << ")\n"
             << "  --fp32-kv              Use FP32 KV cache instead of FP16\n";
 }
 

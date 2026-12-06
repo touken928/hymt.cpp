@@ -8,14 +8,24 @@
 
 namespace hymt {
 
-// 64-byte aligned KV Cache supporting F16 or F32 storage.
-// Layout: [layer][kv_head][pos][head_dim] for contiguous per-head attention reads.
+// 64-byte aligned KV Cache supporting F16 or F32 storage with on-demand growth.
+// Layout: [layer][kv_head][pos][head_dim] with stride `capacity_` for contiguous
+// per-head SIMD attention reads. Starts at min(kInitialCapacity, max_seq_len)
+// and doubles on demand up to `max_seq_len`.
 class KvCache {
  public:
+  static constexpr int kInitialCapacity = 4096;
+
   void Init(const ModelConfig& cfg, int max_seq_len, bool use_fp16);
   void Reset();
 
+  // Ensures allocated capacity >= required_len (clamped to max_seq_len_).
+  // Preserves existing [0..current_len_-1] entries when growing.
+  // Returns false only if required_len > max_seq_len_.
+  bool Reserve(int required_len);
+
   int max_seq_len() const { return max_seq_len_; }
+  int capacity() const { return capacity_; }
   bool use_fp16() const { return use_fp16_; }
   int current_len() const { return current_len_; }
   void set_current_len(int len) { current_len_ = len; }
@@ -39,14 +49,19 @@ class KvCache {
 
  private:
   size_t Offset(int layer, int kv_head, int pos) const {
-    return ((static_cast<size_t>(layer) * num_kv_heads_ + kv_head) * max_seq_len_ + pos) *
-           head_dim_;
+    return ((static_cast<size_t>(layer) * num_kv_heads_ + kv_head) * capacity_ + pos) * head_dim_;
   }
+
+  template <typename T>
+  void GrowPair(hwy::AlignedFreeUniquePtr<T[]>& k_buf,
+                hwy::AlignedFreeUniquePtr<T[]>& v_buf,
+                int new_cap) const;
 
   int num_layers_ = 0;
   int num_kv_heads_ = 0;
   int head_dim_ = 0;
   int max_seq_len_ = 0;
+  int capacity_ = 0;
   int current_len_ = 0;
   bool use_fp16_ = true;
 

@@ -61,6 +61,12 @@ struct Session::Impl {
   KvCache kv;
   Scratchpad sp;
   Sampler sampler;
+
+  bool EnsureCapacity(int required_len) {
+    if (!kv.Reserve(required_len)) return false;
+    sp.EnsureAttCapacity(kv.capacity());
+    return true;
+  }
 };
 
 Engine::Engine(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -148,9 +154,9 @@ std::unique_ptr<Session> Engine::CreateSession(int max_context) const {
   auto s_impl = std::make_unique<Session::Impl>();
   s_impl->engine = impl_.get();
   int ctx = max_context > 0 ? max_context : impl_->opts.max_context;
-  ctx = std::min(ctx, impl_->weights.config.max_position_embeddings);
+  ctx = std::clamp(ctx, 2, std::max(2, impl_->weights.config.max_position_embeddings));
   s_impl->kv.Init(impl_->weights.config, ctx, impl_->opts.use_fp16_kv);
-  s_impl->sp.Init(impl_->weights.config, ctx, impl_->pool->NumWorkers());
+  s_impl->sp.Init(impl_->weights.config, s_impl->kv.capacity(), impl_->pool->NumWorkers());
   return std::unique_ptr<Session>(new Session(std::move(s_impl)));
 }
 
@@ -207,6 +213,9 @@ std::vector<int32_t> Session::GenerateTokens(
   const auto t_prefill_start = Clock::now();
 
   // 1. Batched Prefill (up to 128-token L1-tiled 2D GEMM chunks, computing logits only on the final prompt token)
+  if (n_prompt <= 0 || !impl_->EnsureCapacity(n_prompt)) {
+    return generated;
+  }
   ForwardPrefill(eng.weights, impl_->kv, impl_->sp, *eng.pool, prompt_tokens.data(), n_prompt);
   const auto t_prefill_end = Clock::now();
 
@@ -245,10 +254,12 @@ std::vector<int32_t> Session::GenerateTokens(
       }
     }
 
-    if (step + 1 < gen_opts.max_new_tokens && pos + 1 < max_ctx) {
-      ForwardToken(eng.weights, impl_->kv, impl_->sp, *eng.pool, next_id, pos, true);
-      ++pos;
+    if (step + 1 >= gen_opts.max_new_tokens || pos + 1 >= max_ctx ||
+        !impl_->EnsureCapacity(pos + 1)) {
+      break;
     }
+    ForwardToken(eng.weights, impl_->kv, impl_->sp, *eng.pool, next_id, pos, true);
+    ++pos;
   }
   if (stream_cb && !stopped_by_cb && !utf8_pending.empty()) {
     stream_cb(utf8_pending);

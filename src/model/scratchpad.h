@@ -22,17 +22,25 @@ struct Scratchpad {
   hwy::AlignedFreeUniquePtr<float[]> v;         // [kPrefillBatch * num_kv_heads * head_dim]
   hwy::AlignedFreeUniquePtr<float[]> hb;        // [kPrefillBatch * intermediate_size]
   hwy::AlignedFreeUniquePtr<float[]> hb2;       // [kPrefillBatch * intermediate_size]
-  hwy::AlignedFreeUniquePtr<float[]> att;       // [num_workers * max_seq_len] (thread-local in L1/L2)
+  hwy::AlignedFreeUniquePtr<float[]> att;       // [att_slots * 4 * att_capacity]
   hwy::AlignedFreeUniquePtr<float[]> logits;    // [vocab_size]
   hwy::AlignedFreeUniquePtr<float[]> rope_cos;  // [kPrefillBatch * (head_dim / 2)]
   hwy::AlignedFreeUniquePtr<float[]> rope_sin;  // [kPrefillBatch * (head_dim / 2)]
   hwy::AlignedFreeUniquePtr<uint8_t[]> q_buf;   // [kPrefillBatch * q_stride] (packed block-major for prefill)
   size_t q_stride = 0;
   size_t att_slots = 1;
+  int att_capacity = 0;
 
-  void Init(const ModelConfig& cfg, int max_seq_len, size_t num_workers = 1) {
+  void EnsureAttCapacity(int required_len) {
+    if (required_len <= att_capacity) return;
+    att = hwy::AllocateAligned<float>(att_slots * 4 * static_cast<size_t>(required_len));
+    att_capacity = required_len;
+  }
+
+  void Init(const ModelConfig& cfg, int initial_seq_len, size_t num_workers = 1) {
     constexpr size_t B = static_cast<size_t>(kPrefillBatch);
     att_slots = std::max<size_t>(1, num_workers);
+    att_capacity = 0;
     x = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.hidden_size));
     xb = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.hidden_size));
     xb2 = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.hidden_size));
@@ -41,7 +49,7 @@ struct Scratchpad {
     v = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.kv_dim()));
     hb = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.intermediate_size));
     hb2 = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.intermediate_size));
-    att = hwy::AllocateAligned<float>(att_slots * 4 * static_cast<size_t>(max_seq_len));
+    EnsureAttCapacity(initial_seq_len);
     logits = hwy::AllocateAligned<float>(static_cast<size_t>(cfg.vocab_size));
     rope_cos = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.head_dim / 2));
     rope_sin = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.head_dim / 2));

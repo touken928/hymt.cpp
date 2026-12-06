@@ -1281,7 +1281,8 @@ void PrintUsage(const char* prog) {
             << "  --host <ip>            Bind host address (default: 127.0.0.1)\n"
             << "  --port <N>             Listen port (default: 8080)\n"
             << "  -j, --threads <N>      CPU inference threads (default: auto)\n"
-            << "  --ctx <N>              Max context length per session (default: 4096)\n"
+            << "  --ctx <N>              Max context length per session (default: "
+            << hymt::EngineOptions{}.max_context << ")\n"
             << "  --slots <N>            Pre-allocated inference sessions (default: 1)\n"
             << "  --fp32-kv              Use FP32 KV cache instead of FP16\n";
 }

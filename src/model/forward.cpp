@@ -229,13 +229,13 @@ void ForwardToken(const ModelWeights& model,
     kv.Store(l, pos, k, v);
 
     // 2e. Multi-head Grouped-Query Attention (parallelized across query heads, single-dispatch kernel)
-    const int max_seq = kv.max_seq_len();
+    const int att_stride = sp.att_capacity;
     const bool fp16_kv = kv.use_fp16();
     pool.Run(0, static_cast<uint64_t>(num_heads), [&](uint64_t h_u64, size_t tid) {
       const int h = static_cast<int>(h_u64);
       const int kvh = h / kv_group;
       const float* qh = q + static_cast<size_t>(h) * head_dim;
-      float* att = att_all + tid * static_cast<size_t>(max_seq);
+      float* att = att_all + tid * static_cast<size_t>(att_stride);
       float* out_h = xb + static_cast<size_t>(h) * head_dim;
 
       if (fp16_kv) {
@@ -525,7 +525,7 @@ void ForwardBatchChunk(const ModelWeights& model,
     });
 
     // 2e. Causal GQA Attention: fuse 4 query heads per KV head when kv_group == 4 (4x fewer K/V loads & FP16 conversions!)
-    const int max_seq = kv.max_seq_len();
+    const int att_stride = sp.att_capacity;
     const bool fp16_kv = kv.use_fp16();
     if (kv_group == 4 && batch >= 4) {
       pool.Run(0, static_cast<uint64_t>(batch * num_kv_heads), [&](uint64_t idx, size_t tid) {
@@ -534,7 +534,7 @@ void ForwardBatchChunk(const ModelWeights& model,
         const int h0 = kvh * 4;
         const int seq_len = pos0 + t + 1;
         const float* q4 = q + (static_cast<size_t>(t) * num_heads + h0) * head_dim;
-        float* att4 = att_all + tid * static_cast<size_t>(4) * max_seq;
+        float* att4 = att_all + tid * static_cast<size_t>(4) * att_stride;
         float* out4 = xb + (static_cast<size_t>(t) * num_heads + h0) * head_dim;
 
         if (fp16_kv) {
@@ -552,7 +552,7 @@ void ForwardBatchChunk(const ModelWeights& model,
         const int kvh = h / kv_group;
         const int seq_len = pos0 + t + 1;
         const float* qh = q + (static_cast<size_t>(t) * num_heads + h) * head_dim;
-        float* att = att_all + tid * static_cast<size_t>(4) * max_seq;
+        float* att = att_all + tid * static_cast<size_t>(4) * att_stride;
         float* out_h = xb + (static_cast<size_t>(t) * num_heads + h) * head_dim;
 
         if (fp16_kv) {

@@ -260,9 +260,9 @@ NB_MODULE(_hymt, m) {
           },
           nb::arg("gguf_path"),
           nb::kw_only(),
-          nb::arg("num_threads") = 0,
-          nb::arg("max_context") = 4096,
-          nb::arg("use_fp16_kv") = true)
+          nb::arg("num_threads") = hymt::EngineOptions{}.num_threads,
+          nb::arg("max_context") = hymt::EngineOptions{}.max_context,
+          nb::arg("use_fp16_kv") = hymt::EngineOptions{}.use_fp16_kv)
       .def(
           "create_session",
           &hymt::Engine::CreateSession,

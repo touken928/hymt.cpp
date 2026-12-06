@@ -11,7 +11,7 @@ namespace hymt {
 
 struct EngineOptions {
   int num_threads = 0;       // 0 = auto-detect physical/logical cores
-  int max_context = 4096;    // Max KV cache sequence length per session
+  int max_context = 32768;   // Max KV cache sequence length per session (grows on demand from 4096)
   bool use_fp16_kv = true;   // Store KV cache in F16 (halves memory bandwidth)
 };
 
