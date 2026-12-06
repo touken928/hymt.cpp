@@ -1283,8 +1283,7 @@ void PrintUsage(const char* prog) {
             << "  -j, --threads <N>      CPU inference threads (default: auto)\n"
             << "  --ctx <N>              Max context length per session (default: "
             << hymt::EngineOptions{}.max_context << ")\n"
-            << "  --slots <N>            Pre-allocated inference sessions (default: 1)\n"
-            << "  --fp32-kv              Use FP32 KV cache instead of FP16\n";
+            << "  --slots <N>            Pre-allocated inference sessions (default: 1)\n";
 }
 
 std::string ExtractModelId(const std::string& path) {
@@ -1342,7 +1341,6 @@ int main(int argc, char** argv) {
     else if (arg == "-j" || arg == "--threads") eng_opts.num_threads = std::atoi(need_val("-j").c_str());
     else if (arg == "--ctx") eng_opts.max_context = std::atoi(need_val("--ctx").c_str());
     else if (arg == "--slots") slots = std::atoi(need_val("--slots").c_str());
-    else if (arg == "--fp32-kv") eng_opts.use_fp16_kv = false;
     else if (arg == "-h" || arg == "--help") { PrintUsage(args[0].c_str()); return 0; }
     else {
       std::cerr << "Unknown argument: " << arg << "\n";

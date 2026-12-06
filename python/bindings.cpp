@@ -100,8 +100,7 @@ NB_MODULE(_hymt, m) {
   nb::class_<hymt::EngineOptions>(m, "EngineOptions")
       .def(nb::init<>())
       .def_rw("num_threads", &hymt::EngineOptions::num_threads)
-      .def_rw("max_context", &hymt::EngineOptions::max_context)
-      .def_rw("use_fp16_kv", &hymt::EngineOptions::use_fp16_kv);
+      .def_rw("max_context", &hymt::EngineOptions::max_context);
 
   nb::class_<hymt::GenerateOptions>(m, "GenerateOptions")
       .def(nb::init<>())
@@ -241,12 +240,10 @@ NB_MODULE(_hymt, m) {
           "load",
           [](const std::string& gguf_path,
              int num_threads,
-             int max_context,
-             bool use_fp16_kv) -> std::unique_ptr<hymt::Engine> {
+             int max_context) -> std::unique_ptr<hymt::Engine> {
             hymt::EngineOptions opts;
             opts.num_threads = num_threads;
             opts.max_context = max_context;
-            opts.use_fp16_kv = use_fp16_kv;
             std::string err;
             std::unique_ptr<hymt::Engine> engine;
             {
@@ -261,8 +258,7 @@ NB_MODULE(_hymt, m) {
           nb::arg("gguf_path"),
           nb::kw_only(),
           nb::arg("num_threads") = hymt::EngineOptions{}.num_threads,
-          nb::arg("max_context") = hymt::EngineOptions{}.max_context,
-          nb::arg("use_fp16_kv") = hymt::EngineOptions{}.use_fp16_kv)
+          nb::arg("max_context") = hymt::EngineOptions{}.max_context)
       .def(
           "create_session",
           &hymt::Engine::CreateSession,

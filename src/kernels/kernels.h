@@ -23,19 +23,15 @@ void VecAdd(float* dst, const float* src, int n);
 float DotF32(const float* a, const float* b, int n);
 void AxpyF32(float* y, float a, const float* x, int n);
 float DotF32F16(const float* a, const uint16_t* b, int n);
-void AxpyF32F16(float* y, float a, const uint16_t* x, int n);
-void ConvertF32ToF16(uint16_t* dst, const float* src, int n);
+float QuantizeF32ToQ8(int8_t* dst, const float* src, int n);
 
-// Single-dispatch fused attention head kernels (eliminates per-step HWY dispatch overhead)
-void AttentionHeadF16(const float* q, const uint16_t* k_base, const uint16_t* v_base,
-                      int seq_len, int head_dim, float scale, float* att_buf, float* out);
-void AttentionHeadF32(const float* q, const float* k_base, const float* v_base,
-                      int seq_len, int head_dim, float scale, float* att_buf, float* out);
-// 4-head GQA fused attention: shares K/V loads & FP16->FP32 conversions across 4 query heads!
-void AttentionGqa4F16(const float* q4, const uint16_t* k_base, const uint16_t* v_base,
-                      int seq_len, int head_dim, float scale, float* att_buf4, float* out4);
-void AttentionGqa4F32(const float* q4, const float* k_base, const float* v_base,
-                      int seq_len, int head_dim, float scale, float* att_buf4, float* out4);
+// Single-dispatch fused Q8_0 attention kernels (INT8 Q*K^T dot product + register-blocked P*V)
+void AttentionHeadQ8(const float* q, const int8_t* k_base, const float* k_scales,
+                     const int8_t* v_base, const float* v_scales,
+                     int seq_len, int head_dim, float scale, float* att_buf, float* out);
+void AttentionGqa4Q8(const float* q4, const int8_t* k_base, const float* k_scales,
+                     const int8_t* v_base, const float* v_scales,
+                     int seq_len, int head_dim, float scale, float* att_buf4, float* out4);
 
 // Online activation quantization & row dequantization
 size_t QuantizedInputBytes(GgmlType weight_type, int cols);

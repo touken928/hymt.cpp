@@ -228,24 +228,34 @@ void ForwardToken(const ModelWeights& model,
     // 2d. Write K, V to cache
     kv.Store(l, pos, k, v);
 
-    // 2e. Multi-head Grouped-Query Attention (parallelized across query heads, single-dispatch kernel)
+    // 2e. Multi-head Grouped-Query Attention (single-dispatch Q8_0 kernel)
+    // For longer contexts with 4x GQA, fuse 4 query heads per KV head (4x fewer K/V cache loads).
     const int att_stride = sp.att_capacity;
-    const bool fp16_kv = kv.use_fp16();
-    pool.Run(0, static_cast<uint64_t>(num_heads), [&](uint64_t h_u64, size_t tid) {
-      const int h = static_cast<int>(h_u64);
-      const int kvh = h / kv_group;
-      const float* qh = q + static_cast<size_t>(h) * head_dim;
-      float* att = att_all + tid * static_cast<size_t>(att_stride);
-      float* out_h = xb + static_cast<size_t>(h) * head_dim;
+    if (kv_group == 4 && seq_len >= 256) {
+      pool.Run(0, static_cast<uint64_t>(num_kv_heads), [&](uint64_t kvh_u64, size_t tid) {
+        const int kvh = static_cast<int>(kvh_u64);
+        const int h0 = kvh * 4;
+        const float* q4 = q + static_cast<size_t>(h0) * head_dim;
+        float* att4 = att_all + tid * static_cast<size_t>(4) * att_stride;
+        float* out4 = xb + static_cast<size_t>(h0) * head_dim;
 
-      if (fp16_kv) {
-        kernels::AttentionHeadF16(qh, kv.KeyPtrF16(l, kvh, 0), kv.ValPtrF16(l, kvh, 0),
-                                  seq_len, head_dim, inv_sqrt_hd, att, out_h);
-      } else {
-        kernels::AttentionHeadF32(qh, kv.KeyPtrF32(l, kvh, 0), kv.ValPtrF32(l, kvh, 0),
-                                  seq_len, head_dim, inv_sqrt_hd, att, out_h);
-      }
-    });
+        kernels::AttentionGqa4Q8(q4, kv.KeyPtr(l, kvh, 0), kv.KeyScale(l, kvh, 0),
+                                 kv.ValPtr(l, kvh, 0), kv.ValScale(l, kvh, 0),
+                                 seq_len, head_dim, inv_sqrt_hd, att4, out4);
+      });
+    } else {
+      pool.Run(0, static_cast<uint64_t>(num_heads), [&](uint64_t h_u64, size_t tid) {
+        const int h = static_cast<int>(h_u64);
+        const int kvh = h / kv_group;
+        const float* qh = q + static_cast<size_t>(h) * head_dim;
+        float* att = att_all + tid * static_cast<size_t>(att_stride);
+        float* out_h = xb + static_cast<size_t>(h) * head_dim;
+
+        kernels::AttentionHeadQ8(qh, kv.KeyPtr(l, kvh, 0), kv.KeyScale(l, kvh, 0),
+                                 kv.ValPtr(l, kvh, 0), kv.ValScale(l, kvh, 0),
+                                 seq_len, head_dim, inv_sqrt_hd, att, out_h);
+      });
+    }
 
     // 2f. Attention output projection + residual
     MatMulParallel(pool, lw.attn_output, xb, xb2, q_buf);
@@ -524,9 +534,8 @@ void ForwardBatchChunk(const ModelWeights& model,
       kv.Store(l, pos0 + t, kt, vt);
     });
 
-    // 2e. Causal GQA Attention: fuse 4 query heads per KV head when kv_group == 4 (4x fewer K/V loads & FP16 conversions!)
+    // 2e. Causal GQA Attention: fuse 4 query heads per KV head when kv_group == 4
     const int att_stride = sp.att_capacity;
-    const bool fp16_kv = kv.use_fp16();
     if (kv_group == 4 && batch >= 4) {
       pool.Run(0, static_cast<uint64_t>(batch * num_kv_heads), [&](uint64_t idx, size_t tid) {
         const int t = static_cast<int>(idx) / num_kv_heads;
@@ -537,13 +546,9 @@ void ForwardBatchChunk(const ModelWeights& model,
         float* att4 = att_all + tid * static_cast<size_t>(4) * att_stride;
         float* out4 = xb + (static_cast<size_t>(t) * num_heads + h0) * head_dim;
 
-        if (fp16_kv) {
-          kernels::AttentionGqa4F16(q4, kv.KeyPtrF16(l, kvh, 0), kv.ValPtrF16(l, kvh, 0),
-                                    seq_len, head_dim, inv_sqrt_hd, att4, out4);
-        } else {
-          kernels::AttentionGqa4F32(q4, kv.KeyPtrF32(l, kvh, 0), kv.ValPtrF32(l, kvh, 0),
-                                    seq_len, head_dim, inv_sqrt_hd, att4, out4);
-        }
+        kernels::AttentionGqa4Q8(q4, kv.KeyPtr(l, kvh, 0), kv.KeyScale(l, kvh, 0),
+                                 kv.ValPtr(l, kvh, 0), kv.ValScale(l, kvh, 0),
+                                 seq_len, head_dim, inv_sqrt_hd, att4, out4);
       });
     } else {
       pool.Run(0, static_cast<uint64_t>(batch * num_heads), [&](uint64_t idx, size_t tid) {
@@ -555,13 +560,9 @@ void ForwardBatchChunk(const ModelWeights& model,
         float* att = att_all + tid * static_cast<size_t>(4) * att_stride;
         float* out_h = xb + (static_cast<size_t>(t) * num_heads + h) * head_dim;
 
-        if (fp16_kv) {
-          kernels::AttentionHeadF16(qh, kv.KeyPtrF16(l, kvh, 0), kv.ValPtrF16(l, kvh, 0),
-                                    seq_len, head_dim, inv_sqrt_hd, att, out_h);
-        } else {
-          kernels::AttentionHeadF32(qh, kv.KeyPtrF32(l, kvh, 0), kv.ValPtrF32(l, kvh, 0),
-                                    seq_len, head_dim, inv_sqrt_hd, att, out_h);
-        }
+        kernels::AttentionHeadQ8(qh, kv.KeyPtr(l, kvh, 0), kv.KeyScale(l, kvh, 0),
+                                 kv.ValPtr(l, kvh, 0), kv.ValScale(l, kvh, 0),
+                                 seq_len, head_dim, inv_sqrt_hd, att, out_h);
       });
     }
 

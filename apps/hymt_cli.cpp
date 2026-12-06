@@ -29,8 +29,7 @@ void PrintUsage(const char* prog) {
             << "  --top-p <F>            Top-P nucleus sampling (default: 0.8)\n"
             << "  --rep-penalty <F>      Repetition penalty (default: 1.05)\n"
             << "  --ctx <N>              Max context length (default: "
-            << hymt::EngineOptions{}.max_context << ")\n"
-            << "  --fp32-kv              Use FP32 KV cache instead of FP16\n";
+            << hymt::EngineOptions{}.max_context << ")\n";
 }
 
 }  // namespace
@@ -86,7 +85,6 @@ int main(int argc, char** argv) {
     else if (arg == "--top-p") gen_opts.top_p = std::strtof(need_val("--top-p").c_str(), nullptr);
     else if (arg == "--rep-penalty") gen_opts.repetition_penalty = std::strtof(need_val("--rep-penalty").c_str(), nullptr);
     else if (arg == "--ctx") eng_opts.max_context = std::atoi(need_val("--ctx").c_str());
-    else if (arg == "--fp32-kv") eng_opts.use_fp16_kv = false;
     else if (arg == "-h" || arg == "--help") { PrintUsage(args[0].c_str()); return 0; }
     else {
       std::cerr << "Unknown argument: " << arg << "\n";

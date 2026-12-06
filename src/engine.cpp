@@ -155,7 +155,7 @@ std::unique_ptr<Session> Engine::CreateSession(int max_context) const {
   s_impl->engine = impl_.get();
   int ctx = max_context > 0 ? max_context : impl_->opts.max_context;
   ctx = std::clamp(ctx, 2, std::max(2, impl_->weights.config.max_position_embeddings));
-  s_impl->kv.Init(impl_->weights.config, ctx, impl_->opts.use_fp16_kv);
+  s_impl->kv.Init(impl_->weights.config, ctx);
   s_impl->sp.Init(impl_->weights.config, s_impl->kv.capacity(), impl_->pool->NumWorkers());
   return std::unique_ptr<Session>(new Session(std::move(s_impl)));
 }

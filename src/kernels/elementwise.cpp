@@ -9,6 +9,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <vector>
 
 HWY_BEFORE_NAMESPACE();
 namespace hymt {
@@ -16,6 +18,8 @@ namespace kernels {
 namespace HWY_NAMESPACE {
 
 namespace hn = hwy::HWY_NAMESPACE;
+
+#include "kernels/common/simd_helpers-inl.h"
 
 const char* TargetNameImpl() {
   return hwy::TargetName(HWY_TARGET);
@@ -183,23 +187,6 @@ float DotF32F16Impl(const float* a, const uint16_t* b, int n) {
   return sum;
 }
 
-void AxpyF32F16Impl(float* y, float a, const uint16_t* x, int n) {
-  const hn::ScalableTag<float> df;
-  const hn::Rebind<hwy::float16_t, decltype(df)> dh;
-  const size_t N = hn::Lanes(df);
-  const auto va = hn::Set(df, a);
-  int i = 0;
-  for (; i + static_cast<int>(N) <= n; i += static_cast<int>(N)) {
-    const auto vy = hn::LoadU(df, y + i);
-    const auto vx16 = hn::LoadU(dh, reinterpret_cast<const hwy::float16_t*>(x + i));
-    const auto vx = hn::PromoteTo(df, vx16);
-    hn::StoreU(hn::MulAdd(va, vx, vy), df, y + i);
-  }
-  for (; i < n; ++i) {
-    y[i] += a * Fp16ToFp32(x[i]);
-  }
-}
-
 void ApplyRopeNeoxPrecomputedImpl(float* vec, const float* cos_tbl, const float* sin_tbl, int head_dim) {
   const int half = head_dim / 2;
   const hn::ScalableTag<float> df;
@@ -223,181 +210,321 @@ void ApplyRopeNeoxPrecomputedImpl(float* vec, const float* cos_tbl, const float*
   }
 }
 
-void ConvertF32ToF16Impl(uint16_t* dst, const float* src, int n) {
+float QuantizeF32ToQ8Impl(int8_t* dst, const float* src, int n) {
   const hn::ScalableTag<float> df;
-  const hn::Rebind<hwy::float16_t, decltype(df)> dh;
+  const hn::Rebind<int8_t, decltype(df)> di8;
   const size_t N = hn::Lanes(df);
+
+  auto vmax = hn::Zero(df);
   int i = 0;
   for (; i + static_cast<int>(N) <= n; i += static_cast<int>(N)) {
-    const auto vx = hn::LoadU(df, src + i);
-    const auto vh = hn::DemoteTo(dh, vx);
-    hn::StoreU(vh, dh, reinterpret_cast<hwy::float16_t*>(dst + i));
+    vmax = hn::Max(vmax, hn::Abs(hn::LoadU(df, src + i)));
+  }
+  float max_abs = hn::ReduceMax(df, vmax);
+  for (; i < n; ++i) {
+    const float a = std::fabs(src[i]);
+    if (a > max_abs) max_abs = a;
+  }
+
+  if (max_abs == 0.0f) {
+    std::memset(dst, 0, static_cast<size_t>(n));
+    return 0.0f;
+  }
+
+  const float scale = max_abs / 127.0f;
+  const float inv_scale = 127.0f / max_abs;
+  const auto vinv = hn::Set(df, inv_scale);
+  i = 0;
+  for (; i + static_cast<int>(N) <= n; i += static_cast<int>(N)) {
+    const auto q32 = hn::NearestInt(hn::Mul(hn::LoadU(df, src + i), vinv));
+    hn::StoreU(hn::DemoteTo(di8, q32), di8, dst + i);
   }
   for (; i < n; ++i) {
-    dst[i] = Fp32ToFp16(src[i]);
+    int v = static_cast<int>(std::lrintf(src[i] * inv_scale));
+    if (v > 127) v = 127;
+    if (v < -127) v = -127;
+    dst[i] = static_cast<int8_t>(v);
   }
+  return scale;
 }
 
-void AttentionHeadF16Impl(const float* q, const uint16_t* k_base, const uint16_t* v_base,
-                          int seq_len, int head_dim, float scale, float* att_buf, float* out) {
-  const hn::ScalableTag<float> df;
-  const hn::Rebind<hwy::float16_t, decltype(df)> dh;
-  const size_t N = hn::Lanes(df);
-  const int step2 = static_cast<int>(N * 2);
+// Signed int8 x int8 -> int32 dot product:
+// - ARM / SVE: native single-instruction sdot (SumOfMulQuadAccumulate)
+// - x86: widening int16 -> int32 (ReorderWidenMulAccumulate / vpmaddwd)
+HWY_INLINE int32_t DotI8I8(const int8_t* a, const int8_t* b, int n) {
+#if HWY_TARGET != HWY_SCALAR
+#if !HWY_ARCH_X86
+  const hn::ScalableTag<int32_t> d32;
+  const hn::Repartition<int8_t, decltype(d32)> di8;
+  const size_t N8 = hn::Lanes(di8);
+  auto acc0 = hn::Zero(d32);
+  auto acc1 = hn::Zero(d32);
+  int i = 0;
+  for (; i + static_cast<int>(N8 * 2) <= n; i += static_cast<int>(N8 * 2)) {
+    acc0 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, a + i), hn::LoadU(di8, b + i), acc0);
+    acc1 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, a + i + N8),
+                                      hn::LoadU(di8, b + i + N8), acc1);
+  }
+  for (; i + static_cast<int>(N8) <= n; i += static_cast<int>(N8)) {
+    acc0 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, a + i), hn::LoadU(di8, b + i), acc0);
+  }
+  int32_t sum = hn::ReduceSum(d32, hn::Add(acc0, acc1));
+#else
+  const hn::ScalableTag<int32_t> d32;
+  const hn::Repartition<int16_t, decltype(d32)> d16;
+  const hn::Rebind<int8_t, decltype(d16)> di8;
+  const size_t N16 = hn::Lanes(d16);
+  auto acc0 = hn::Zero(d32);
+  auto acc1 = hn::Zero(d32);
+  int i = 0;
+  for (; i + static_cast<int>(N16) <= n; i += static_cast<int>(N16)) {
+    const auto va = hn::PromoteTo(d16, hn::LoadU(di8, a + i));
+    const auto vb = hn::PromoteTo(d16, hn::LoadU(di8, b + i));
+    acc0 = hn::ReorderWidenMulAccumulate(d32, va, vb, acc0, acc1);
+  }
+  int32_t sum = hn::ReduceSum(d32, hn::Add(acc0, acc1));
+#endif
+  for (; i < n; ++i) {
+    sum += static_cast<int32_t>(a[i]) * static_cast<int32_t>(b[i]);
+  }
+  return sum;
+#else
+  int32_t sum = 0;
+  for (int i = 0; i < n; ++i) {
+    sum += static_cast<int32_t>(a[i]) * static_cast<int32_t>(b[i]);
+  }
+  return sum;
+#endif
+}
 
-  // 1. Q * K^T (2x unrolled FMA accumulators, zero per-token dispatch overhead)
-  for (int s = 0; s < seq_len; ++s) {
-    const auto* ks = reinterpret_cast<const hwy::float16_t*>(
-        k_base + static_cast<size_t>(s) * head_dim);
-    auto vsum0 = hn::Zero(df);
-    auto vsum1 = hn::Zero(df);
-    int i = 0;
-    for (; i + step2 <= head_dim; i += step2) {
-      vsum0 = hn::MulAdd(hn::LoadU(df, q + i), hn::PromoteTo(df, hn::LoadU(dh, ks + i)), vsum0);
-      vsum1 = hn::MulAdd(hn::LoadU(df, q + i + N),
-                         hn::PromoteTo(df, hn::LoadU(dh, ks + i + N)), vsum1);
-    }
-    for (; i + static_cast<int>(N) <= head_dim; i += static_cast<int>(N)) {
-      vsum0 = hn::MulAdd(hn::LoadU(df, q + i), hn::PromoteTo(df, hn::LoadU(dh, ks + i)), vsum0);
-    }
-    float sum = hn::ReduceSum(df, hn::Add(vsum0, vsum1));
-    for (; i < head_dim; ++i) {
-      sum += q[i] * Fp16ToFp32(k_base[static_cast<size_t>(s) * head_dim + i]);
-    }
-    att_buf[s] = sum * scale;
+// 4-way horizontal sum of 4 int32 vectors -> 4 scalar int32 results.
+template <class D32, class V32>
+HWY_INLINE void Reduce4I32(D32 d32, V32 s0, V32 s1, V32 s2, V32 s3,
+                           int32_t& r0, int32_t& r1, int32_t& r2, int32_t& r3) {
+#if HWY_TARGET != HWY_SCALAR
+  const size_t L = hn::Lanes(d32);
+  if (L == 4) {
+    alignas(16) int32_t tmp[4];
+    hn::Store(Hsum4I32x4(d32, s0, s1, s2, s3), d32, tmp);
+    r0 = tmp[0]; r1 = tmp[1]; r2 = tmp[2]; r3 = tmp[3];
+    return;
+  }
+  if (L == 8) {
+    const hn::Half<D32> dh32;
+    alignas(16) int32_t tmp[4];
+    hn::Store(Hsum4I32x8(d32, s0, s1, s2, s3), dh32, tmp);
+    r0 = tmp[0]; r1 = tmp[1]; r2 = tmp[2]; r3 = tmp[3];
+    return;
+  }
+#endif
+  r0 = hn::ReduceSum(d32, s0);
+  r1 = hn::ReduceSum(d32, s1);
+  r2 = hn::ReduceSum(d32, s2);
+  r3 = hn::ReduceSum(d32, s3);
+}
+
+// 4-vector simultaneous int8 x int8 dot product: shares one common vector `shared`
+// against 4 vectors `v0..v3` (used both for 4 K tokens vs 1 Q, and 4 Q heads vs 1 K).
+HWY_INLINE void Dot1x4I8I8(const int8_t* shared,
+                           const int8_t* v0, const int8_t* v1, const int8_t* v2, const int8_t* v3,
+                           int n, int32_t& r0, int32_t& r1, int32_t& r2, int32_t& r3) {
+#if HWY_TARGET != HWY_SCALAR
+#if !HWY_ARCH_X86
+  const hn::ScalableTag<int32_t> d32;
+  const hn::Repartition<int8_t, decltype(d32)> di8;
+  const size_t N8 = hn::Lanes(di8);
+  auto s0 = hn::Zero(d32), s1 = hn::Zero(d32), s2 = hn::Zero(d32), s3 = hn::Zero(d32);
+  int i = 0;
+  for (; i + static_cast<int>(N8) <= n; i += static_cast<int>(N8)) {
+    const auto vs = hn::LoadU(di8, shared + i);
+    s0 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, v0 + i), vs, s0);
+    s1 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, v1 + i), vs, s1);
+    s2 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, v2 + i), vs, s2);
+    s3 = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, v3 + i), vs, s3);
+  }
+  Reduce4I32(d32, s0, s1, s2, s3, r0, r1, r2, r3);
+#else
+  const hn::ScalableTag<int32_t> d32;
+  const hn::Repartition<int16_t, decltype(d32)> d16;
+  const hn::Rebind<int8_t, decltype(d16)> di8;
+  const size_t N16 = hn::Lanes(d16);
+  auto s0a = hn::Zero(d32), s0b = hn::Zero(d32);
+  auto s1a = hn::Zero(d32), s1b = hn::Zero(d32);
+  auto s2a = hn::Zero(d32), s2b = hn::Zero(d32);
+  auto s3a = hn::Zero(d32), s3b = hn::Zero(d32);
+  int i = 0;
+  for (; i + static_cast<int>(N16) <= n; i += static_cast<int>(N16)) {
+    const auto vs = hn::PromoteTo(d16, hn::LoadU(di8, shared + i));
+    s0a = hn::ReorderWidenMulAccumulate(d32, hn::PromoteTo(d16, hn::LoadU(di8, v0 + i)), vs, s0a, s0b);
+    s1a = hn::ReorderWidenMulAccumulate(d32, hn::PromoteTo(d16, hn::LoadU(di8, v1 + i)), vs, s1a, s1b);
+    s2a = hn::ReorderWidenMulAccumulate(d32, hn::PromoteTo(d16, hn::LoadU(di8, v2 + i)), vs, s2a, s2b);
+    s3a = hn::ReorderWidenMulAccumulate(d32, hn::PromoteTo(d16, hn::LoadU(di8, v3 + i)), vs, s3a, s3b);
+  }
+  Reduce4I32(d32, hn::Add(s0a, s0b), hn::Add(s1a, s1b), hn::Add(s2a, s2b), hn::Add(s3a, s3b),
+             r0, r1, r2, r3);
+#endif
+  for (; i < n; ++i) {
+    const int32_t sv = static_cast<int32_t>(shared[i]);
+    r0 += static_cast<int32_t>(v0[i]) * sv;
+    r1 += static_cast<int32_t>(v1[i]) * sv;
+    r2 += static_cast<int32_t>(v2[i]) * sv;
+    r3 += static_cast<int32_t>(v3[i]) * sv;
+  }
+#else
+  r0 = r1 = r2 = r3 = 0;
+  for (int i = 0; i < n; ++i) {
+    const int32_t sv = static_cast<int32_t>(shared[i]);
+    r0 += static_cast<int32_t>(v0[i]) * sv;
+    r1 += static_cast<int32_t>(v1[i]) * sv;
+    r2 += static_cast<int32_t>(v2[i]) * sv;
+    r3 += static_cast<int32_t>(v3[i]) * sv;
+  }
+#endif
+}
+
+void AttentionHeadQ8Impl(const float* q, const int8_t* k_base, const float* k_scales,
+                         const int8_t* v_base, const float* v_scales,
+                         int seq_len, int head_dim, float scale, float* att_buf, float* out) {
+  const hn::ScalableTag<float> df;
+  const hn::Rebind<int32_t, decltype(df)> di32;
+  const hn::Rebind<int8_t, decltype(df)> di8;
+  const size_t N = hn::Lanes(df);
+
+  // 1. Quantize Q once to int8; process 4 K tokens per step to reuse Q loads & batch reductions.
+  alignas(64) int8_t q_stack[256];
+  std::vector<int8_t> q_heap;
+  int8_t* q_q8 = q_stack;
+  if (head_dim > 256) {
+    q_heap.resize(static_cast<size_t>(head_dim));
+    q_q8 = q_heap.data();
+  }
+  const float q_scale = QuantizeF32ToQ8Impl(q_q8, q, head_dim) * scale;
+
+  int s = 0;
+  for (; s + 4 <= seq_len; s += 4) {
+    const int8_t* k0 = k_base + static_cast<size_t>(s) * head_dim;
+    int32_t r0, r1, r2, r3;
+    Dot1x4I8I8(q_q8, k0, k0 + head_dim, k0 + 2 * head_dim, k0 + 3 * head_dim,
+               head_dim, r0, r1, r2, r3);
+    att_buf[s + 0] = static_cast<float>(r0) * (q_scale * k_scales[s + 0]);
+    att_buf[s + 1] = static_cast<float>(r1) * (q_scale * k_scales[s + 1]);
+    att_buf[s + 2] = static_cast<float>(r2) * (q_scale * k_scales[s + 2]);
+    att_buf[s + 3] = static_cast<float>(r3) * (q_scale * k_scales[s + 3]);
+  }
+  for (; s < seq_len; ++s) {
+    const int8_t* ks = k_base + static_cast<size_t>(s) * head_dim;
+    att_buf[s] = static_cast<float>(DotI8I8(q_q8, ks, head_dim)) * (q_scale * k_scales[s]);
   }
 
-  // 2. Softmax in-place
+  // 2. Softmax + fold V scales once before P * V.
   SoftmaxImpl(att_buf, seq_len);
+  for (int t = 0; t < seq_len; ++t) {
+    att_buf[t] *= v_scales[t];
+  }
 
-  // 3. Weighted sum of V (zero-init out, then 2x unrolled FMA accumulation)
-  for (int i = 0; i < head_dim; ++i) out[i] = 0.0f;
-  for (int s = 0; s < seq_len; ++s) {
-    const float w = att_buf[s];
-    const auto vw = hn::Set(df, w);
-    const auto* vs = reinterpret_cast<const hwy::float16_t*>(
-        v_base + static_cast<size_t>(s) * head_dim);
-    int i = 0;
-    for (; i + step2 <= head_dim; i += step2) {
-      const auto y0 = hn::LoadU(df, out + i);
-      const auto y1 = hn::LoadU(df, out + i + N);
-      hn::StoreU(hn::MulAdd(vw, hn::PromoteTo(df, hn::LoadU(dh, vs + i)), y0), df, out + i);
-      hn::StoreU(hn::MulAdd(vw, hn::PromoteTo(df, hn::LoadU(dh, vs + i + N)), y1), df,
-                 out + i + N);
+  // 3. Register-blocked P * V with full-width int8 loads (16 B on NEON, 32 B on AVX2):
+  // zero `out` loads/stores inside the `s` loop, 4x fewer V loads & half the widening ops.
+  const hn::Repartition<int16_t, decltype(df)> d16_full;
+  const hn::Repartition<int8_t, decltype(df)> d8_full;
+  const size_t N8 = hn::Lanes(d8_full);  // 4 * N
+  int i = 0;
+  for (; i + static_cast<int>(N8) <= head_dim; i += static_cast<int>(N8)) {
+    auto y0 = hn::Zero(df), y1 = hn::Zero(df), y2 = hn::Zero(df), y3 = hn::Zero(df);
+    for (int t = 0; t < seq_len; ++t) {
+      const auto vw = hn::Set(df, att_buf[t]);
+      const auto v8 = hn::LoadU(d8_full, v_base + static_cast<size_t>(t) * head_dim + i);
+      const auto v16_lo = hn::PromoteLowerTo(d16_full, v8);
+      const auto v16_hi = hn::PromoteUpperTo(d16_full, v8);
+      y0 = hn::MulAdd(vw, hn::ConvertTo(df, hn::PromoteLowerTo(di32, v16_lo)), y0);
+      y1 = hn::MulAdd(vw, hn::ConvertTo(df, hn::PromoteUpperTo(di32, v16_lo)), y1);
+      y2 = hn::MulAdd(vw, hn::ConvertTo(df, hn::PromoteLowerTo(di32, v16_hi)), y2);
+      y3 = hn::MulAdd(vw, hn::ConvertTo(df, hn::PromoteUpperTo(di32, v16_hi)), y3);
     }
-    for (; i + static_cast<int>(N) <= head_dim; i += static_cast<int>(N)) {
-      const auto y0 = hn::LoadU(df, out + i);
-      hn::StoreU(hn::MulAdd(vw, hn::PromoteTo(df, hn::LoadU(dh, vs + i)), y0), df, out + i);
+    hn::StoreU(y0, df, out + i);
+    hn::StoreU(y1, df, out + i + N);
+    hn::StoreU(y2, df, out + i + N * 2);
+    hn::StoreU(y3, df, out + i + N * 3);
+  }
+  for (; i + static_cast<int>(N) <= head_dim; i += static_cast<int>(N)) {
+    auto y0 = hn::Zero(df);
+    for (int t = 0; t < seq_len; ++t) {
+      const auto vw = hn::Set(df, att_buf[t]);
+      const auto vf = hn::ConvertTo(
+          df, hn::PromoteTo(di32, hn::LoadU(di8, v_base + static_cast<size_t>(t) * head_dim + i)));
+      y0 = hn::MulAdd(vw, vf, y0);
     }
-    for (; i < head_dim; ++i) {
-      out[i] += w * Fp16ToFp32(v_base[static_cast<size_t>(s) * head_dim + i]);
+    hn::StoreU(y0, df, out + i);
+  }
+  for (; i < head_dim; ++i) {
+    float r = 0.0f;
+    for (int t = 0; t < seq_len; ++t) {
+      r += att_buf[t] * static_cast<float>(v_base[static_cast<size_t>(t) * head_dim + i]);
     }
+    out[i] = r;
   }
 }
 
-void AttentionHeadF32Impl(const float* q, const float* k_base, const float* v_base,
-                          int seq_len, int head_dim, float scale, float* att_buf, float* out) {
+void AttentionGqa4Q8Impl(const float* q4, const int8_t* k_base, const float* k_scales,
+                         const int8_t* v_base, const float* v_scales,
+                         int seq_len, int head_dim, float scale, float* att_buf4, float* out4) {
   const hn::ScalableTag<float> df;
+  const hn::Rebind<int32_t, decltype(df)> di32;
+  const hn::Rebind<int8_t, decltype(df)> di8;
   const size_t N = hn::Lanes(df);
-  const int step2 = static_cast<int>(N * 2);
-
-  for (int s = 0; s < seq_len; ++s) {
-    const float* ks = k_base + static_cast<size_t>(s) * head_dim;
-    auto vsum0 = hn::Zero(df);
-    auto vsum1 = hn::Zero(df);
-    int i = 0;
-    for (; i + step2 <= head_dim; i += step2) {
-      vsum0 = hn::MulAdd(hn::LoadU(df, q + i), hn::LoadU(df, ks + i), vsum0);
-      vsum1 = hn::MulAdd(hn::LoadU(df, q + i + N), hn::LoadU(df, ks + i + N), vsum1);
-    }
-    for (; i + static_cast<int>(N) <= head_dim; i += static_cast<int>(N)) {
-      vsum0 = hn::MulAdd(hn::LoadU(df, q + i), hn::LoadU(df, ks + i), vsum0);
-    }
-    float sum = hn::ReduceSum(df, hn::Add(vsum0, vsum1));
-    for (; i < head_dim; ++i) {
-      sum += q[i] * ks[i];
-    }
-    att_buf[s] = sum * scale;
-  }
-
-  SoftmaxImpl(att_buf, seq_len);
-
-  for (int i = 0; i < head_dim; ++i) out[i] = 0.0f;
-  for (int s = 0; s < seq_len; ++s) {
-    const float w = att_buf[s];
-    const auto vw = hn::Set(df, w);
-    const float* vs = v_base + static_cast<size_t>(s) * head_dim;
-    int i = 0;
-    for (; i + step2 <= head_dim; i += step2) {
-      hn::StoreU(hn::MulAdd(vw, hn::LoadU(df, vs + i), hn::LoadU(df, out + i)), df, out + i);
-      hn::StoreU(hn::MulAdd(vw, hn::LoadU(df, vs + i + N), hn::LoadU(df, out + i + N)), df,
-                 out + i + N);
-    }
-    for (; i + static_cast<int>(N) <= head_dim; i += static_cast<int>(N)) {
-      hn::StoreU(hn::MulAdd(vw, hn::LoadU(df, vs + i), hn::LoadU(df, out + i)), df, out + i);
-    }
-    for (; i < head_dim; ++i) {
-      out[i] += w * vs[i];
-    }
-  }
-}
-
-void AttentionGqa4F16Impl(const float* q4, const uint16_t* k_base, const uint16_t* v_base,
-                          int seq_len, int head_dim, float scale, float* att_buf4, float* out4) {
-  const hn::ScalableTag<float> df;
-  const hn::Rebind<hwy::float16_t, decltype(df)> dh;
-  const size_t N = hn::Lanes(df);
-  const float* q0 = q4 + 0 * head_dim;
-  const float* q1 = q4 + 1 * head_dim;
-  const float* q2 = q4 + 2 * head_dim;
-  const float* q3 = q4 + 3 * head_dim;
   float* a0 = att_buf4 + static_cast<size_t>(0) * seq_len;
   float* a1 = att_buf4 + static_cast<size_t>(1) * seq_len;
   float* a2 = att_buf4 + static_cast<size_t>(2) * seq_len;
   float* a3 = att_buf4 + static_cast<size_t>(3) * seq_len;
 
-  // 1. Q * K^T: load & convert each K[s] ONCE across all 4 query heads (4x fewer vcvtph2ps & K loads!)
+  // 1. Quantize all 4 query heads once to int8; share K[s] loads across 4x INT8 dot products.
+  alignas(64) int8_t q_stack[4 * 256];
+  std::vector<int8_t> q_heap;
+  int8_t* q_q8 = q_stack;
+  if (head_dim > 256) {
+    q_heap.resize(static_cast<size_t>(4) * head_dim);
+    q_q8 = q_heap.data();
+  }
+  int8_t* q0 = q_q8 + 0 * head_dim;
+  int8_t* q1 = q_q8 + 1 * head_dim;
+  int8_t* q2 = q_q8 + 2 * head_dim;
+  int8_t* q3 = q_q8 + 3 * head_dim;
+  const float qs0 = QuantizeF32ToQ8Impl(q0, q4 + 0 * head_dim, head_dim) * scale;
+  const float qs1 = QuantizeF32ToQ8Impl(q1, q4 + 1 * head_dim, head_dim) * scale;
+  const float qs2 = QuantizeF32ToQ8Impl(q2, q4 + 2 * head_dim, head_dim) * scale;
+  const float qs3 = QuantizeF32ToQ8Impl(q3, q4 + 3 * head_dim, head_dim) * scale;
+
   for (int s = 0; s < seq_len; ++s) {
-    const auto* ks = reinterpret_cast<const hwy::float16_t*>(
-        k_base + static_cast<size_t>(s) * head_dim);
-    auto s0 = hn::Zero(df), s1 = hn::Zero(df), s2 = hn::Zero(df), s3 = hn::Zero(df);
-    int i = 0;
-    for (; i + static_cast<int>(N) <= head_dim; i += static_cast<int>(N)) {
-      const auto vk = hn::PromoteTo(df, hn::LoadU(dh, ks + i));
-      s0 = hn::MulAdd(hn::LoadU(df, q0 + i), vk, s0);
-      s1 = hn::MulAdd(hn::LoadU(df, q1 + i), vk, s1);
-      s2 = hn::MulAdd(hn::LoadU(df, q2 + i), vk, s2);
-      s3 = hn::MulAdd(hn::LoadU(df, q3 + i), vk, s3);
-    }
-    float r0 = hn::ReduceSum(df, s0);
-    float r1 = hn::ReduceSum(df, s1);
-    float r2 = hn::ReduceSum(df, s2);
-    float r3 = hn::ReduceSum(df, s3);
-    for (; i < head_dim; ++i) {
-      const float kf = Fp16ToFp32(k_base[static_cast<size_t>(s) * head_dim + i]);
-      r0 += q0[i] * kf;
-      r1 += q1[i] * kf;
-      r2 += q2[i] * kf;
-      r3 += q3[i] * kf;
-    }
-    a0[s] = r0 * scale;
-    a1[s] = r1 * scale;
-    a2[s] = r2 * scale;
-    a3[s] = r3 * scale;
+    const int8_t* ks = k_base + static_cast<size_t>(s) * head_dim;
+    int32_t r0, r1, r2, r3;
+    Dot1x4I8I8(ks, q0, q1, q2, q3, head_dim, r0, r1, r2, r3);
+    const float ks_val = k_scales[s];
+    a0[s] = static_cast<float>(r0) * (qs0 * ks_val);
+    a1[s] = static_cast<float>(r1) * (qs1 * ks_val);
+    a2[s] = static_cast<float>(r2) * (qs2 * ks_val);
+    a3[s] = static_cast<float>(r3) * (qs3 * ks_val);
   }
 
-  // 2. Softmax each head's attention weights
+  // 2. Softmax + fold V scales once before L1-tiled P * V.
   SoftmaxImpl(a0, seq_len);
   SoftmaxImpl(a1, seq_len);
   SoftmaxImpl(a2, seq_len);
   SoftmaxImpl(a3, seq_len);
+  for (int s = 0; s < seq_len; ++s) {
+    const float vs = v_scales[s];
+    a0[s] *= vs;
+    a1[s] *= vs;
+    a2[s] *= vs;
+    a3[s] *= vs;
+  }
 
-  // 3. P * V: register-blocked over head_dim (2 SIMD vectors x 4 heads = 8 YMM regs) so out4 is
-  // NEVER loaded/stored inside the s loop, and V[s] is converted FP16->FP32 ONCE for all 4 heads!
+  // 3. Register-blocked P * V shared across all 4 query heads with paired int8->int16->float loads:
+  // zero `out4` loads/stores inside the `s` loop, half the V loads & widening ops.
   float* o0 = out4 + 0 * head_dim;
   float* o1 = out4 + 1 * head_dim;
   float* o2 = out4 + 2 * head_dim;
   float* o3 = out4 + 3 * head_dim;
+  const hn::Repartition<int16_t, decltype(df)> d16_full;
+  const hn::Rebind<int8_t, decltype(d16_full)> d8_half;  // 2 * N bytes
   const int step2 = static_cast<int>(N * 2);
   int i = 0;
   for (; i + step2 <= head_dim; i += step2) {
@@ -405,15 +532,15 @@ void AttentionGqa4F16Impl(const float* q4, const uint16_t* k_base, const uint16_
     auto y1a = hn::Zero(df), y1b = hn::Zero(df);
     auto y2a = hn::Zero(df), y2b = hn::Zero(df);
     auto y3a = hn::Zero(df), y3b = hn::Zero(df);
-    for (int s = 0; s < seq_len; ++s) {
-      const auto* vs = reinterpret_cast<const hwy::float16_t*>(
-          v_base + static_cast<size_t>(s) * head_dim + i);
-      const auto va = hn::PromoteTo(df, hn::LoadU(dh, vs));
-      const auto vb = hn::PromoteTo(df, hn::LoadU(dh, vs + N));
-      const auto w0 = hn::Set(df, a0[s]);
-      const auto w1 = hn::Set(df, a1[s]);
-      const auto w2 = hn::Set(df, a2[s]);
-      const auto w3 = hn::Set(df, a3[s]);
+    for (int t = 0; t < seq_len; ++t) {
+      const auto v16 = hn::PromoteTo(
+          d16_full, hn::LoadU(d8_half, v_base + static_cast<size_t>(t) * head_dim + i));
+      const auto va = hn::ConvertTo(df, hn::PromoteLowerTo(di32, v16));
+      const auto vb = hn::ConvertTo(df, hn::PromoteUpperTo(di32, v16));
+      const auto w0 = hn::Set(df, a0[t]);
+      const auto w1 = hn::Set(df, a1[t]);
+      const auto w2 = hn::Set(df, a2[t]);
+      const auto w3 = hn::Set(df, a3[t]);
       y0a = hn::MulAdd(w0, va, y0a); y0b = hn::MulAdd(w0, vb, y0b);
       y1a = hn::MulAdd(w1, va, y1a); y1b = hn::MulAdd(w1, vb, y1b);
       y2a = hn::MulAdd(w2, va, y2a); y2b = hn::MulAdd(w2, vb, y2b);
@@ -426,14 +553,13 @@ void AttentionGqa4F16Impl(const float* q4, const uint16_t* k_base, const uint16_
   }
   for (; i + static_cast<int>(N) <= head_dim; i += static_cast<int>(N)) {
     auto y0 = hn::Zero(df), y1 = hn::Zero(df), y2 = hn::Zero(df), y3 = hn::Zero(df);
-    for (int s = 0; s < seq_len; ++s) {
-      const auto* vs = reinterpret_cast<const hwy::float16_t*>(
-          v_base + static_cast<size_t>(s) * head_dim + i);
-      const auto vv = hn::PromoteTo(df, hn::LoadU(dh, vs));
-      y0 = hn::MulAdd(hn::Set(df, a0[s]), vv, y0);
-      y1 = hn::MulAdd(hn::Set(df, a1[s]), vv, y1);
-      y2 = hn::MulAdd(hn::Set(df, a2[s]), vv, y2);
-      y3 = hn::MulAdd(hn::Set(df, a3[s]), vv, y3);
+    for (int t = 0; t < seq_len; ++t) {
+      const auto vv = hn::ConvertTo(
+          df, hn::PromoteTo(di32, hn::LoadU(di8, v_base + static_cast<size_t>(t) * head_dim + i)));
+      y0 = hn::MulAdd(hn::Set(df, a0[t]), vv, y0);
+      y1 = hn::MulAdd(hn::Set(df, a1[t]), vv, y1);
+      y2 = hn::MulAdd(hn::Set(df, a2[t]), vv, y2);
+      y3 = hn::MulAdd(hn::Set(df, a3[t]), vv, y3);
     }
     hn::StoreU(y0, df, o0 + i);
     hn::StoreU(y1, df, o1 + i);
@@ -442,92 +568,14 @@ void AttentionGqa4F16Impl(const float* q4, const uint16_t* k_base, const uint16_
   }
   for (; i < head_dim; ++i) {
     float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
-    for (int s = 0; s < seq_len; ++s) {
-      const float vf = Fp16ToFp32(v_base[static_cast<size_t>(s) * head_dim + i]);
-      r0 += a0[s] * vf; r1 += a1[s] * vf; r2 += a2[s] * vf; r3 += a3[s] * vf;
+    for (int t = 0; t < seq_len; ++t) {
+      const float vf = static_cast<float>(v_base[static_cast<size_t>(t) * head_dim + i]);
+      r0 += a0[t] * vf; r1 += a1[t] * vf; r2 += a2[t] * vf; r3 += a3[t] * vf;
     }
     o0[i] = r0; o1[i] = r1; o2[i] = r2; o3[i] = r3;
   }
 }
 
-void AttentionGqa4F32Impl(const float* q4, const float* k_base, const float* v_base,
-                          int seq_len, int head_dim, float scale, float* att_buf4, float* out4) {
-  const hn::ScalableTag<float> df;
-  const size_t N = hn::Lanes(df);
-  const float* q0 = q4 + 0 * head_dim;
-  const float* q1 = q4 + 1 * head_dim;
-  const float* q2 = q4 + 2 * head_dim;
-  const float* q3 = q4 + 3 * head_dim;
-  float* a0 = att_buf4 + static_cast<size_t>(0) * seq_len;
-  float* a1 = att_buf4 + static_cast<size_t>(1) * seq_len;
-  float* a2 = att_buf4 + static_cast<size_t>(2) * seq_len;
-  float* a3 = att_buf4 + static_cast<size_t>(3) * seq_len;
-
-  for (int s = 0; s < seq_len; ++s) {
-    const float* ks = k_base + static_cast<size_t>(s) * head_dim;
-    auto s0 = hn::Zero(df), s1 = hn::Zero(df), s2 = hn::Zero(df), s3 = hn::Zero(df);
-    int i = 0;
-    for (; i + static_cast<int>(N) <= head_dim; i += static_cast<int>(N)) {
-      const auto vk = hn::LoadU(df, ks + i);
-      s0 = hn::MulAdd(hn::LoadU(df, q0 + i), vk, s0);
-      s1 = hn::MulAdd(hn::LoadU(df, q1 + i), vk, s1);
-      s2 = hn::MulAdd(hn::LoadU(df, q2 + i), vk, s2);
-      s3 = hn::MulAdd(hn::LoadU(df, q3 + i), vk, s3);
-    }
-    float r0 = hn::ReduceSum(df, s0);
-    float r1 = hn::ReduceSum(df, s1);
-    float r2 = hn::ReduceSum(df, s2);
-    float r3 = hn::ReduceSum(df, s3);
-    for (; i < head_dim; ++i) {
-      const float kf = ks[i];
-      r0 += q0[i] * kf; r1 += q1[i] * kf; r2 += q2[i] * kf; r3 += q3[i] * kf;
-    }
-    a0[s] = r0 * scale; a1[s] = r1 * scale; a2[s] = r2 * scale; a3[s] = r3 * scale;
-  }
-
-  SoftmaxImpl(a0, seq_len);
-  SoftmaxImpl(a1, seq_len);
-  SoftmaxImpl(a2, seq_len);
-  SoftmaxImpl(a3, seq_len);
-
-  float* o0 = out4 + 0 * head_dim;
-  float* o1 = out4 + 1 * head_dim;
-  float* o2 = out4 + 2 * head_dim;
-  float* o3 = out4 + 3 * head_dim;
-  const int step2 = static_cast<int>(N * 2);
-  int i = 0;
-  for (; i + step2 <= head_dim; i += step2) {
-    auto y0a = hn::Zero(df), y0b = hn::Zero(df);
-    auto y1a = hn::Zero(df), y1b = hn::Zero(df);
-    auto y2a = hn::Zero(df), y2b = hn::Zero(df);
-    auto y3a = hn::Zero(df), y3b = hn::Zero(df);
-    for (int s = 0; s < seq_len; ++s) {
-      const float* vs = v_base + static_cast<size_t>(s) * head_dim + i;
-      const auto va = hn::LoadU(df, vs);
-      const auto vb = hn::LoadU(df, vs + N);
-      const auto w0 = hn::Set(df, a0[s]);
-      const auto w1 = hn::Set(df, a1[s]);
-      const auto w2 = hn::Set(df, a2[s]);
-      const auto w3 = hn::Set(df, a3[s]);
-      y0a = hn::MulAdd(w0, va, y0a); y0b = hn::MulAdd(w0, vb, y0b);
-      y1a = hn::MulAdd(w1, va, y1a); y1b = hn::MulAdd(w1, vb, y1b);
-      y2a = hn::MulAdd(w2, va, y2a); y2b = hn::MulAdd(w2, vb, y2b);
-      y3a = hn::MulAdd(w3, va, y3a); y3b = hn::MulAdd(w3, vb, y3b);
-    }
-    hn::StoreU(y0a, df, o0 + i); hn::StoreU(y0b, df, o0 + i + N);
-    hn::StoreU(y1a, df, o1 + i); hn::StoreU(y1b, df, o1 + i + N);
-    hn::StoreU(y2a, df, o2 + i); hn::StoreU(y2b, df, o2 + i + N);
-    hn::StoreU(y3a, df, o3 + i); hn::StoreU(y3b, df, o3 + i + N);
-  }
-  for (; i < head_dim; ++i) {
-    float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
-    for (int s = 0; s < seq_len; ++s) {
-      const float vf = v_base[static_cast<size_t>(s) * head_dim + i];
-      r0 += a0[s] * vf; r1 += a1[s] * vf; r2 += a2[s] * vf; r3 += a3[s] * vf;
-    }
-    o0[i] = r0; o1[i] = r1; o2[i] = r2; o3[i] = r3;
-  }
-}
 
 }  // namespace HWY_NAMESPACE
 }  // namespace kernels
@@ -546,13 +594,10 @@ HWY_EXPORT(VecAddImpl);
 HWY_EXPORT(DotF32Impl);
 HWY_EXPORT(AxpyF32Impl);
 HWY_EXPORT(DotF32F16Impl);
-HWY_EXPORT(AxpyF32F16Impl);
 HWY_EXPORT(ApplyRopeNeoxPrecomputedImpl);
-HWY_EXPORT(ConvertF32ToF16Impl);
-HWY_EXPORT(AttentionHeadF16Impl);
-HWY_EXPORT(AttentionHeadF32Impl);
-HWY_EXPORT(AttentionGqa4F16Impl);
-HWY_EXPORT(AttentionGqa4F32Impl);
+HWY_EXPORT(QuantizeF32ToQ8Impl);
+HWY_EXPORT(AttentionHeadQ8Impl);
+HWY_EXPORT(AttentionGqa4Q8Impl);
 
 const char* ActiveSimdTargetName() {
   return HWY_DYNAMIC_DISPATCH(TargetNameImpl)();
@@ -617,36 +662,22 @@ float DotF32F16(const float* a, const uint16_t* b, int n) {
   return HWY_DYNAMIC_DISPATCH(DotF32F16Impl)(a, b, n);
 }
 
-void AxpyF32F16(float* y, float a, const uint16_t* x, int n) {
-  HWY_DYNAMIC_DISPATCH(AxpyF32F16Impl)(y, a, x, n);
+float QuantizeF32ToQ8(int8_t* dst, const float* src, int n) {
+  return HWY_DYNAMIC_DISPATCH(QuantizeF32ToQ8Impl)(dst, src, n);
 }
 
-void ConvertF32ToF16(uint16_t* dst, const float* src, int n) {
-  HWY_DYNAMIC_DISPATCH(ConvertF32ToF16Impl)(dst, src, n);
+void AttentionHeadQ8(const float* q, const int8_t* k_base, const float* k_scales,
+                     const int8_t* v_base, const float* v_scales,
+                     int seq_len, int head_dim, float scale, float* att_buf, float* out) {
+  HWY_DYNAMIC_DISPATCH(AttentionHeadQ8Impl)(q, k_base, k_scales, v_base, v_scales,
+                                            seq_len, head_dim, scale, att_buf, out);
 }
 
-void AttentionHeadF16(const float* q, const uint16_t* k_base, const uint16_t* v_base,
-                      int seq_len, int head_dim, float scale, float* att_buf, float* out) {
-  HWY_DYNAMIC_DISPATCH(AttentionHeadF16Impl)(q, k_base, v_base, seq_len, head_dim, scale,
-                                             att_buf, out);
-}
-
-void AttentionHeadF32(const float* q, const float* k_base, const float* v_base,
-                      int seq_len, int head_dim, float scale, float* att_buf, float* out) {
-  HWY_DYNAMIC_DISPATCH(AttentionHeadF32Impl)(q, k_base, v_base, seq_len, head_dim, scale,
-                                             att_buf, out);
-}
-
-void AttentionGqa4F16(const float* q4, const uint16_t* k_base, const uint16_t* v_base,
-                      int seq_len, int head_dim, float scale, float* att_buf4, float* out4) {
-  HWY_DYNAMIC_DISPATCH(AttentionGqa4F16Impl)(q4, k_base, v_base, seq_len, head_dim, scale,
-                                             att_buf4, out4);
-}
-
-void AttentionGqa4F32(const float* q4, const float* k_base, const float* v_base,
-                      int seq_len, int head_dim, float scale, float* att_buf4, float* out4) {
-  HWY_DYNAMIC_DISPATCH(AttentionGqa4F32Impl)(q4, k_base, v_base, seq_len, head_dim, scale,
-                                             att_buf4, out4);
+void AttentionGqa4Q8(const float* q4, const int8_t* k_base, const float* k_scales,
+                     const int8_t* v_base, const float* v_scales,
+                     int seq_len, int head_dim, float scale, float* att_buf4, float* out4) {
+  HWY_DYNAMIC_DISPATCH(AttentionGqa4Q8Impl)(q4, k_base, k_scales, v_base, v_scales,
+                                            seq_len, head_dim, scale, att_buf4, out4);
 }
 
 }  // namespace kernels
