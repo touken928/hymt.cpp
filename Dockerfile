@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Stage 1: Download Hy-MT2-1.8B-2Bit.gguf on native build host (cached independently of C++ source changes)
-FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS model
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS model
 ARG MODEL_URL="https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF/resolve/main/Hy-MT2-1.8B-2Bit.gguf"
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
@@ -11,13 +11,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certifi
     && chmod 0644 /models/Hy-MT2-1.8B-2Bit.gguf \
     && touch -d @0 /models/Hy-MT2-1.8B-2Bit.gguf /models
 
-# Stage 2: Native or cross-compile hymt_server with Clang 19 (no QEMU emulation needed for linux/arm64)
-FROM --platform=$BUILDPLATFORM debian:bookworm-slim AS builder
+# Stage 2: Native or cross-compile hymt_server with Clang 22 (no QEMU emulation needed for linux/arm64)
+FROM --platform=$BUILDPLATFORM debian:trixie-slim AS builder
 ARG TARGETARCH
 ARG BUILDARCH
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      cmake ninja-build clang-19 g++ \
+      cmake ninja-build clang-22 g++ \
     && if [ "${TARGETARCH}" = "arm64" ] && [ "${BUILDARCH}" != "arm64" ]; then \
          apt-get install -y --no-install-recommends g++-aarch64-linux-gnu; \
        elif [ "${TARGETARCH}" = "amd64" ] && [ "${BUILDARCH}" != "amd64" ]; then \
@@ -43,15 +43,15 @@ RUN set -eu; \
       STRIP="x86_64-linux-gnu-strip"; \
     fi; \
     cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_C_COMPILER=clang-19 \
-      -DCMAKE_CXX_COMPILER=clang++-19 \
+      -DCMAKE_C_COMPILER=clang-22 \
+      -DCMAKE_CXX_COMPILER=clang++-22 \
       ${EXTRA_FLAGS} \
       -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc"; \
     cmake --build build --target hymt_server -j"$(nproc)"; \
     "${STRIP}" build/hymt_server
 
 # Stage 3: Minimal runtime image (deterministic model layer first so upgrades only pull the ~0.7 MB binary)
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 COPY --from=model /models /models
 COPY --from=builder /src/build/hymt_server /usr/local/bin/hymt_server
 

@@ -4,6 +4,7 @@
 
 #if HWY_TARGET != HWY_SCALAR
 
+#undef HYMT_USE_DOT32
 #if !HWY_ARCH_X86 || (HWY_TARGET <= HWY_AVX3_DL)
 #define HYMT_USE_DOT32 1
 #else
