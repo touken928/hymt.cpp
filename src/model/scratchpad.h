@@ -37,6 +37,13 @@ struct Scratchpad {
     att_capacity = required_len;
   }
 
+  void ShrinkAtt(int target_len) {
+    if (target_len >= att_capacity) return;
+    att.reset();
+    att_capacity = 0;
+    EnsureAttCapacity(target_len);
+  }
+
   void Init(const ModelConfig& cfg, int initial_seq_len, size_t num_workers = 1) {
     constexpr size_t B = static_cast<size_t>(kPrefillBatch);
     att_slots = std::max<size_t>(1, num_workers);

@@ -39,15 +39,7 @@ void KvCache::Init(const ModelConfig& cfg, int max_seq_len) {
   Reserve(std::min(kInitialCapacity, max_seq_len_));
 }
 
-bool KvCache::Reserve(int required_len) {
-  if (required_len <= capacity_) return true;
-  if (required_len > max_seq_len_) return false;
-
-  int new_cap = capacity_ > 0 ? capacity_ : std::min(kInitialCapacity, max_seq_len_);
-  while (new_cap < required_len) {
-    new_cap = (new_cap <= max_seq_len_ / 2) ? (new_cap * 2) : max_seq_len_;
-  }
-
+void KvCache::Reallocate(int new_cap) {
   // Allocate all buffers before mutating state for strong exception safety on OOM.
   auto nk = AllocAndCopy(k_q8_, new_cap, head_dim_);
   auto nv = AllocAndCopy(v_q8_, new_cap, head_dim_);
@@ -58,7 +50,31 @@ bool KvCache::Reserve(int required_len) {
   k_scale_ = std::move(nks);
   v_scale_ = std::move(nvs);
   capacity_ = new_cap;
+}
+
+bool KvCache::Reserve(int required_len) {
+  if (required_len <= capacity_) return true;
+  if (required_len > max_seq_len_) return false;
+
+  int new_cap = capacity_ > 0 ? capacity_ : std::min(kInitialCapacity, max_seq_len_);
+  while (new_cap < required_len) {
+    new_cap = (new_cap <= max_seq_len_ / 2) ? (new_cap * 2) : max_seq_len_;
+  }
+  Reallocate(new_cap);
   return true;
+}
+
+void KvCache::ShrinkToInitial() {
+  current_len_ = 0;
+  const int target = std::min(kInitialCapacity, max_seq_len_);
+  if (capacity_ <= target) return;
+  // Release expanded buffers before allocating smaller ones to avoid a transient peak.
+  k_q8_.reset();
+  v_q8_.reset();
+  k_scale_.reset();
+  v_scale_.reset();
+  capacity_ = 0;
+  Reallocate(target);
 }
 
 void KvCache::Reset() {

@@ -63,6 +63,9 @@ class Session {
   // Reset KV cache for a fresh translation/generation
   void Reset();
 
+  // Release expanded KV/attention buffers back to initial capacity (4096) and clear state
+  void ShrinkToFit();
+
   // Translate source text into target_lang (e.g., "English", "Chinese", "Japanese")
   // using the standard Hy-MT prompt template.
   std::string Translate(const std::string& text,

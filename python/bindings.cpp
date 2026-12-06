@@ -146,6 +146,7 @@ NB_MODULE(_hymt, m) {
 
   nb::class_<hymt::Session>(m, "Session")
       .def("reset", &hymt::Session::Reset)
+      .def("shrink_to_fit", &hymt::Session::ShrinkToFit)
       .def(
           "translate",
           [](hymt::Session& self,

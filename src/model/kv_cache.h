@@ -24,6 +24,9 @@ class KvCache {
   // Returns false only if required_len > max_seq_len_.
   bool Reserve(int required_len);
 
+  // Clears state and shrinks capacity back to min(kInitialCapacity, max_seq_len_).
+  void ShrinkToInitial();
+
   int max_seq_len() const { return max_seq_len_; }
   int capacity() const { return capacity_; }
   int current_len() const { return current_len_; }
@@ -54,6 +57,7 @@ class KvCache {
   hwy::AlignedFreeUniquePtr<T[]> AllocAndCopy(const hwy::AlignedFreeUniquePtr<T[]>& src,
                                               int new_cap,
                                               int elem_dim) const;
+  void Reallocate(int new_cap);
 
   int num_layers_ = 0;
   int num_kv_heads_ = 0;

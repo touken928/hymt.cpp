@@ -57,15 +57,24 @@ struct Engine::Impl {
 };
 
 struct Session::Impl {
+  static constexpr int kShrinkAfterShortRuns = 8;
+
   const Engine::Impl* engine = nullptr;
   KvCache kv;
   Scratchpad sp;
   Sampler sampler;
+  int short_run_streak = 0;
 
   bool EnsureCapacity(int required_len) {
     if (!kv.Reserve(required_len)) return false;
     sp.EnsureAttCapacity(kv.capacity());
     return true;
+  }
+
+  void ShrinkToInitial() {
+    kv.ShrinkToInitial();
+    sp.ShrinkAtt(kv.capacity());
+    short_run_streak = 0;
   }
 };
 
@@ -184,6 +193,10 @@ void Session::Reset() {
   impl_->kv.Reset();
 }
 
+void Session::ShrinkToFit() {
+  impl_->ShrinkToInitial();
+}
+
 std::vector<int32_t> Session::GenerateTokens(
     const std::vector<int32_t>& prompt_tokens,
     const GenerateOptions& gen_opts,
@@ -273,6 +286,20 @@ std::vector<int32_t> Session::GenerateTokens(
         std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
     out_stats->decode_ms =
         std::chrono::duration<double, std::milli>(t_decode_end - t_decode_start).count();
+  }
+
+  // Hysteresis auto-shrink: after kShrinkAfterShortRuns consecutive short requests,
+  // release expanded KV/attention memory back to initial capacity (4096) to avoid
+  // holding peak memory indefinitely while preventing thrashing on mixed traffic.
+  const int initial_cap = std::min(KvCache::kInitialCapacity, max_ctx);
+  if (impl_->kv.capacity() > initial_cap) {
+    if (impl_->kv.current_len() <= initial_cap) {
+      if (++impl_->short_run_streak >= Session::Impl::kShrinkAfterShortRuns) {
+        impl_->ShrinkToInitial();
+      }
+    } else {
+      impl_->short_run_streak = 0;
+    }
   }
   return generated;
 }
