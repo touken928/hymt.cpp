@@ -10,6 +10,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -33,6 +34,16 @@ hymt::GenerateOptions MakeGenOptions(int max_new_tokens,
   return opts;
 }
 
+// Decode raw UTF-8 bytes into Python str using errors='replace' so truncated or
+// single-byte BPE tokens never raise UnicodeDecodeError across the C++/Python boundary.
+nb::str DecodeUtf8Replace(const std::string& s) {
+  PyObject* obj = PyUnicode_DecodeUTF8(s.data(), static_cast<Py_ssize_t>(s.size()), "replace");
+  if (!obj) {
+    throw nb::python_error();
+  }
+  return nb::steal<nb::str>(obj);
+}
+
 // Wraps an optional Python stream callback so it safely acquires the GIL per token
 // while C++ inference executes with the GIL released.
 std::function<bool(const std::string&)> WrapStreamCallback(
@@ -45,7 +56,7 @@ std::function<bool(const std::string&)> WrapStreamCallback(
   return [cb_ptr, &cb_err](const std::string& piece) -> bool {
     nb::gil_scoped_acquire gil;
     try {
-      nb::object ret = (*cb_ptr)(piece);
+      nb::object ret = (*cb_ptr)(DecodeUtf8Replace(piece));
       if (ret.is_none()) {
         return true;
       }
@@ -55,6 +66,30 @@ std::function<bool(const std::string&)> WrapStreamCallback(
       return false;
     }
   };
+}
+
+template <typename Fn>
+nb::object RunWithStream(const std::optional<nb::callable>& stream_cb,
+                         bool return_stats,
+                         Fn&& fn) {
+  hymt::GenerateStats stats;
+  std::exception_ptr cb_err;
+  auto cb = WrapStreamCallback(stream_cb, cb_err);
+  using Result = decltype(fn(std::move(cb), &stats));
+  Result out;
+  {
+    nb::gil_scoped_release release;
+    out = fn(std::move(cb), &stats);
+  }
+  if (cb_err) std::rethrow_exception(cb_err);
+
+  nb::object py_out;
+  if constexpr (std::is_same_v<Result, std::string>) {
+    py_out = DecodeUtf8Replace(out);
+  } else {
+    py_out = nb::cast(std::move(out));
+  }
+  return return_stats ? nb::make_tuple(std::move(py_out), stats) : py_out;
 }
 
 }  // namespace
@@ -127,19 +162,9 @@ NB_MODULE(_hymt, m) {
              bool return_stats) -> nb::object {
             const auto opts =
                 MakeGenOptions(max_new_tokens, temperature, top_k, top_p, repetition_penalty, seed);
-            hymt::GenerateStats stats;
-            std::exception_ptr cb_err;
-            auto cb = WrapStreamCallback(stream_cb, cb_err);
-            std::string out;
-            {
-              nb::gil_scoped_release release;
-              out = self.Translate(text, target_lang, opts, std::move(cb), &stats);
-            }
-            if (cb_err) std::rethrow_exception(cb_err);
-            if (return_stats) {
-              return nb::make_tuple(std::move(out), stats);
-            }
-            return nb::cast(std::move(out));
+            return RunWithStream(stream_cb, return_stats, [&](auto cb, auto* stats) {
+              return self.Translate(text, target_lang, opts, std::move(cb), stats);
+            });
           },
           nb::arg("text"),
           nb::arg("target_lang") = "English",
@@ -167,19 +192,9 @@ NB_MODULE(_hymt, m) {
              bool return_stats) -> nb::object {
             const auto opts =
                 MakeGenOptions(max_new_tokens, temperature, top_k, top_p, repetition_penalty, seed);
-            hymt::GenerateStats stats;
-            std::exception_ptr cb_err;
-            auto cb = WrapStreamCallback(stream_cb, cb_err);
-            std::string out;
-            {
-              nb::gil_scoped_release release;
-              out = self.Chat(user_prompt, system_prompt, opts, std::move(cb), &stats);
-            }
-            if (cb_err) std::rethrow_exception(cb_err);
-            if (return_stats) {
-              return nb::make_tuple(std::move(out), stats);
-            }
-            return nb::cast(std::move(out));
+            return RunWithStream(stream_cb, return_stats, [&](auto cb, auto* stats) {
+              return self.Chat(user_prompt, system_prompt, opts, std::move(cb), stats);
+            });
           },
           nb::arg("user_prompt"),
           nb::arg("system_prompt") = "",
@@ -206,19 +221,9 @@ NB_MODULE(_hymt, m) {
              bool return_stats) -> nb::object {
             const auto opts =
                 MakeGenOptions(max_new_tokens, temperature, top_k, top_p, repetition_penalty, seed);
-            hymt::GenerateStats stats;
-            std::exception_ptr cb_err;
-            auto cb = WrapStreamCallback(stream_cb, cb_err);
-            std::vector<int32_t> out;
-            {
-              nb::gil_scoped_release release;
-              out = self.GenerateTokens(prompt_tokens, opts, std::move(cb), &stats);
-            }
-            if (cb_err) std::rethrow_exception(cb_err);
-            if (return_stats) {
-              return nb::make_tuple(std::move(out), stats);
-            }
-            return nb::cast(std::move(out));
+            return RunWithStream(stream_cb, return_stats, [&](auto cb, auto* stats) {
+              return self.GenerateTokens(prompt_tokens, opts, std::move(cb), stats);
+            });
           },
           nb::arg("prompt_tokens"),
           nb::kw_only(),
@@ -266,6 +271,16 @@ NB_MODULE(_hymt, m) {
       .def_prop_ro("info", &hymt::Engine::Info, nb::rv_policy::reference_internal)
       .def_prop_ro("simd_target_name", &hymt::Engine::SimdTargetName)
       .def("encode", &hymt::Engine::Encode, nb::arg("text"), nb::arg("parse_special") = true)
-      .def("decode", &hymt::Engine::Decode, nb::arg("tokens"))
-      .def("decode_token", &hymt::Engine::DecodeToken, nb::arg("token_id"));
+      .def(
+          "decode",
+          [](const hymt::Engine& self, const std::vector<int32_t>& tokens) {
+            return DecodeUtf8Replace(self.Decode(tokens));
+          },
+          nb::arg("tokens"))
+      .def(
+          "decode_token",
+          [](const hymt::Engine& self, int32_t token_id) {
+            return DecodeUtf8Replace(self.DecodeToken(token_id));
+          },
+          nb::arg("token_id"));
 }

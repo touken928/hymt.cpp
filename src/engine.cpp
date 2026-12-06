@@ -24,6 +24,29 @@
 
 namespace hymt {
 
+namespace {
+
+// Returns the length of the longest prefix of `s` that does not end in an
+// incomplete multi-byte UTF-8 sequence (O(1): inspects at most the last 3 bytes).
+size_t Utf8CompletePrefixLen(const std::string& s) {
+  const size_t n = s.size();
+  size_t cont = 0;
+  while (cont < n && cont < 3 && (static_cast<unsigned char>(s[n - 1 - cont]) & 0xC0) == 0x80) {
+    ++cont;
+  }
+  if (cont == n) return n;
+
+  const size_t lead_pos = n - 1 - cont;
+  const unsigned char lead = static_cast<unsigned char>(s[lead_pos]);
+  const size_t expected = (lead >= 0xC2 && lead <= 0xDF) ? 2
+                        : (lead >= 0xE0 && lead <= 0xEF) ? 3
+                        : (lead >= 0xF0 && lead <= 0xF4) ? 4
+                                                         : 1;
+  return (n - lead_pos < expected) ? lead_pos : n;
+}
+
+}  // namespace
+
 struct Engine::Impl {
   GgufFile gguf;
   ModelWeights weights;
@@ -194,6 +217,8 @@ std::vector<int32_t> Session::GenerateTokens(
   const auto t_decode_start = Clock::now();
 
   int pos = n_prompt;
+  std::string utf8_pending;
+  bool stopped_by_cb = false;
   for (int step = 0; step < gen_opts.max_new_tokens && pos < max_ctx; ++step) {
     int32_t next_id = impl_->sampler.Sample(impl_->sp.logits.get(), vocab_size, history, gen_opts);
     if (eng.tokenizer.IsStopToken(next_id)) {
@@ -203,9 +228,20 @@ std::vector<int32_t> Session::GenerateTokens(
     history.push_back(next_id);
 
     if (stream_cb) {
-      std::string piece = eng.tokenizer.DecodeToken(next_id, true);
-      if (!piece.empty() && !stream_cb(piece)) {
-        break;
+      utf8_pending += eng.tokenizer.DecodeToken(next_id, true);
+      const size_t emit_len = Utf8CompletePrefixLen(utf8_pending);
+      if (emit_len > 0) {
+        const bool full = (emit_len == utf8_pending.size());
+        const bool cont = stream_cb(full ? utf8_pending : utf8_pending.substr(0, emit_len));
+        if (full) {
+          utf8_pending.clear();
+        } else {
+          utf8_pending.erase(0, emit_len);
+        }
+        if (!cont) {
+          stopped_by_cb = true;
+          break;
+        }
       }
     }
 
@@ -213,6 +249,9 @@ std::vector<int32_t> Session::GenerateTokens(
       ForwardToken(eng.weights, impl_->kv, impl_->sp, *eng.pool, next_id, pos, true);
       ++pos;
     }
+  }
+  if (stream_cb && !stopped_by_cb && !utf8_pending.empty()) {
+    stream_cb(utf8_pending);
   }
   const auto t_decode_end = Clock::now();
 
