@@ -8,7 +8,7 @@ A lightweight, pure C++17, CPU-only GGUF inference engine for Tencent Hunyuan **
 - **Zero-Copy Loading**: Cross-platform read-only `mmap` (Win32 `MapViewOfFile` / POSIX `mmap`) directly maps GGUF v3 vocabularies and weights.
 - **Regex-Free Tokenizer**: Hand-written UTF-8 Unicode pre-tokenizer state machine + GPT-2 byte-level BPE with built-in Hy-MT translation and chat templates.
 - **High-Throughput Portable SIMD Kernels**:
-  - Native `Q2_0C`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `F32` support, with L1-tiled 128-token batched prefill, fused 4-head GQA attention, fused `QKV`/`Gate+Up` scheduling, and zero-allocation decode (`Engine` / `Session` split).
+  - Native `Q2_0C`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `F32` support, with continuous batching + chunked prefill, dynamic on-demand Q8_0 KV cache (4K → 32K with auto-shrink), fused 4-head GQA INT8 attention, and fused `QKV`/`Gate+Up` scheduling.
 
   | Kernel Path | Highway Primitive (Instruction) | Highway Targets | Typical CPUs |
   | --- | --- | --- | --- |
@@ -26,8 +26,8 @@ hymt.cpp/
 │   ├── gguf/                  # Cross-platform mmap + read-only GGUF v3 parser
 │   ├── tokenizer/             # Regex-free Unicode pre-tokenizer + BPE + Hy-MT templates
 │   ├── kernels/               # Isolated Highway SIMD kernel translation units
-│   ├── model/                 # Weight views, F16/F32 KV cache, scratchpad, forward pass, sampler
-│   └── engine.cpp             # Engine / Session facade
+│   ├── model/                 # Weight views, dynamic Q8_0 KV cache, scratchpad, forward pass, sampler
+│   └── engine.cpp             # Thread-safe Engine + Continuous Batching scheduler
 └── apps/
     ├── hymt_cli.cpp           # CLI translator and benchmark tool
     └── hymt_server.cpp        # Zero-dependency HTTP/1.1 + JSON + SSE server & built-in Web UI
@@ -84,9 +84,8 @@ int main() {
     return 1;
   }
 
-  auto session = engine->CreateSession();
   hymt::GenerateStats stats;
-  std::string out = session->Translate("Hello world!", "Chinese", {}, nullptr, &stats);
+  std::string out = engine->Translate("Hello world!", "Chinese", {}, nullptr, &stats);
   std::cout << out << "\n";
 }
 ```
@@ -103,13 +102,12 @@ pip install hymt-cpp
 import hymt
 
 engine = hymt.Engine.load("models/Hy-MT2-1.8B-2Bit.gguf")
-session = engine.create_session()
 
-# Translate (releases GIL during inference)
-print(session.translate("Hello world!", target_lang="Chinese"))
+# Thread-safe & automatically continuous-batched across threads (releases GIL)
+print(engine.translate("Hello world!", target_lang="Chinese"))
 
 # Streaming + performance stats
-out, stats = session.translate(
+out, stats = engine.translate(
     "Hello world!",
     target_lang="Chinese",
     stream_cb=lambda piece: (print(piece, end="", flush=True), True)[1],

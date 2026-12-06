@@ -4,11 +4,18 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 
 namespace hymt {
 
 namespace {
+
+constexpr int kSmallBatchMax = 3;
+
+struct ProjTarget {
+  const TensorView* w;
+  float* y;
+  size_t y_stride;
+};
 
 inline bool SameInputQuant(GgmlType a, GgmlType b) {
   if (a == b) return true;
@@ -17,125 +24,138 @@ inline bool SameInputQuant(GgmlType a, GgmlType b) {
   return a_q8k && b_q8k;
 }
 
-// Hybrid-aware coarse dynamic partitioning:
-// Uses 4x tasks per worker (aligned to 16 rows = 64B cache line) so fast P-cores
-// automatically take more chunks than slower E-cores while keeping each chunk large
-// enough (~64KB-4MB) for unbroken L2 hardware stream prefetching.
-void MatMulPreQuantized(hwy::ThreadPool& pool,
-                        const TensorView& W,
-                        const void* q_scratch,
-                        float* y) {
+template <class Fn>
+void ParallelTokens(hwy::ThreadPool& pool, int batch, const Fn& fn) {
   const uint64_t n_workers = std::max<uint64_t>(1, static_cast<uint64_t>(pool.NumWorkers()));
-  const uint64_t blocks16 = (W.rows + 15) / 16;
-  const uint64_t target_tasks = (W.rows >= 16384) ? (n_workers * 8) : (n_workers * 4);
-  const uint64_t tasks = std::min(target_tasks, blocks16);
-  const int cols = static_cast<int>(W.cols);
-  const GgmlType wtype = W.type;
-
-  pool.Run(0, tasks, [&](uint64_t tid, size_t /*thread_id*/) {
-    const uint64_t b0 = (blocks16 * tid) / tasks;
-    const uint64_t b1 = (blocks16 * (tid + 1)) / tasks;
-    const uint64_t r0 = b0 * 16;
-    const uint64_t r1 = std::min(b1 * 16, W.rows);
-    if (r0 < r1) {
-      kernels::DispatchMatVecRows(wtype, W.RowPtr(r0), W.row_bytes,
-                                  static_cast<size_t>(r1 - r0), q_scratch, cols, y + r0);
-    }
+  if (batch <= 4 || n_workers <= 1) {
+    for (int t = 0; t < batch; ++t) fn(t);
+    return;
+  }
+  const uint64_t tasks = std::min<uint64_t>(n_workers, static_cast<uint64_t>(batch));
+  pool.Run(0, tasks, [&](uint64_t tid, size_t /*worker*/) {
+    const int t0 = static_cast<int>((static_cast<uint64_t>(batch) * tid) / tasks);
+    const int t1 = static_cast<int>((static_cast<uint64_t>(batch) * (tid + 1)) / tasks);
+    for (int t = t0; t < t1; ++t) fn(t);
   });
 }
 
-void MatMulParallel(hwy::ThreadPool& pool,
-                    const TensorView& W,
-                    const float* x,
-                    float* y,
-                    void* q_scratch) {
-  kernels::QuantizeInputFor(W.type, x, static_cast<int>(W.cols), q_scratch);
-  MatMulPreQuantized(pool, W, q_scratch, y);
+inline void QuantizeTokenForBatch(GgmlType wtype, const float* x, int cols,
+                                  uint8_t* q_buf, size_t q_stride, int t, int batch) {
+  if (batch <= kSmallBatchMax) {
+    kernels::QuantizeInputFor(wtype, x, cols, q_buf + static_cast<size_t>(t) * q_stride);
+  } else {
+    kernels::QuantizeInputPacked(wtype, x, cols, q_buf, q_stride, t, batch);
+  }
 }
 
-// Fused 2-matrix parallel MatVec (1 barrier, 4x tasks/worker for P+E load balancing)
-void MatMul2Fused(hwy::ThreadPool& pool,
-                  const TensorView& W0, float* y0,
-                  const TensorView& W1, float* y1,
-                  const void* q_scratch) {
-  const uint64_t n_workers = std::max<uint64_t>(1, static_cast<uint64_t>(pool.NumWorkers()));
-  const uint64_t b0_cnt = (W0.rows + 15) / 16;
-  const uint64_t b1_cnt = (W1.rows + 15) / 16;
-  const uint64_t total_b = b0_cnt + b1_cnt;
-  const uint64_t tasks = std::min(n_workers * 4, total_b);
-  const int cols = static_cast<int>(W0.cols);
-  const GgmlType wtype = W0.type;
+void QuantizeBatch(hwy::ThreadPool& pool, GgmlType wtype, const float* x_batch,
+                   int batch, int cols, uint8_t* q_buf, size_t q_stride) {
+  if (batch == 1) {
+    kernels::QuantizeInputFor(wtype, x_batch, cols, q_buf);
+    return;
+  }
+  ParallelTokens(pool, batch, [&](int t) {
+    QuantizeTokenForBatch(wtype, x_batch + static_cast<size_t>(t) * cols, cols,
+                          q_buf, q_stride, t, batch);
+  });
+}
 
-  pool.Run(0, tasks, [&](uint64_t tid, size_t /*thread_id*/) {
+inline void RunMatMulRows(GgmlType wtype, const uint8_t* rows_ptr, size_t row_bytes,
+                          size_t num_rows, const uint8_t* q_buf, size_t q_stride,
+                          int batch, int cols, float* y_out, size_t y_stride) {
+  if (batch == 1) {
+    kernels::DispatchMatVecRows(wtype, rows_ptr, row_bytes, num_rows, q_buf, cols, y_out);
+  } else if (batch <= kSmallBatchMax) {
+    for (int t = 0; t < batch; ++t) {
+      kernels::DispatchMatVecRows(wtype, rows_ptr, row_bytes, num_rows,
+                                  q_buf + static_cast<size_t>(t) * q_stride,
+                                  cols, y_out + static_cast<size_t>(t) * y_stride);
+    }
+  } else {
+    kernels::DispatchMatMulBatch(wtype, rows_ptr, row_bytes, num_rows,
+                                 q_buf, q_stride, batch, cols, y_out, y_stride);
+  }
+}
+
+// Hybrid-aware coarse dynamic partitioning across 1..3 matrices sharing a single barrier.
+// Aligns slices to 16 rows (64B cache line) so fast P-cores take more chunks than E-cores
+// while keeping weight slices L2-resident across tokens for small batches (B <= 3).
+void MatMulGroup(hwy::ThreadPool& pool,
+                 const ProjTarget* targets,
+                 int count,
+                 const uint8_t* q_buf,
+                 size_t q_stride,
+                 int batch) {
+  const uint64_t n_workers = std::max<uint64_t>(1, static_cast<uint64_t>(pool.NumWorkers()));
+  uint64_t b_end[4] = {0, 0, 0, 0};
+  for (int i = 0; i < count; ++i) {
+    b_end[i + 1] = b_end[i] + (targets[i].w->rows + 15) / 16;
+  }
+  const uint64_t total_b = b_end[count];
+  const uint64_t mult = (count == 1 && targets[0].w->rows >= 16384) ? 8 : 4;
+  const uint64_t tasks = std::min(n_workers * mult, total_b);
+  const int cols = static_cast<int>(targets[0].w->cols);
+  const GgmlType wtype = targets[0].w->type;
+
+  pool.Run(0, tasks, [&](uint64_t tid, size_t /*worker*/) {
     const uint64_t lo = (total_b * tid) / tasks;
     const uint64_t hi = (total_b * (tid + 1)) / tasks;
-    if (lo < b0_cnt) {
-      const uint64_t r0 = lo * 16;
-      const uint64_t r1 = std::min(std::min(hi, b0_cnt) * 16, W0.rows);
+    for (int i = 0; i < count; ++i) {
+      if (lo >= b_end[i + 1] || hi <= b_end[i]) continue;
+      const TensorView& W = *targets[i].w;
+      const uint64_t r0 = (std::max(lo, b_end[i]) - b_end[i]) * 16;
+      const uint64_t r1 = std::min((std::min(hi, b_end[i + 1]) - b_end[i]) * 16, W.rows);
       if (r0 < r1) {
-        kernels::DispatchMatVecRows(wtype, W0.RowPtr(r0), W0.row_bytes,
-                                    static_cast<size_t>(r1 - r0), q_scratch, cols, y0 + r0);
-      }
-    }
-    if (hi > b0_cnt) {
-      const uint64_t r0 = (std::max(lo, b0_cnt) - b0_cnt) * 16;
-      const uint64_t r1 = std::min((hi - b0_cnt) * 16, W1.rows);
-      if (r0 < r1) {
-        kernels::DispatchMatVecRows(wtype, W1.RowPtr(r0), W1.row_bytes,
-                                    static_cast<size_t>(r1 - r0), q_scratch, cols, y1 + r0);
+        RunMatMulRows(wtype, W.RowPtr(r0), W.row_bytes, static_cast<size_t>(r1 - r0),
+                      q_buf, q_stride, batch, cols, targets[i].y + r0, targets[i].y_stride);
       }
     }
   });
 }
 
-// Fused 3-matrix parallel MatVec (1 barrier, 4x tasks/worker for P+E load balancing)
-void MatMul3Fused(hwy::ThreadPool& pool,
-                  const TensorView& W0, float* y0,
-                  const TensorView& W1, float* y1,
-                  const TensorView& W2, float* y2,
-                  const void* q_scratch) {
-  const uint64_t n_workers = std::max<uint64_t>(1, static_cast<uint64_t>(pool.NumWorkers()));
-  const uint64_t b0_cnt = (W0.rows + 15) / 16;
-  const uint64_t b1_cnt = (W1.rows + 15) / 16;
-  const uint64_t b2_cnt = (W2.rows + 15) / 16;
-  const uint64_t b01 = b0_cnt + b1_cnt;
-  const uint64_t total_b = b01 + b2_cnt;
-  const uint64_t tasks = std::min(n_workers * 4, total_b);
-  const int cols = static_cast<int>(W0.cols);
-  const GgmlType wtype = W0.type;
-
-  pool.Run(0, tasks, [&](uint64_t tid, size_t /*thread_id*/) {
-    const uint64_t lo = (total_b * tid) / tasks;
-    const uint64_t hi = (total_b * (tid + 1)) / tasks;
-    if (lo < b0_cnt) {
-      const uint64_t r0 = lo * 16;
-      const uint64_t r1 = std::min(std::min(hi, b0_cnt) * 16, W0.rows);
-      if (r0 < r1) {
-        kernels::DispatchMatVecRows(wtype, W0.RowPtr(r0), W0.row_bytes,
-                                    static_cast<size_t>(r1 - r0), q_scratch, cols, y0 + r0);
-      }
+// Runs 1..3 projections sharing the same FP32 input `x` (shape [batch, cols]).
+// Fuses contiguous same-type projections into one ThreadPool barrier and avoids redundant
+// re-quantization when adjacent weight types share the same input activation format.
+void ProjectSharedInput(hwy::ThreadPool& pool,
+                        const float* x,
+                        int cols,
+                        const ProjTarget* targets,
+                        int count,
+                        uint8_t* q_buf,
+                        size_t q_stride,
+                        int batch,
+                        bool first_already_quantized) {
+  GgmlType cur_qtype = targets[0].w->type;
+  if (!first_already_quantized) {
+    QuantizeBatch(pool, cur_qtype, x, batch, cols, q_buf, q_stride);
+  }
+  int i = 0;
+  while (i < count) {
+    const GgmlType wtype = targets[i].w->type;
+    if (i > 0 && !SameInputQuant(cur_qtype, wtype)) {
+      QuantizeBatch(pool, wtype, x, batch, cols, q_buf, q_stride);
+      cur_qtype = wtype;
     }
-    if (lo < b01 && hi > b0_cnt) {
-      const uint64_t r0 = (std::max(lo, b0_cnt) - b0_cnt) * 16;
-      const uint64_t r1 = std::min((std::min(hi, b01) - b0_cnt) * 16, W1.rows);
-      if (r0 < r1) {
-        kernels::DispatchMatVecRows(wtype, W1.RowPtr(r0), W1.row_bytes,
-                                    static_cast<size_t>(r1 - r0), q_scratch, cols, y1 + r0);
-      }
-    }
-    if (hi > b01) {
-      const uint64_t r0 = (std::max(lo, b01) - b01) * 16;
-      const uint64_t r1 = std::min((hi - b01) * 16, W2.rows);
-      if (r0 < r1) {
-        kernels::DispatchMatVecRows(wtype, W2.RowPtr(r0), W2.row_bytes,
-                                    static_cast<size_t>(r1 - r0), q_scratch, cols, y2 + r0);
-      }
-    }
-  });
+    int j = i + 1;
+    while (j < count && targets[j].w->type == wtype) ++j;
+    MatMulGroup(pool, targets + i, j - i, q_buf, q_stride, batch);
+    i = j;
+  }
 }
 
-}  // namespace
+inline void ApplyHeadsRopeAndNorm(float* vec, int n_heads, int head_dim,
+                                  const float* cos, const float* sin,
+                                  const float* norm_w, float eps) {
+  for (int h = 0; h < n_heads; ++h) {
+    float* vh = vec + static_cast<size_t>(h) * head_dim;
+    kernels::ApplyRopeNeoxPrecomputed(vh, cos, sin, head_dim);
+    if (norm_w) {
+      kernels::RmsNorm(vh, vh, norm_w, head_dim, eps);
+    }
+  }
+}
 
+// Zero-overhead single-token fast path (used automatically when batch == 1).
 void ForwardToken(const ModelWeights& model,
                   KvCache& kv,
                   Scratchpad& sp,
@@ -164,265 +184,107 @@ void ForwardToken(const ModelWeights& model,
   float* att_all = sp.att.get();
   float* rope_cos = sp.rope_cos.get();
   float* rope_sin = sp.rope_sin.get();
-  void* q_buf = sp.q_buf.get();
+  uint8_t* q_buf = sp.q_buf.get();
 
-  // Precompute RoPE cos/sin ONCE for this token position (reused across all 32 layers x 20 heads)
+  // Precompute RoPE cos/sin ONCE for this position (reused across all layers & heads).
   kernels::ComputeRopeCosSin(rope_cos, rope_sin, head_dim, pos, cfg.rope_freq_base);
 
   // 1. Token embedding lookup
   const uint64_t safe_tok = (token_id >= 0 && token_id < cfg.vocab_size)
                                 ? static_cast<uint64_t>(token_id)
                                 : 0;
-  kernels::DequantizeRow(model.token_embd.type,
-                         model.token_embd.RowPtr(safe_tok),
-                         x, hidden);
+  kernels::DequantizeRow(model.token_embd.type, model.token_embd.RowPtr(safe_tok), x, hidden);
 
   // 2. Transformer layers (hunyuan-dense)
   for (int l = 0; l < cfg.num_layers; ++l) {
     const LayerWeights& lw = model.layers[static_cast<size_t>(l)];
 
-    // 2a. Pre-attention RMSNorm
+    // 2a-2b. Pre-attention RMSNorm + fused Q, K, V projections
     kernels::RmsNorm(xb, x, lw.attn_norm.AsF32(), hidden, cfg.rms_norm_eps);
+    const ProjTarget qkv[3] = {
+        {&lw.attn_q, q, 0},
+        {&lw.attn_k, k, 0},
+        {&lw.attn_v, v, 0},
+    };
+    ProjectSharedInput(pool, xb, hidden, qkv, 3, q_buf, 0, 1, false);
 
-    // 2b. Fused Q, K, V projections (minimizes ThreadPool barriers & input quantizations)
-    kernels::QuantizeInputFor(lw.attn_q.type, xb, hidden, q_buf);
-    if (lw.attn_q.type == lw.attn_k.type && lw.attn_q.type == lw.attn_v.type) {
-      MatMul3Fused(pool, lw.attn_q, q, lw.attn_k, k, lw.attn_v, v, q_buf);
-    } else if (lw.attn_q.type == lw.attn_k.type) {
-      MatMul2Fused(pool, lw.attn_q, q, lw.attn_k, k, q_buf);
-      if (SameInputQuant(lw.attn_q.type, lw.attn_v.type)) {
-        MatMulPreQuantized(pool, lw.attn_v, q_buf, v);
-      } else {
-        MatMulParallel(pool, lw.attn_v, xb, v, q_buf);
-      }
-    } else {
-      MatMulPreQuantized(pool, lw.attn_q, q_buf, q);
-      if (SameInputQuant(lw.attn_q.type, lw.attn_k.type)) {
-        MatMulPreQuantized(pool, lw.attn_k, q_buf, k);
-      } else {
-        MatMulParallel(pool, lw.attn_k, xb, k, q_buf);
-      }
-      if (SameInputQuant(lw.attn_k.type, lw.attn_v.type)) {
-        MatMulPreQuantized(pool, lw.attn_v, q_buf, v);
-      } else {
-        MatMulParallel(pool, lw.attn_v, xb, v, q_buf);
-      }
-    }
-
-    // 2c. Per-head RoPE (precomputed cos/sin) + per-head QK-Norm (hunyuan-dense order)
-    for (int h = 0; h < num_heads; ++h) {
-      float* qh = q + static_cast<size_t>(h) * head_dim;
-      kernels::ApplyRopeNeoxPrecomputed(qh, rope_cos, rope_sin, head_dim);
-      if (lw.attn_q_norm.Valid()) {
-        kernels::RmsNorm(qh, qh, lw.attn_q_norm.AsF32(), head_dim, cfg.rms_norm_eps);
-      }
-    }
-    for (int h = 0; h < num_kv_heads; ++h) {
-      float* kh = k + static_cast<size_t>(h) * head_dim;
-      kernels::ApplyRopeNeoxPrecomputed(kh, rope_cos, rope_sin, head_dim);
-      if (lw.attn_k_norm.Valid()) {
-        kernels::RmsNorm(kh, kh, lw.attn_k_norm.AsF32(), head_dim, cfg.rms_norm_eps);
-      }
-    }
-
-    // 2d. Write K, V to cache
+    // 2c-2d. Per-head RoPE + QK-Norm (hunyuan-dense order) + KV store
+    const float* q_norm_w = lw.attn_q_norm.Valid() ? lw.attn_q_norm.AsF32() : nullptr;
+    const float* k_norm_w = lw.attn_k_norm.Valid() ? lw.attn_k_norm.AsF32() : nullptr;
+    ApplyHeadsRopeAndNorm(q, num_heads, head_dim, rope_cos, rope_sin, q_norm_w, cfg.rms_norm_eps);
+    ApplyHeadsRopeAndNorm(k, num_kv_heads, head_dim, rope_cos, rope_sin, k_norm_w, cfg.rms_norm_eps);
     kv.Store(l, pos, k, v);
 
-    // 2e. Multi-head Grouped-Query Attention (single-dispatch Q8_0 kernel)
-    // For longer contexts with 4x GQA, fuse 4 query heads per KV head (4x fewer K/V cache loads).
+    // 2e. Multi-head Grouped-Query Attention (Q8_0 INT8 kernel; 4-head fused on long context)
     const int att_stride = sp.att_capacity;
     if (kv_group == 4 && seq_len >= 256) {
       pool.Run(0, static_cast<uint64_t>(num_kv_heads), [&](uint64_t kvh_u64, size_t tid) {
         const int kvh = static_cast<int>(kvh_u64);
         const int h0 = kvh * 4;
-        const float* q4 = q + static_cast<size_t>(h0) * head_dim;
-        float* att4 = att_all + tid * static_cast<size_t>(4) * att_stride;
-        float* out4 = xb + static_cast<size_t>(h0) * head_dim;
-
-        kernels::AttentionGqa4Q8(q4, kv.KeyPtr(l, kvh, 0), kv.KeyScale(l, kvh, 0),
+        kernels::AttentionGqa4Q8(q + static_cast<size_t>(h0) * head_dim,
+                                 kv.KeyPtr(l, kvh, 0), kv.KeyScale(l, kvh, 0),
                                  kv.ValPtr(l, kvh, 0), kv.ValScale(l, kvh, 0),
-                                 seq_len, head_dim, inv_sqrt_hd, att4, out4);
+                                 seq_len, head_dim, inv_sqrt_hd,
+                                 att_all + tid * static_cast<size_t>(4) * att_stride,
+                                 xb + static_cast<size_t>(h0) * head_dim);
       });
     } else {
       pool.Run(0, static_cast<uint64_t>(num_heads), [&](uint64_t h_u64, size_t tid) {
         const int h = static_cast<int>(h_u64);
         const int kvh = h / kv_group;
-        const float* qh = q + static_cast<size_t>(h) * head_dim;
-        float* att = att_all + tid * static_cast<size_t>(att_stride);
-        float* out_h = xb + static_cast<size_t>(h) * head_dim;
-
-        kernels::AttentionHeadQ8(qh, kv.KeyPtr(l, kvh, 0), kv.KeyScale(l, kvh, 0),
+        kernels::AttentionHeadQ8(q + static_cast<size_t>(h) * head_dim,
+                                 kv.KeyPtr(l, kvh, 0), kv.KeyScale(l, kvh, 0),
                                  kv.ValPtr(l, kvh, 0), kv.ValScale(l, kvh, 0),
-                                 seq_len, head_dim, inv_sqrt_hd, att, out_h);
+                                 seq_len, head_dim, inv_sqrt_hd,
+                                 att_all + tid * static_cast<size_t>(att_stride),
+                                 xb + static_cast<size_t>(h) * head_dim);
       });
     }
 
     // 2f. Attention output projection + residual
-    MatMulParallel(pool, lw.attn_output, xb, xb2, q_buf);
+    const ProjTarget o_proj = {&lw.attn_output, xb2, 0};
+    ProjectSharedInput(pool, xb, hidden, &o_proj, 1, q_buf, 0, 1, false);
     kernels::VecAdd(x, xb2, hidden);
 
-    // 2g. Pre-FFN RMSNorm
+    // 2g-2h. Pre-FFN RMSNorm + fused FFN Gate & Up projections
     kernels::RmsNorm(xb, x, lw.ffn_norm.AsF32(), hidden, cfg.rms_norm_eps);
-
-    // 2h. Fused FFN Gate + Up projections (1 ThreadPool barrier instead of 2)
-    kernels::QuantizeInputFor(lw.ffn_gate.type, xb, hidden, q_buf);
-    if (lw.ffn_gate.type == lw.ffn_up.type) {
-      MatMul2Fused(pool, lw.ffn_gate, hb, lw.ffn_up, hb2, q_buf);
-    } else {
-      MatMulPreQuantized(pool, lw.ffn_gate, q_buf, hb);
-      MatMulParallel(pool, lw.ffn_up, xb, hb2, q_buf);
-    }
+    const ProjTarget ffn_gu[2] = {
+        {&lw.ffn_gate, hb, 0},
+        {&lw.ffn_up, hb2, 0},
+    };
+    ProjectSharedInput(pool, xb, hidden, ffn_gu, 2, q_buf, 0, 1, false);
 
     // 2i. SwiGLU + Down projection + residual
     kernels::SwiGLU(hb, hb, hb2, inter);
-    MatMulParallel(pool, lw.ffn_down, hb, xb, q_buf);
+    const ProjTarget ffn_d = {&lw.ffn_down, xb, 0};
+    ProjectSharedInput(pool, hb, inter, &ffn_d, 1, q_buf, 0, 1, false);
     kernels::VecAdd(x, xb, hidden);
   }
 
   kv.set_current_len(seq_len);
 
-  // 3. Final RMSNorm + LM Head projection (skipped for non-final prefill tokens)
+  // 3. Final RMSNorm + LM Head projection
   if (compute_logits) {
     kernels::RmsNorm(x, x, model.output_norm.AsF32(), hidden, cfg.rms_norm_eps);
-    MatMulParallel(pool, model.output, x, sp.logits.get(), q_buf);
+    const ProjTarget lm_head = {&model.output, sp.logits.get(), 0};
+    ProjectSharedInput(pool, x, hidden, &lm_head, 1, q_buf, 0, 1, false);
   }
 }
 
-namespace {
+}  // namespace
 
-template <class Fn>
-void ParallelTokens(hwy::ThreadPool& pool, int batch, const Fn& fn) {
-  const uint64_t n_workers = std::max<uint64_t>(1, static_cast<uint64_t>(pool.NumWorkers()));
-  if (batch <= 4 || n_workers <= 1) {
-    for (int t = 0; t < batch; ++t) fn(t);
+void ForwardBatch(const ModelWeights& model,
+                  Scratchpad& sp,
+                  hwy::ThreadPool& pool,
+                  const BatchToken* items,
+                  int batch) {
+  if (batch <= 0) return;
+  if (batch == 1) {
+    const BatchToken& it = items[0];
+    ForwardToken(model, *it.kv, sp, pool, it.token_id, it.pos, it.logit_slot >= 0);
     return;
   }
-  const uint64_t tasks = std::min<uint64_t>(n_workers, static_cast<uint64_t>(batch));
-  pool.Run(0, tasks, [&](uint64_t tid, size_t /*worker*/) {
-    const int t0 = static_cast<int>((static_cast<uint64_t>(batch) * tid) / tasks);
-    const int t1 = static_cast<int>((static_cast<uint64_t>(batch) * (tid + 1)) / tasks);
-    for (int t = t0; t < t1; ++t) fn(t);
-  });
-}
 
-void QuantizeBatchPacked(hwy::ThreadPool& pool, GgmlType wtype, const float* x_batch,
-                         int batch, int cols, uint8_t* q_buf, size_t q_stride) {
-  ParallelTokens(pool, batch, [&](int t) {
-    kernels::QuantizeInputPacked(wtype, x_batch + static_cast<size_t>(t) * cols, cols,
-                                 q_buf, q_stride, t, batch);
-  });
-}
-
-void MatMulBatchPreQuantized(hwy::ThreadPool& pool,
-                             const TensorView& W,
-                             const uint8_t* q_buf,
-                             size_t q_stride,
-                             int batch,
-                             float* y_out,
-                             size_t y_stride) {
-  const uint64_t n_workers = std::max<uint64_t>(1, static_cast<uint64_t>(pool.NumWorkers()));
-  const uint64_t blocks16 = (W.rows + 15) / 16;
-  const uint64_t tasks = std::min(n_workers * 4, blocks16);
-  const int cols = static_cast<int>(W.cols);
-  const GgmlType wtype = W.type;
-
-  pool.Run(0, tasks, [&](uint64_t tid, size_t /*thread_id*/) {
-    const uint64_t r0 = ((blocks16 * tid) / tasks) * 16;
-    const uint64_t r1 = std::min(((blocks16 * (tid + 1)) / tasks) * 16, W.rows);
-    if (r0 < r1) {
-      kernels::DispatchMatMulBatch(wtype, W.RowPtr(r0), W.row_bytes, static_cast<size_t>(r1 - r0),
-                                   q_buf, q_stride, batch, cols, y_out + r0, y_stride);
-    }
-  });
-}
-
-void MatMulBatch2Fused(hwy::ThreadPool& pool,
-                       const TensorView& W0, float* y0, size_t s0,
-                       const TensorView& W1, float* y1, size_t s1,
-                       const uint8_t* q_buf, size_t q_stride, int batch) {
-  const uint64_t n_workers = std::max<uint64_t>(1, static_cast<uint64_t>(pool.NumWorkers()));
-  const uint64_t b0_cnt = (W0.rows + 15) / 16;
-  const uint64_t b1_cnt = (W1.rows + 15) / 16;
-  const uint64_t total_b = b0_cnt + b1_cnt;
-  const uint64_t tasks = std::min(n_workers * 4, total_b);
-  const int cols = static_cast<int>(W0.cols);
-  const GgmlType wtype = W0.type;
-
-  pool.Run(0, tasks, [&](uint64_t tid, size_t /*thread_id*/) {
-    const uint64_t lo = (total_b * tid) / tasks;
-    const uint64_t hi = (total_b * (tid + 1)) / tasks;
-    if (lo < b0_cnt) {
-      const uint64_t r0 = lo * 16;
-      const uint64_t r1 = std::min(std::min(hi, b0_cnt) * 16, W0.rows);
-      if (r0 < r1) {
-        kernels::DispatchMatMulBatch(wtype, W0.RowPtr(r0), W0.row_bytes, static_cast<size_t>(r1 - r0),
-                                     q_buf, q_stride, batch, cols, y0 + r0, s0);
-      }
-    }
-    if (hi > b0_cnt) {
-      const uint64_t r0 = (std::max(lo, b0_cnt) - b0_cnt) * 16;
-      const uint64_t r1 = std::min((hi - b0_cnt) * 16, W1.rows);
-      if (r0 < r1) {
-        kernels::DispatchMatMulBatch(wtype, W1.RowPtr(r0), W1.row_bytes, static_cast<size_t>(r1 - r0),
-                                     q_buf, q_stride, batch, cols, y1 + r0, s1);
-      }
-    }
-  });
-}
-
-void MatMulBatch3Fused(hwy::ThreadPool& pool,
-                       const TensorView& W0, float* y0, size_t s0,
-                       const TensorView& W1, float* y1, size_t s1,
-                       const TensorView& W2, float* y2, size_t s2,
-                       const uint8_t* q_buf, size_t q_stride, int batch) {
-  const uint64_t n_workers = std::max<uint64_t>(1, static_cast<uint64_t>(pool.NumWorkers()));
-  const uint64_t b0_cnt = (W0.rows + 15) / 16;
-  const uint64_t b1_cnt = (W1.rows + 15) / 16;
-  const uint64_t b2_cnt = (W2.rows + 15) / 16;
-  const uint64_t b01 = b0_cnt + b1_cnt;
-  const uint64_t total_b = b01 + b2_cnt;
-  const uint64_t tasks = std::min(n_workers * 4, total_b);
-  const int cols = static_cast<int>(W0.cols);
-  const GgmlType wtype = W0.type;
-
-  pool.Run(0, tasks, [&](uint64_t tid, size_t /*thread_id*/) {
-    const uint64_t lo = (total_b * tid) / tasks;
-    const uint64_t hi = (total_b * (tid + 1)) / tasks;
-    if (lo < b0_cnt) {
-      const uint64_t r0 = lo * 16;
-      const uint64_t r1 = std::min(std::min(hi, b0_cnt) * 16, W0.rows);
-      if (r0 < r1) {
-        kernels::DispatchMatMulBatch(wtype, W0.RowPtr(r0), W0.row_bytes, static_cast<size_t>(r1 - r0),
-                                     q_buf, q_stride, batch, cols, y0 + r0, s0);
-      }
-    }
-    if (lo < b01 && hi > b0_cnt) {
-      const uint64_t r0 = (std::max(lo, b0_cnt) - b0_cnt) * 16;
-      const uint64_t r1 = std::min((std::min(hi, b01) - b0_cnt) * 16, W1.rows);
-      if (r0 < r1) {
-        kernels::DispatchMatMulBatch(wtype, W1.RowPtr(r0), W1.row_bytes, static_cast<size_t>(r1 - r0),
-                                     q_buf, q_stride, batch, cols, y1 + r0, s1);
-      }
-    }
-    if (hi > b01) {
-      const uint64_t r0 = (std::max(lo, b01) - b01) * 16;
-      const uint64_t r1 = std::min((hi - b01) * 16, W2.rows);
-      if (r0 < r1) {
-        kernels::DispatchMatMulBatch(wtype, W2.RowPtr(r0), W2.row_bytes, static_cast<size_t>(r1 - r0),
-                                     q_buf, q_stride, batch, cols, y2 + r0, s2);
-      }
-    }
-  });
-}
-
-void ForwardBatchChunk(const ModelWeights& model,
-                       KvCache& kv,
-                       Scratchpad& sp,
-                       hwy::ThreadPool& pool,
-                       const int32_t* tokens,
-                       int pos0,
-                       int batch,
-                       bool compute_last_logits) {
   const ModelConfig& cfg = model.config;
   const int hidden = cfg.hidden_size;
   const int q_dim = cfg.q_dim();
@@ -448,129 +310,100 @@ void ForwardBatchChunk(const ModelWeights& model,
   float* rope_sin = sp.rope_sin.get();
   uint8_t* q_buf = sp.q_buf.get();
 
-  // 1. Token embeddings + RoPE cos/sin tables computed ONCE for the whole chunk (reused across all 32 layers)
+  int max_seq_len = 0;
+  int n_logits = 0;
+  for (int t = 0; t < batch; ++t) {
+    max_seq_len = std::max(max_seq_len, items[t].pos + 1);
+    if (items[t].logit_slot >= 0) {
+      n_logits = std::max(n_logits, items[t].logit_slot + 1);
+    }
+  }
+  const bool use_gqa4 = (kv_group == 4) && (batch >= 4 || max_seq_len >= 256);
+
+  // 1. Token embeddings + RoPE cos/sin tables computed ONCE for the whole batch
   const int half_hd = head_dim / 2;
   ParallelTokens(pool, batch, [&](int t) {
-    const int32_t tok = tokens[t];
+    const int32_t tok = items[t].token_id;
     const uint64_t safe_tok = (tok >= 0 && tok < cfg.vocab_size) ? static_cast<uint64_t>(tok) : 0;
     kernels::DequantizeRow(model.token_embd.type, model.token_embd.RowPtr(safe_tok),
                            x + static_cast<size_t>(t) * hidden, hidden);
     kernels::ComputeRopeCosSin(rope_cos + static_cast<size_t>(t) * half_hd,
                                rope_sin + static_cast<size_t>(t) * half_hd,
-                               head_dim, pos0 + t, cfg.rope_freq_base);
+                               head_dim, items[t].pos, cfg.rope_freq_base);
   });
 
-  // 2. Transformer layers (reading each weight matrix ONCE for all `batch` tokens!)
+  // 2. Transformer layers (reading each weight matrix ONCE for all `batch` tokens)
   for (int l = 0; l < cfg.num_layers; ++l) {
     const LayerWeights& lw = model.layers[static_cast<size_t>(l)];
 
-    // 2a. Fused [prev layer FFN residual add +] Pre-attention RMSNorm + Packed Activation Quantization
+    // 2a. Fused [prev FFN residual add +] Pre-attention RMSNorm + Activation Quantization
     const float* attn_norm_w = lw.attn_norm.AsF32();
     const GgmlType q_type = lw.attn_q.type;
-    if (l == 0) {
-      ParallelTokens(pool, batch, [&](int t) {
-        float* xbt = xb + static_cast<size_t>(t) * hidden;
-        kernels::RmsNorm(xbt, x + static_cast<size_t>(t) * hidden,
-                         attn_norm_w, hidden, cfg.rms_norm_eps);
-        kernels::QuantizeInputPacked(q_type, xbt, hidden, q_buf, q_stride, t, batch);
-      });
-    } else {
-      ParallelTokens(pool, batch, [&](int t) {
-        float* xt = x + static_cast<size_t>(t) * hidden;
-        float* xbt = xb + static_cast<size_t>(t) * hidden;
-        kernels::VecAdd(xt, xb2 + static_cast<size_t>(t) * hidden, hidden);
-        kernels::RmsNorm(xbt, xt, attn_norm_w, hidden, cfg.rms_norm_eps);
-        kernels::QuantizeInputPacked(q_type, xbt, hidden, q_buf, q_stride, t, batch);
-      });
-    }
+    ParallelTokens(pool, batch, [&](int t) {
+      float* xt = x + static_cast<size_t>(t) * hidden;
+      float* xbt = xb + static_cast<size_t>(t) * hidden;
+      if (l > 0) kernels::VecAdd(xt, xb2 + static_cast<size_t>(t) * hidden, hidden);
+      kernels::RmsNorm(xbt, xt, attn_norm_w, hidden, cfg.rms_norm_eps);
+      QuantizeTokenForBatch(q_type, xbt, hidden, q_buf, q_stride, t, batch);
+    });
 
     // 2b. Batched Q, K, V projections
-    if (lw.attn_q.type == lw.attn_k.type && lw.attn_q.type == lw.attn_v.type) {
-      MatMulBatch3Fused(pool, lw.attn_q, q, q_dim, lw.attn_k, k, kv_dim, lw.attn_v, v, kv_dim,
-                        q_buf, q_stride, batch);
-    } else if (lw.attn_q.type == lw.attn_k.type) {
-      MatMulBatch2Fused(pool, lw.attn_q, q, q_dim, lw.attn_k, k, kv_dim, q_buf, q_stride, batch);
-      if (!SameInputQuant(lw.attn_q.type, lw.attn_v.type)) {
-        QuantizeBatchPacked(pool, lw.attn_v.type, xb, batch, hidden, q_buf, q_stride);
-      }
-      MatMulBatchPreQuantized(pool, lw.attn_v, q_buf, q_stride, batch, v, kv_dim);
-    } else {
-      MatMulBatchPreQuantized(pool, lw.attn_q, q_buf, q_stride, batch, q, q_dim);
-      if (!SameInputQuant(lw.attn_q.type, lw.attn_k.type)) {
-        QuantizeBatchPacked(pool, lw.attn_k.type, xb, batch, hidden, q_buf, q_stride);
-      }
-      MatMulBatchPreQuantized(pool, lw.attn_k, q_buf, q_stride, batch, k, kv_dim);
-      if (!SameInputQuant(lw.attn_k.type, lw.attn_v.type)) {
-        QuantizeBatchPacked(pool, lw.attn_v.type, xb, batch, hidden, q_buf, q_stride);
-      }
-      MatMulBatchPreQuantized(pool, lw.attn_v, q_buf, q_stride, batch, v, kv_dim);
-    }
+    const ProjTarget qkv[3] = {
+        {&lw.attn_q, q, static_cast<size_t>(q_dim)},
+        {&lw.attn_k, k, static_cast<size_t>(kv_dim)},
+        {&lw.attn_v, v, static_cast<size_t>(kv_dim)},
+    };
+    ProjectSharedInput(pool, xb, hidden, qkv, 3, q_buf, q_stride, batch, true);
 
-    // 2c & 2d. Parallel RoPE (precomputed) + QK-Norm + KV store
-    const bool has_q_norm = lw.attn_q_norm.Valid();
-    const bool has_k_norm = lw.attn_k_norm.Valid();
-    const float* q_norm_w = has_q_norm ? lw.attn_q_norm.AsF32() : nullptr;
-    const float* k_norm_w = has_k_norm ? lw.attn_k_norm.AsF32() : nullptr;
+    // 2c-2d. Parallel RoPE + QK-Norm + KV store into each token's own KvCache
+    const float* q_norm_w = lw.attn_q_norm.Valid() ? lw.attn_q_norm.AsF32() : nullptr;
+    const float* k_norm_w = lw.attn_k_norm.Valid() ? lw.attn_k_norm.AsF32() : nullptr;
     ParallelTokens(pool, batch, [&](int t) {
       const float* ct = rope_cos + static_cast<size_t>(t) * half_hd;
       const float* st = rope_sin + static_cast<size_t>(t) * half_hd;
       float* qt = q + static_cast<size_t>(t) * q_dim;
       float* kt = k + static_cast<size_t>(t) * kv_dim;
       float* vt = v + static_cast<size_t>(t) * kv_dim;
-      for (int h = 0; h < num_heads; ++h) {
-        float* qh = qt + static_cast<size_t>(h) * head_dim;
-        kernels::ApplyRopeNeoxPrecomputed(qh, ct, st, head_dim);
-        if (has_q_norm) {
-          kernels::RmsNorm(qh, qh, q_norm_w, head_dim, cfg.rms_norm_eps);
-        }
-      }
-      for (int h = 0; h < num_kv_heads; ++h) {
-        float* kh = kt + static_cast<size_t>(h) * head_dim;
-        kernels::ApplyRopeNeoxPrecomputed(kh, ct, st, head_dim);
-        if (has_k_norm) {
-          kernels::RmsNorm(kh, kh, k_norm_w, head_dim, cfg.rms_norm_eps);
-        }
-      }
-      kv.Store(l, pos0 + t, kt, vt);
+      ApplyHeadsRopeAndNorm(qt, num_heads, head_dim, ct, st, q_norm_w, cfg.rms_norm_eps);
+      ApplyHeadsRopeAndNorm(kt, num_kv_heads, head_dim, ct, st, k_norm_w, cfg.rms_norm_eps);
+      items[t].kv->Store(l, items[t].pos, kt, vt);
     });
 
-    // 2e. Causal GQA Attention: fuse 4 query heads per KV head when kv_group == 4
+    // 2e. Causal GQA Attention per token against its own KvCache
     const int att_stride = sp.att_capacity;
-    if (kv_group == 4 && batch >= 4) {
+    if (use_gqa4) {
       pool.Run(0, static_cast<uint64_t>(batch * num_kv_heads), [&](uint64_t idx, size_t tid) {
         const int t = static_cast<int>(idx) / num_kv_heads;
         const int kvh = static_cast<int>(idx) % num_kv_heads;
         const int h0 = kvh * 4;
-        const int seq_len = pos0 + t + 1;
-        const float* q4 = q + (static_cast<size_t>(t) * num_heads + h0) * head_dim;
-        float* att4 = att_all + tid * static_cast<size_t>(4) * att_stride;
-        float* out4 = xb + (static_cast<size_t>(t) * num_heads + h0) * head_dim;
-
-        kernels::AttentionGqa4Q8(q4, kv.KeyPtr(l, kvh, 0), kv.KeyScale(l, kvh, 0),
+        const KvCache& kv = *items[t].kv;
+        kernels::AttentionGqa4Q8(q + (static_cast<size_t>(t) * num_heads + h0) * head_dim,
+                                 kv.KeyPtr(l, kvh, 0), kv.KeyScale(l, kvh, 0),
                                  kv.ValPtr(l, kvh, 0), kv.ValScale(l, kvh, 0),
-                                 seq_len, head_dim, inv_sqrt_hd, att4, out4);
+                                 items[t].pos + 1, head_dim, inv_sqrt_hd,
+                                 att_all + tid * static_cast<size_t>(4) * att_stride,
+                                 xb + (static_cast<size_t>(t) * num_heads + h0) * head_dim);
       });
     } else {
       pool.Run(0, static_cast<uint64_t>(batch * num_heads), [&](uint64_t idx, size_t tid) {
         const int t = static_cast<int>(idx) / num_heads;
         const int h = static_cast<int>(idx) % num_heads;
         const int kvh = h / kv_group;
-        const int seq_len = pos0 + t + 1;
-        const float* qh = q + (static_cast<size_t>(t) * num_heads + h) * head_dim;
-        float* att = att_all + tid * static_cast<size_t>(4) * att_stride;
-        float* out_h = xb + (static_cast<size_t>(t) * num_heads + h) * head_dim;
-
-        kernels::AttentionHeadQ8(qh, kv.KeyPtr(l, kvh, 0), kv.KeyScale(l, kvh, 0),
+        const KvCache& kv = *items[t].kv;
+        kernels::AttentionHeadQ8(q + (static_cast<size_t>(t) * num_heads + h) * head_dim,
+                                 kv.KeyPtr(l, kvh, 0), kv.KeyScale(l, kvh, 0),
                                  kv.ValPtr(l, kvh, 0), kv.ValScale(l, kvh, 0),
-                                 seq_len, head_dim, inv_sqrt_hd, att, out_h);
+                                 items[t].pos + 1, head_dim, inv_sqrt_hd,
+                                 att_all + tid * static_cast<size_t>(4) * att_stride,
+                                 xb + (static_cast<size_t>(t) * num_heads + h) * head_dim);
       });
     }
 
     // 2f. Batched attention output projection
-    QuantizeBatchPacked(pool, lw.attn_output.type, xb, batch, hidden, q_buf, q_stride);
-    MatMulBatchPreQuantized(pool, lw.attn_output, q_buf, q_stride, batch, xb2, hidden);
+    const ProjTarget o_proj = {&lw.attn_output, xb2, static_cast<size_t>(hidden)};
+    ProjectSharedInput(pool, xb, hidden, &o_proj, 1, q_buf, q_stride, batch, false);
 
-    // 2g. Fused Attention Residual Add + Pre-FFN RMSNorm + Packed Activation Quantization
+    // 2g. Fused Attention Residual Add + Pre-FFN RMSNorm + Activation Quantization
     const float* ffn_norm_w = lw.ffn_norm.AsF32();
     const GgmlType gate_type = lw.ffn_gate.type;
     ParallelTokens(pool, batch, [&](int t) {
@@ -578,62 +411,48 @@ void ForwardBatchChunk(const ModelWeights& model,
       float* xbt = xb + static_cast<size_t>(t) * hidden;
       kernels::VecAdd(xt, xb2 + static_cast<size_t>(t) * hidden, hidden);
       kernels::RmsNorm(xbt, xt, ffn_norm_w, hidden, cfg.rms_norm_eps);
-      kernels::QuantizeInputPacked(gate_type, xbt, hidden, q_buf, q_stride, t, batch);
+      QuantizeTokenForBatch(gate_type, xbt, hidden, q_buf, q_stride, t, batch);
     });
 
     // 2h. Batched Fused FFN Gate + Up projections
-    if (lw.ffn_gate.type == lw.ffn_up.type) {
-      MatMulBatch2Fused(pool, lw.ffn_gate, hb, inter, lw.ffn_up, hb2, inter, q_buf, q_stride, batch);
-    } else {
-      MatMulBatchPreQuantized(pool, lw.ffn_gate, q_buf, q_stride, batch, hb, inter);
-      if (!SameInputQuant(lw.ffn_gate.type, lw.ffn_up.type)) {
-        QuantizeBatchPacked(pool, lw.ffn_up.type, xb, batch, hidden, q_buf, q_stride);
-      }
-      MatMulBatchPreQuantized(pool, lw.ffn_up, q_buf, q_stride, batch, hb2, inter);
-    }
+    const ProjTarget ffn_gu[2] = {
+        {&lw.ffn_gate, hb, static_cast<size_t>(inter)},
+        {&lw.ffn_up, hb2, static_cast<size_t>(inter)},
+    };
+    ProjectSharedInput(pool, xb, hidden, ffn_gu, 2, q_buf, q_stride, batch, true);
 
-    // 2i. Fused SwiGLU + Packed Activation Quantization -> Batched Down projection (into xb2, fused into next layer!)
+    // 2i. Fused SwiGLU + Activation Quantization -> Batched Down projection
     const GgmlType down_type = lw.ffn_down.type;
     ParallelTokens(pool, batch, [&](int t) {
       float* hbt = hb + static_cast<size_t>(t) * inter;
-      const float* hb2t = hb2 + static_cast<size_t>(t) * inter;
-      kernels::SwiGLU(hbt, hbt, hb2t, inter);
-      kernels::QuantizeInputPacked(down_type, hbt, inter, q_buf, q_stride, t, batch);
+      kernels::SwiGLU(hbt, hbt, hb2 + static_cast<size_t>(t) * inter, inter);
+      QuantizeTokenForBatch(down_type, hbt, inter, q_buf, q_stride, t, batch);
     });
-    MatMulBatchPreQuantized(pool, lw.ffn_down, q_buf, q_stride, batch, xb2, hidden);
+    const ProjTarget ffn_d = {&lw.ffn_down, xb2, static_cast<size_t>(hidden)};
+    ProjectSharedInput(pool, hb, inter, &ffn_d, 1, q_buf, q_stride, batch, true);
   }
 
-  kv.set_current_len(pos0 + batch);
-
-  // 3. Final FFN residual + Final RMSNorm + LM Head on the LAST token only
-  if (compute_last_logits) {
-    float* x_last = x + static_cast<size_t>(batch - 1) * hidden;
-    const float* xb2_last = xb2 + static_cast<size_t>(batch - 1) * hidden;
-    kernels::VecAdd(x_last, xb2_last, hidden);
-    kernels::RmsNorm(x_last, x_last, model.output_norm.AsF32(), hidden, cfg.rms_norm_eps);
-    MatMulParallel(pool, model.output, x_last, sp.logits.get(), q_buf);
-  }
-}
-
-}  // namespace
-
-void ForwardPrefill(const ModelWeights& model,
-                    KvCache& kv,
-                    Scratchpad& sp,
-                    hwy::ThreadPool& pool,
-                    const int32_t* tokens,
-                    int n_tokens) {
-  int pos = 0;
-  while (pos < n_tokens) {
-    const int chunk = std::min(Scratchpad::kPrefillBatch, n_tokens - pos);
-    const bool is_last = (pos + chunk == n_tokens);
-    if (chunk == 1) {
-      ForwardToken(model, kv, sp, pool, tokens[pos], pos, is_last);
-    } else {
-      ForwardBatchChunk(model, kv, sp, pool, tokens + pos, pos, chunk, is_last);
+  // Update each KvCache's populated length
+  for (int t = 0; t < batch; ++t) {
+    const int new_len = items[t].pos + 1;
+    if (new_len > items[t].kv->current_len()) {
+      items[t].kv->set_current_len(new_len);
     }
-    pos += chunk;
   }
+
+  // 3. Final FFN residual + Final RMSNorm + batched LM Head only for tokens needing logits
+  if (n_logits <= 0) return;
+  const float* out_norm_w = model.output_norm.AsF32();
+  for (int t = 0; t < batch; ++t) {
+    const int slot = items[t].logit_slot;
+    if (slot < 0) continue;
+    float* xt = x + static_cast<size_t>(t) * hidden;
+    float* dst = xb + static_cast<size_t>(slot) * hidden;
+    kernels::VecAdd(xt, xb2 + static_cast<size_t>(t) * hidden, hidden);
+    kernels::RmsNorm(dst, xt, out_norm_w, hidden, cfg.rms_norm_eps);
+  }
+  const ProjTarget lm_head = {&model.output, sp.logits.get(), static_cast<size_t>(cfg.vocab_size)};
+  ProjectSharedInput(pool, xb, hidden, &lm_head, 1, q_buf, q_stride, n_logits, false);
 }
 
 }  // namespace hymt

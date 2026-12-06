@@ -112,8 +112,6 @@ int main(int argc, char** argv) {
                info.num_layers, info.hidden_size, info.num_heads, info.num_kv_heads,
                info.vocab_size, engine->SimdTargetName().c_str());
 
-  auto session = engine->CreateSession();
-
   auto stream_cb = [](const std::string& piece) -> bool {
     std::cout << piece << std::flush;
     return true;
@@ -121,12 +119,12 @@ int main(int argc, char** argv) {
 
   hymt::GenerateStats stats;
   if (!raw_prompt.empty()) {
-    session->Chat(raw_prompt, "", gen_opts, stream_cb, &stats);
+    engine->Chat(raw_prompt, "", gen_opts, stream_cb, &stats);
   } else {
     if (text.empty()) {
       text = "人工智能正在深刻改变软件开发与跨语言交流的方式。";
     }
-    session->Translate(text, lang, gen_opts, stream_cb, &stats);
+    engine->Translate(text, lang, gen_opts, stream_cb, &stats);
   }
   std::cout << "\n";
 

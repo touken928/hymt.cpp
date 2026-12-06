@@ -4,7 +4,6 @@ from ._hymt import (
     GenerateOptions,
     GenerateStats,
     ModelInfo,
-    Session,
 )
 
 __all__ = [
@@ -13,5 +12,4 @@ __all__ = [
     "GenerateOptions",
     "GenerateStats",
     "ModelInfo",
-    "Session",
 ]

@@ -12,8 +12,14 @@
 #include "tokenizer/bpe_tokenizer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -25,6 +31,8 @@
 namespace hymt {
 
 namespace {
+
+using Clock = std::chrono::steady_clock;
 
 // Returns the length of the longest prefix of `s` that does not end in an
 // incomplete multi-byte UTF-8 sequence (O(1): inspects at most the last 3 bytes).
@@ -45,6 +53,199 @@ size_t Utf8CompletePrefixLen(const std::string& s) {
   return (n - lead_pos < expected) ? lead_pos : n;
 }
 
+int DetectPhysicalCores() {
+  size_t phys_cores = 0;
+#ifdef _WIN32
+  DWORD len = 0;
+  GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+  if (len > 0) {
+    std::vector<uint8_t> buf(len);
+    if (GetLogicalProcessorInformationEx(
+            RelationProcessorCore,
+            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
+      size_t off = 0;
+      while (off < len) {
+        const auto* info =
+            reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
+        if (info->Relationship == RelationProcessorCore) ++phys_cores;
+        off += info->Size;
+      }
+    }
+  }
+#endif
+  if (phys_cores == 0) {
+    hwy::Topology topo;
+    for (const auto& pkg : topo.packages) {
+      phys_cores += pkg.cores.size();
+    }
+  }
+  if (phys_cores > 0) return static_cast<int>(phys_cores);
+  unsigned hw = std::thread::hardware_concurrency();
+  return hw >= 8 ? static_cast<int>(hw / 2) : (hw > 0 ? static_cast<int>(hw) : 4);
+}
+
+// Per-request channel between caller thread and batch worker.
+// Stream callbacks always execute on the caller thread so slow I/O or Python GIL never
+// stalls other concurrent requests in the batch.
+struct Request {
+  std::vector<int32_t> prompt_tokens;
+  GenerateOptions gen_opts;
+  bool want_stream = false;
+
+  std::mutex mu;
+  std::condition_variable cv;
+  std::deque<std::string> chunks;
+  std::vector<int32_t> output_tokens;
+  GenerateStats stats;
+  std::atomic<bool> cancelled{false};
+  bool done = false;
+
+  bool IsCancelled() const { return cancelled.load(std::memory_order_relaxed); }
+
+  void PushChunk(std::string chunk) {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      chunks.push_back(std::move(chunk));
+    }
+    cv.notify_one();
+  }
+
+  void Finish(std::vector<int32_t> out, const GenerateStats& st) {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      output_tokens = std::move(out);
+      stats = st;
+      done = true;
+    }
+    cv.notify_one();
+  }
+};
+
+// Manages lazy Q8_0 KV cache allocation, hysteresis auto-shrink, and idle memory release.
+// Owned exclusively by the batch worker thread.
+class KvPool {
+ public:
+  void Init(const ModelConfig* cfg, int max_ctx, int max_batch) {
+    cfg_ = cfg;
+    max_ctx_ = max_ctx;
+    max_batch_ = max_batch;
+    initial_cap_ = std::min(KvCache::kInitialCapacity, max_ctx);
+  }
+
+  int initial_cap() const { return initial_cap_; }
+
+  std::unique_ptr<KvCache> Acquire() {
+    if (!free_.empty()) {
+      auto kv = std::move(free_.back());
+      free_.pop_back();
+      kv->Reset();
+      return kv;
+    }
+    auto kv = std::make_unique<KvCache>();
+    kv->Init(*cfg_, max_ctx_);
+    return kv;
+  }
+
+  void Release(std::unique_ptr<KvCache> kv, int peak_len) {
+    if (!kv) return;
+    if (kv->capacity() > initial_cap_) {
+      if (peak_len <= initial_cap_) {
+        if (++short_streak_ >= kShrinkAfterShortRuns) {
+          kv->ShrinkToInitial();
+          short_streak_ = 0;
+        }
+      } else {
+        short_streak_ = 0;
+      }
+    }
+    if (static_cast<int>(free_.size()) >= max_batch_) return;
+    kv->Reset();
+    free_.push_back(std::move(kv));
+  }
+
+  // When completely idle, keep at most 1 warm KV cache (preferring the smallest capacity)
+  // and shrink the scratchpad attention buffer if no expanded cache remains.
+  void TrimIdle(Scratchpad& sp) {
+    if (free_.size() > 1) {
+      auto smallest = std::min_element(
+          free_.begin(), free_.end(),
+          [](const auto& a, const auto& b) { return a->capacity() < b->capacity(); });
+      std::iter_swap(free_.begin(), smallest);
+      free_.resize(1);
+    }
+    if (free_.empty() || free_[0]->capacity() <= initial_cap_) {
+      sp.ShrinkAtt(initial_cap_);
+    }
+  }
+
+ private:
+  static constexpr int kShrinkAfterShortRuns = 8;
+
+  const ModelConfig* cfg_ = nullptr;
+  int max_ctx_ = 0;
+  int max_batch_ = 1;
+  int initial_cap_ = 0;
+  int short_streak_ = 0;
+  std::vector<std::unique_ptr<KvCache>> free_;
+};
+
+struct ActiveSlot {
+  enum class Phase { kPrefill, kDecode };
+
+  std::shared_ptr<Request> req;
+  std::unique_ptr<KvCache> kv;
+  Sampler sampler;
+  std::vector<int32_t> history;
+  std::vector<int32_t> generated;
+  std::string utf8_pending;
+
+  Phase phase = Phase::kPrefill;
+  int n_prompt = 0;
+  int prefill_pos = 0;
+  int pos = 0;
+  int32_t next_input_token = 0;
+  int logit_slot = -1;
+
+  Clock::time_point t_prefill_start{};
+  Clock::time_point t_prefill_end{};
+  Clock::time_point t_decode_start{};
+
+  void EmitToken(const BpeTokenizer& tokenizer, int32_t token_id) {
+    if (!req->want_stream || req->IsCancelled()) return;
+    utf8_pending += tokenizer.DecodeToken(token_id, true);
+    const size_t emit_len = Utf8CompletePrefixLen(utf8_pending);
+    if (emit_len == 0) return;
+    if (emit_len == utf8_pending.size()) {
+      req->PushChunk(std::move(utf8_pending));
+      utf8_pending.clear();
+    } else {
+      req->PushChunk(utf8_pending.substr(0, emit_len));
+      utf8_pending.erase(0, emit_len);
+    }
+  }
+
+  void FlushStream() {
+    if (req->want_stream && !req->IsCancelled() && !utf8_pending.empty()) {
+      req->PushChunk(std::move(utf8_pending));
+      utf8_pending.clear();
+    }
+  }
+
+  GenerateStats BuildStats(Clock::time_point now) const {
+    GenerateStats st;
+    st.prompt_tokens = n_prompt;
+    st.generated_tokens = static_cast<int>(generated.size());
+    if (phase == Phase::kPrefill) {
+      st.prefill_ms = std::chrono::duration<double, std::milli>(now - t_prefill_start).count();
+    } else {
+      st.prefill_ms =
+          std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
+      st.decode_ms = std::chrono::duration<double, std::milli>(now - t_decode_start).count();
+    }
+    return st;
+  }
+};
+
 }  // namespace
 
 struct Engine::Impl {
@@ -52,29 +253,209 @@ struct Engine::Impl {
   ModelWeights weights;
   BpeTokenizer tokenizer;
   ModelInfo info;
-  EngineOptions opts;
+  int max_ctx = 32768;
+  int max_batch = 8;
+
+  // Owned exclusively by `worker` thread once started.
   std::unique_ptr<hwy::ThreadPool> pool;
-};
-
-struct Session::Impl {
-  static constexpr int kShrinkAfterShortRuns = 8;
-
-  const Engine::Impl* engine = nullptr;
-  KvCache kv;
   Scratchpad sp;
-  Sampler sampler;
-  int short_run_streak = 0;
+  KvPool kv_pool;
 
-  bool EnsureCapacity(int required_len) {
-    if (!kv.Reserve(required_len)) return false;
-    sp.EnsureAttCapacity(kv.capacity());
+  // Request submission queue (protected by `mu`).
+  mutable std::mutex mu;
+  mutable std::condition_variable cv;
+  mutable std::deque<std::shared_ptr<Request>> pending;
+  bool stop = false;
+  std::thread worker;
+
+  ~Impl() {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      stop = true;
+    }
+    cv.notify_one();
+    if (worker.joinable()) worker.join();
+  }
+
+  void CompleteSlot(std::vector<ActiveSlot>& active, size_t idx) {
+    ActiveSlot& slot = active[idx];
+    slot.FlushStream();
+    const GenerateStats st = slot.BuildStats(Clock::now());
+    const int peak_len = slot.kv ? slot.kv->current_len() : 0;
+    slot.req->Finish(std::move(slot.generated), st);
+    kv_pool.Release(std::move(slot.kv), peak_len);
+    active.erase(active.begin() + static_cast<ptrdiff_t>(idx));
+  }
+
+  // Returns false when the engine is shutting down and all queued work is drained.
+  bool WaitAndAdmit(std::vector<ActiveSlot>& active, bool& spinning) {
+    std::unique_lock<std::mutex> lk(mu);
+    if (active.empty() && pending.empty()) {
+      if (spinning) {
+        pool->SetWaitMode(hwy::PoolWaitMode::kBlock);
+        spinning = false;
+      }
+      kv_pool.TrimIdle(sp);
+      cv.wait(lk, [&]() { return stop || !pending.empty(); });
+      if (stop && pending.empty()) return false;
+    }
+
+    while (static_cast<int>(active.size()) < max_batch && !pending.empty()) {
+      auto req = std::move(pending.front());
+      pending.pop_front();
+      const int n_prompt = std::min<int>(static_cast<int>(req->prompt_tokens.size()), max_ctx - 1);
+      if (req->IsCancelled() || n_prompt <= 0 || req->gen_opts.max_new_tokens <= 0) {
+        req->Finish({}, {});
+        continue;
+      }
+      ActiveSlot slot;
+      slot.req = std::move(req);
+      slot.kv = kv_pool.Acquire();
+      slot.sampler.Reset(slot.req->gen_opts.seed);
+      slot.n_prompt = n_prompt;
+      slot.history.assign(slot.req->prompt_tokens.begin(),
+                          slot.req->prompt_tokens.begin() + static_cast<ptrdiff_t>(n_prompt));
+      slot.t_prefill_start = Clock::now();
+      active.push_back(std::move(slot));
+    }
     return true;
   }
 
-  void ShrinkToInitial() {
-    kv.ShrinkToInitial();
-    sp.ShrinkAtt(kv.capacity());
-    short_run_streak = 0;
+  void DropCancelled(std::vector<ActiveSlot>& active) {
+    for (size_t i = 0; i < active.size();) {
+      if (active[i].req->IsCancelled()) {
+        CompleteSlot(active, i);
+      } else {
+        ++i;
+      }
+    }
+  }
+
+  void BuildBatch(std::vector<ActiveSlot>& active, std::vector<BatchToken>& items) {
+    items.clear();
+    int n_logits = 0;
+    int max_att_needed = kv_pool.initial_cap();
+
+    // Priority 1: all Decode slots (1 token each, keeps streaming latency smooth).
+    for (size_t i = 0; i < active.size();) {
+      ActiveSlot& slot = active[i];
+      slot.logit_slot = -1;
+      if (slot.phase != ActiveSlot::Phase::kDecode) {
+        ++i;
+        continue;
+      }
+      if (!slot.kv->Reserve(slot.pos + 1)) {
+        CompleteSlot(active, i);
+        continue;
+      }
+      max_att_needed = std::max(max_att_needed, slot.kv->capacity());
+      slot.logit_slot = n_logits++;
+      items.push_back(BatchToken{slot.next_input_token, slot.pos, slot.kv.get(), slot.logit_slot});
+      ++i;
+    }
+
+    // Priority 2: Chunked Prefill fills remaining token budget (Scratchpad::kPrefillBatch = 128).
+    int budget = Scratchpad::kPrefillBatch - static_cast<int>(items.size());
+    for (size_t i = 0; i < active.size() && budget > 0;) {
+      ActiveSlot& slot = active[i];
+      if (slot.phase != ActiveSlot::Phase::kPrefill) {
+        ++i;
+        continue;
+      }
+      const int chunk = std::min(budget, slot.n_prompt - slot.prefill_pos);
+      if (!slot.kv->Reserve(slot.prefill_pos + chunk)) {
+        CompleteSlot(active, i);
+        continue;
+      }
+      max_att_needed = std::max(max_att_needed, slot.kv->capacity());
+      const bool is_last = (slot.prefill_pos + chunk == slot.n_prompt);
+      for (int k = 0; k < chunk; ++k) {
+        const int p = slot.prefill_pos + k;
+        const int lslot = (is_last && k == chunk - 1) ? (slot.logit_slot = n_logits++) : -1;
+        items.push_back(
+            BatchToken{slot.req->prompt_tokens[static_cast<size_t>(p)], p, slot.kv.get(), lslot});
+      }
+      slot.prefill_pos += chunk;
+      budget -= chunk;
+      ++i;
+    }
+
+    if (!items.empty()) {
+      sp.EnsureAttCapacity(max_att_needed);
+    }
+  }
+
+  void ProcessOutputs(std::vector<ActiveSlot>& active) {
+    const int vocab_size = weights.config.vocab_size;
+    for (size_t i = 0; i < active.size();) {
+      ActiveSlot& slot = active[i];
+      if (slot.logit_slot < 0) {
+        ++i;
+        continue;
+      }
+
+      if (slot.phase == ActiveSlot::Phase::kPrefill) {
+        slot.t_prefill_end = Clock::now();
+        slot.t_decode_start = slot.t_prefill_end;
+        slot.pos = slot.n_prompt;
+      } else {
+        ++slot.pos;
+      }
+
+      float* logits =
+          sp.logits.get() + static_cast<size_t>(slot.logit_slot) * static_cast<size_t>(vocab_size);
+      const int32_t next_id =
+          slot.sampler.Sample(logits, vocab_size, slot.history, slot.req->gen_opts);
+
+      bool done = tokenizer.IsStopToken(next_id);
+      if (!done) {
+        slot.generated.push_back(next_id);
+        slot.history.push_back(next_id);
+        slot.EmitToken(tokenizer, next_id);
+
+        if (static_cast<int>(slot.generated.size()) >= slot.req->gen_opts.max_new_tokens ||
+            slot.pos >= max_ctx || slot.req->IsCancelled()) {
+          done = true;
+        } else {
+          slot.phase = ActiveSlot::Phase::kDecode;
+          slot.next_input_token = next_id;
+        }
+      }
+
+      if (done) {
+        CompleteSlot(active, i);
+      } else {
+        ++i;
+      }
+    }
+  }
+
+  void WorkerLoop() {
+    std::vector<ActiveSlot> active;
+    active.reserve(static_cast<size_t>(max_batch));
+    std::vector<BatchToken> items;
+    items.reserve(static_cast<size_t>(Scratchpad::kPrefillBatch));
+    bool spinning = false;
+
+    while (WaitAndAdmit(active, spinning)) {
+      if (active.empty()) continue;
+      if (!spinning) {
+        pool->SetWaitMode(hwy::PoolWaitMode::kSpin);
+        spinning = true;
+      }
+      DropCancelled(active);
+      if (active.empty()) continue;
+
+      BuildBatch(active, items);
+      if (items.empty()) continue;
+
+      ForwardBatch(weights, sp, *pool, items.data(), static_cast<int>(items.size()));
+      ProcessOutputs(active);
+    }
+
+    if (spinning) {
+      pool->SetWaitMode(hwy::PoolWaitMode::kBlock);
+    }
   }
 };
 
@@ -83,24 +464,14 @@ Engine::~Engine() = default;
 Engine::Engine(Engine&&) noexcept = default;
 Engine& Engine::operator=(Engine&&) noexcept = default;
 
-Session::Session(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
-Session::~Session() = default;
-Session::Session(Session&&) noexcept = default;
-Session& Session::operator=(Session&&) noexcept = default;
-
 std::unique_ptr<Engine> Engine::Load(const std::string& gguf_path,
                                      const EngineOptions& opts,
                                      std::string* out_error) {
   auto impl = std::make_unique<Impl>();
-  impl->opts = opts;
 
-  if (!impl->gguf.Load(gguf_path, out_error)) {
-    return nullptr;
-  }
-  if (!impl->weights.LoadFromGguf(impl->gguf, out_error)) {
-    return nullptr;
-  }
-  if (!impl->tokenizer.LoadFromGguf(impl->gguf, out_error)) {
+  if (!impl->gguf.Load(gguf_path, out_error) ||
+      !impl->weights.LoadFromGguf(impl->gguf, out_error) ||
+      !impl->tokenizer.LoadFromGguf(impl->gguf, out_error)) {
     return nullptr;
   }
 
@@ -117,56 +488,93 @@ std::unique_ptr<Engine> Engine::Load(const std::string& gguf_path,
   impl->info.max_position_embeddings = cfg.max_position_embeddings;
   impl->info.rope_freq_base = cfg.rope_freq_base;
 
-  int n_threads = opts.num_threads;
-  if (n_threads <= 0) {
-    // Detect exact physical core count (handles hybrid P+E CPUs like 4P+8E = 12 cores / 16 LPs)
-    size_t phys_cores = 0;
-#ifdef _WIN32
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (len > 0) {
-      std::vector<uint8_t> buf(len);
-      if (GetLogicalProcessorInformationEx(
-              RelationProcessorCore,
-              reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
-        size_t off = 0;
-        while (off < len) {
-          const auto* info =
-              reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
-          if (info->Relationship == RelationProcessorCore) ++phys_cores;
-          off += info->Size;
-        }
-      }
-    }
-#endif
-    if (phys_cores == 0) {
-      hwy::Topology topo;
-      for (const auto& pkg : topo.packages) {
-        phys_cores += pkg.cores.size();
-      }
-    }
-    if (phys_cores > 0) {
-      n_threads = static_cast<int>(phys_cores);
-    } else {
-      unsigned hw = std::thread::hardware_concurrency();
-      n_threads = hw >= 8 ? static_cast<int>(hw / 2) : (hw > 0 ? static_cast<int>(hw) : 4);
-    }
-  }
-  // hwy::ThreadPool(num_worker_threads) spawns additional workers besides the main thread
+  impl->max_ctx = std::clamp(opts.max_context > 0 ? opts.max_context : 32768,
+                             2, std::max(2, cfg.max_position_embeddings));
+  impl->max_batch = std::clamp(opts.max_batch > 0 ? opts.max_batch : 8,
+                               1, Scratchpad::kPrefillBatch);
+
+  const int n_threads = opts.num_threads > 0 ? opts.num_threads : DetectPhysicalCores();
   const size_t workers = n_threads > 1 ? static_cast<size_t>(n_threads - 1) : 0;
   impl->pool = std::make_unique<hwy::ThreadPool>(workers);
+  impl->kv_pool.Init(&cfg, impl->max_ctx, impl->max_batch);
+  impl->sp.Init(cfg, impl->kv_pool.initial_cap(), impl->pool->NumWorkers(), impl->max_batch);
 
+  impl->worker = std::thread(&Impl::WorkerLoop, impl.get());
   return std::unique_ptr<Engine>(new Engine(std::move(impl)));
 }
 
-std::unique_ptr<Session> Engine::CreateSession(int max_context) const {
-  auto s_impl = std::make_unique<Session::Impl>();
-  s_impl->engine = impl_.get();
-  int ctx = max_context > 0 ? max_context : impl_->opts.max_context;
-  ctx = std::clamp(ctx, 2, std::max(2, impl_->weights.config.max_position_embeddings));
-  s_impl->kv.Init(impl_->weights.config, ctx);
-  s_impl->sp.Init(impl_->weights.config, s_impl->kv.capacity(), impl_->pool->NumWorkers());
-  return std::unique_ptr<Session>(new Session(std::move(s_impl)));
+std::vector<int32_t> Engine::GenerateTokens(
+    const std::vector<int32_t>& prompt_tokens,
+    const GenerateOptions& gen_opts,
+    std::function<bool(const std::string&)> stream_cb,
+    GenerateStats* out_stats) const {
+  if (prompt_tokens.empty() || gen_opts.max_new_tokens <= 0) {
+    if (out_stats) *out_stats = GenerateStats{};
+    return {};
+  }
+
+  auto req = std::make_shared<Request>();
+  req->prompt_tokens = prompt_tokens;
+  req->gen_opts = gen_opts;
+  req->want_stream = static_cast<bool>(stream_cb);
+
+  {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->pending.push_back(req);
+  }
+  impl_->cv.notify_one();
+
+  // Caller thread consumes stream chunks (so slow I/O or Python GIL never blocks the batch worker).
+  std::unique_lock<std::mutex> lk(req->mu);
+  while (true) {
+    req->cv.wait(lk, [&]() { return req->done || !req->chunks.empty(); });
+    while (!req->chunks.empty()) {
+      std::string chunk = std::move(req->chunks.front());
+      req->chunks.pop_front();
+      if (stream_cb && !req->IsCancelled()) {
+        lk.unlock();
+        bool cont = false;
+        try {
+          cont = stream_cb(chunk);
+        } catch (...) {
+          req->cancelled.store(true, std::memory_order_relaxed);
+          lk.lock();
+          req->cv.wait(lk, [&]() { return req->done; });
+          throw;
+        }
+        lk.lock();
+        if (!cont) {
+          req->cancelled.store(true, std::memory_order_relaxed);
+        }
+      }
+    }
+    if (req->done) break;
+  }
+
+  if (out_stats) *out_stats = req->stats;
+  return std::move(req->output_tokens);
+}
+
+std::string Engine::Chat(const std::string& user_prompt,
+                         const std::string& system_prompt,
+                         const GenerateOptions& gen_opts,
+                         std::function<bool(const std::string&)> stream_cb,
+                         GenerateStats* out_stats) const {
+  const std::string formatted = impl_->tokenizer.FormatChatPrompt(user_prompt, system_prompt);
+  const auto ids = impl_->tokenizer.Encode(formatted, true);
+  const auto out_ids = GenerateTokens(ids, gen_opts, std::move(stream_cb), out_stats);
+  return impl_->tokenizer.Decode(out_ids, true);
+}
+
+std::string Engine::Translate(const std::string& text,
+                              const std::string& target_lang,
+                              const GenerateOptions& gen_opts,
+                              std::function<bool(const std::string&)> stream_cb,
+                              GenerateStats* out_stats) const {
+  const std::string formatted = impl_->tokenizer.FormatTranslatePrompt(text, target_lang);
+  const auto ids = impl_->tokenizer.Encode(formatted, true);
+  const auto out_ids = GenerateTokens(ids, gen_opts, std::move(stream_cb), out_stats);
+  return impl_->tokenizer.Decode(out_ids, true);
 }
 
 const ModelInfo& Engine::Info() const {
@@ -187,143 +595,6 @@ std::string Engine::Decode(const std::vector<int32_t>& tokens) const {
 
 std::string Engine::DecodeToken(int32_t token_id) const {
   return impl_->tokenizer.DecodeToken(token_id, true);
-}
-
-void Session::Reset() {
-  impl_->kv.Reset();
-}
-
-void Session::ShrinkToFit() {
-  impl_->ShrinkToInitial();
-}
-
-std::vector<int32_t> Session::GenerateTokens(
-    const std::vector<int32_t>& prompt_tokens,
-    const GenerateOptions& gen_opts,
-    std::function<bool(const std::string&)> stream_cb,
-    GenerateStats* out_stats) {
-  std::vector<int32_t> generated;
-  if (prompt_tokens.empty()) return generated;
-
-  const Engine::Impl& eng = *impl_->engine;
-  impl_->kv.Reset();
-  impl_->sampler.Reset(gen_opts.seed);
-
-  const int max_ctx = impl_->kv.max_seq_len();
-  const int n_prompt = std::min<int>(static_cast<int>(prompt_tokens.size()), max_ctx - 1);
-
-  // Enable spin-wait mode during active generation to eliminate OS futex wakeup latency
-  // across the ~160 ThreadPool barriers per token; restore kBlock on scope exit for 0% idle CPU.
-  struct SpinGuard {
-    hwy::ThreadPool& pool;
-    explicit SpinGuard(hwy::ThreadPool& p) : pool(p) {
-      pool.SetWaitMode(hwy::PoolWaitMode::kSpin);
-    }
-    ~SpinGuard() { pool.SetWaitMode(hwy::PoolWaitMode::kBlock); }
-  } spin_guard(*eng.pool);
-
-  using Clock = std::chrono::steady_clock;
-  const auto t_prefill_start = Clock::now();
-
-  // 1. Batched Prefill (up to 128-token L1-tiled 2D GEMM chunks, computing logits only on the final prompt token)
-  if (n_prompt <= 0 || !impl_->EnsureCapacity(n_prompt)) {
-    return generated;
-  }
-  ForwardPrefill(eng.weights, impl_->kv, impl_->sp, *eng.pool, prompt_tokens.data(), n_prompt);
-  const auto t_prefill_end = Clock::now();
-
-  // 2. Autoregressive Decode (zero heap allocations inside ForwardToken)
-  std::vector<int32_t> history(prompt_tokens.begin(),
-                               prompt_tokens.begin() + static_cast<ptrdiff_t>(n_prompt));
-  const int vocab_size = eng.weights.config.vocab_size;
-  const auto t_decode_start = Clock::now();
-
-  int pos = n_prompt;
-  std::string utf8_pending;
-  bool stopped_by_cb = false;
-  for (int step = 0; step < gen_opts.max_new_tokens && pos < max_ctx; ++step) {
-    int32_t next_id = impl_->sampler.Sample(impl_->sp.logits.get(), vocab_size, history, gen_opts);
-    if (eng.tokenizer.IsStopToken(next_id)) {
-      break;
-    }
-    generated.push_back(next_id);
-    history.push_back(next_id);
-
-    if (stream_cb) {
-      utf8_pending += eng.tokenizer.DecodeToken(next_id, true);
-      const size_t emit_len = Utf8CompletePrefixLen(utf8_pending);
-      if (emit_len > 0) {
-        const bool full = (emit_len == utf8_pending.size());
-        const bool cont = stream_cb(full ? utf8_pending : utf8_pending.substr(0, emit_len));
-        if (full) {
-          utf8_pending.clear();
-        } else {
-          utf8_pending.erase(0, emit_len);
-        }
-        if (!cont) {
-          stopped_by_cb = true;
-          break;
-        }
-      }
-    }
-
-    if (step + 1 >= gen_opts.max_new_tokens || pos + 1 >= max_ctx ||
-        !impl_->EnsureCapacity(pos + 1)) {
-      break;
-    }
-    ForwardToken(eng.weights, impl_->kv, impl_->sp, *eng.pool, next_id, pos, true);
-    ++pos;
-  }
-  if (stream_cb && !stopped_by_cb && !utf8_pending.empty()) {
-    stream_cb(utf8_pending);
-  }
-  const auto t_decode_end = Clock::now();
-
-  if (out_stats) {
-    out_stats->prompt_tokens = n_prompt;
-    out_stats->generated_tokens = static_cast<int>(generated.size());
-    out_stats->prefill_ms =
-        std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
-    out_stats->decode_ms =
-        std::chrono::duration<double, std::milli>(t_decode_end - t_decode_start).count();
-  }
-
-  // Hysteresis auto-shrink: after kShrinkAfterShortRuns consecutive short requests,
-  // release expanded KV/attention memory back to initial capacity (4096) to avoid
-  // holding peak memory indefinitely while preventing thrashing on mixed traffic.
-  const int initial_cap = std::min(KvCache::kInitialCapacity, max_ctx);
-  if (impl_->kv.capacity() > initial_cap) {
-    if (impl_->kv.current_len() <= initial_cap) {
-      if (++impl_->short_run_streak >= Session::Impl::kShrinkAfterShortRuns) {
-        impl_->ShrinkToInitial();
-      }
-    } else {
-      impl_->short_run_streak = 0;
-    }
-  }
-  return generated;
-}
-
-std::string Session::Chat(const std::string& user_prompt,
-                          const std::string& system_prompt,
-                          const GenerateOptions& gen_opts,
-                          std::function<bool(const std::string&)> stream_cb,
-                          GenerateStats* out_stats) {
-  const std::string formatted = impl_->engine->tokenizer.FormatChatPrompt(user_prompt, system_prompt);
-  const auto ids = impl_->engine->tokenizer.Encode(formatted, true);
-  const auto out_ids = GenerateTokens(ids, gen_opts, std::move(stream_cb), out_stats);
-  return impl_->engine->tokenizer.Decode(out_ids, true);
-}
-
-std::string Session::Translate(const std::string& text,
-                               const std::string& target_lang,
-                               const GenerateOptions& gen_opts,
-                               std::function<bool(const std::string&)> stream_cb,
-                               GenerateStats* out_stats) {
-  const std::string formatted = impl_->engine->tokenizer.FormatTranslatePrompt(text, target_lang);
-  const auto ids = impl_->engine->tokenizer.Encode(formatted, true);
-  const auto out_ids = GenerateTokens(ids, gen_opts, std::move(stream_cb), out_stats);
-  return impl_->engine->tokenizer.Decode(out_ids, true);
 }
 
 }  // namespace hymt

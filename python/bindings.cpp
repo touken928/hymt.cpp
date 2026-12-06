@@ -44,7 +44,7 @@ nb::str DecodeUtf8Replace(const std::string& s) {
   return nb::steal<nb::str>(obj);
 }
 
-// Wraps an optional Python stream callback so it safely acquires the GIL per token
+// Wraps an optional Python stream callback so it safely acquires the GIL per chunk
 // while C++ inference executes with the GIL released.
 std::function<bool(const std::string&)> WrapStreamCallback(
     const std::optional<nb::callable>& py_cb,
@@ -100,7 +100,8 @@ NB_MODULE(_hymt, m) {
   nb::class_<hymt::EngineOptions>(m, "EngineOptions")
       .def(nb::init<>())
       .def_rw("num_threads", &hymt::EngineOptions::num_threads)
-      .def_rw("max_context", &hymt::EngineOptions::max_context);
+      .def_rw("max_context", &hymt::EngineOptions::max_context)
+      .def_rw("max_batch", &hymt::EngineOptions::max_batch);
 
   nb::class_<hymt::GenerateOptions>(m, "GenerateOptions")
       .def(nb::init<>())
@@ -144,12 +145,39 @@ NB_MODULE(_hymt, m) {
                ", dim=" + std::to_string(info.hidden_size) + ")";
       });
 
-  nb::class_<hymt::Session>(m, "Session")
-      .def("reset", &hymt::Session::Reset)
-      .def("shrink_to_fit", &hymt::Session::ShrinkToFit)
+  const hymt::EngineOptions kDefEng{};
+  const hymt::GenerateOptions kDefGen{};
+
+  nb::class_<hymt::Engine>(m, "Engine")
+      .def_static(
+          "load",
+          [](const std::string& gguf_path,
+             int num_threads,
+             int max_context,
+             int max_batch) -> std::unique_ptr<hymt::Engine> {
+            hymt::EngineOptions opts;
+            opts.num_threads = num_threads;
+            opts.max_context = max_context;
+            opts.max_batch = max_batch;
+            std::string err;
+            std::unique_ptr<hymt::Engine> engine;
+            {
+              nb::gil_scoped_release release;
+              engine = hymt::Engine::Load(gguf_path, opts, &err);
+            }
+            if (!engine) {
+              throw std::runtime_error(err.empty() ? "Failed to load GGUF model" : err);
+            }
+            return engine;
+          },
+          nb::arg("gguf_path"),
+          nb::kw_only(),
+          nb::arg("num_threads") = kDefEng.num_threads,
+          nb::arg("max_context") = kDefEng.max_context,
+          nb::arg("max_batch") = kDefEng.max_batch)
       .def(
           "translate",
-          [](hymt::Session& self,
+          [](const hymt::Engine& self,
              const std::string& text,
              const std::string& target_lang,
              int max_new_tokens,
@@ -169,17 +197,17 @@ NB_MODULE(_hymt, m) {
           nb::arg("text"),
           nb::arg("target_lang") = "English",
           nb::kw_only(),
-          nb::arg("max_new_tokens") = 512,
-          nb::arg("temperature") = 0.0f,
-          nb::arg("top_k") = 20,
-          nb::arg("top_p") = 0.8f,
-          nb::arg("repetition_penalty") = 1.05f,
-          nb::arg("seed") = 42,
+          nb::arg("max_new_tokens") = kDefGen.max_new_tokens,
+          nb::arg("temperature") = kDefGen.temperature,
+          nb::arg("top_k") = kDefGen.top_k,
+          nb::arg("top_p") = kDefGen.top_p,
+          nb::arg("repetition_penalty") = kDefGen.repetition_penalty,
+          nb::arg("seed") = kDefGen.seed,
           nb::arg("stream_cb") = nb::none(),
           nb::arg("return_stats") = false)
       .def(
           "chat",
-          [](hymt::Session& self,
+          [](const hymt::Engine& self,
              const std::string& user_prompt,
              const std::string& system_prompt,
              int max_new_tokens,
@@ -199,17 +227,17 @@ NB_MODULE(_hymt, m) {
           nb::arg("user_prompt"),
           nb::arg("system_prompt") = "",
           nb::kw_only(),
-          nb::arg("max_new_tokens") = 512,
-          nb::arg("temperature") = 0.0f,
-          nb::arg("top_k") = 20,
-          nb::arg("top_p") = 0.8f,
-          nb::arg("repetition_penalty") = 1.05f,
-          nb::arg("seed") = 42,
+          nb::arg("max_new_tokens") = kDefGen.max_new_tokens,
+          nb::arg("temperature") = kDefGen.temperature,
+          nb::arg("top_k") = kDefGen.top_k,
+          nb::arg("top_p") = kDefGen.top_p,
+          nb::arg("repetition_penalty") = kDefGen.repetition_penalty,
+          nb::arg("seed") = kDefGen.seed,
           nb::arg("stream_cb") = nb::none(),
           nb::arg("return_stats") = false)
       .def(
           "generate_tokens",
-          [](hymt::Session& self,
+          [](const hymt::Engine& self,
              const std::vector<int32_t>& prompt_tokens,
              int max_new_tokens,
              float temperature,
@@ -227,44 +255,14 @@ NB_MODULE(_hymt, m) {
           },
           nb::arg("prompt_tokens"),
           nb::kw_only(),
-          nb::arg("max_new_tokens") = 512,
-          nb::arg("temperature") = 0.0f,
-          nb::arg("top_k") = 20,
-          nb::arg("top_p") = 0.8f,
-          nb::arg("repetition_penalty") = 1.05f,
-          nb::arg("seed") = 42,
+          nb::arg("max_new_tokens") = kDefGen.max_new_tokens,
+          nb::arg("temperature") = kDefGen.temperature,
+          nb::arg("top_k") = kDefGen.top_k,
+          nb::arg("top_p") = kDefGen.top_p,
+          nb::arg("repetition_penalty") = kDefGen.repetition_penalty,
+          nb::arg("seed") = kDefGen.seed,
           nb::arg("stream_cb") = nb::none(),
-          nb::arg("return_stats") = false);
-
-  nb::class_<hymt::Engine>(m, "Engine")
-      .def_static(
-          "load",
-          [](const std::string& gguf_path,
-             int num_threads,
-             int max_context) -> std::unique_ptr<hymt::Engine> {
-            hymt::EngineOptions opts;
-            opts.num_threads = num_threads;
-            opts.max_context = max_context;
-            std::string err;
-            std::unique_ptr<hymt::Engine> engine;
-            {
-              nb::gil_scoped_release release;
-              engine = hymt::Engine::Load(gguf_path, opts, &err);
-            }
-            if (!engine) {
-              throw std::runtime_error(err.empty() ? "Failed to load GGUF model" : err);
-            }
-            return engine;
-          },
-          nb::arg("gguf_path"),
-          nb::kw_only(),
-          nb::arg("num_threads") = hymt::EngineOptions{}.num_threads,
-          nb::arg("max_context") = hymt::EngineOptions{}.max_context)
-      .def(
-          "create_session",
-          &hymt::Engine::CreateSession,
-          nb::arg("max_context") = 0,
-          nb::keep_alive<0, 1>())
+          nb::arg("return_stats") = false)
       .def_prop_ro("info", &hymt::Engine::Info, nb::rv_policy::reference_internal)
       .def_prop_ro("simd_target_name", &hymt::Engine::SimdTargetName)
       .def("encode", &hymt::Engine::Encode, nb::arg("text"), nb::arg("parse_special") = true)

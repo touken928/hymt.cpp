@@ -4,7 +4,6 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
-#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -14,8 +13,6 @@
 #include <iostream>
 #include <map>
 #include <memory>
-#include <mutex>
-#include <queue>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -931,90 +928,8 @@ bool ReadHttpRequest(SocketFd fd, HttpRequest& req) {
   return true;
 }
 
-// Buffers incomplete trailing UTF-8 multi-byte sequences across token boundaries
-// so every streamed SSE chunk is guaranteed valid UTF-8 JSON.
-class Utf8StreamBuffer {
- public:
-  std::string Push(const std::string& bytes) {
-    pending_.append(bytes);
-    size_t valid_len = CompletePrefixLen(pending_);
-    if (valid_len == 0) return "";
-    std::string out = pending_.substr(0, valid_len);
-    pending_.erase(0, valid_len);
-    return out;
-  }
-
-  std::string Flush() {
-    std::string out;
-    out.swap(pending_);
-    return out;
-  }
-
- private:
-  static size_t CompletePrefixLen(const std::string& s) {
-    const size_t n = s.size();
-    size_t i = 0;
-    while (i < n) {
-      unsigned char c = static_cast<unsigned char>(s[i]);
-      size_t seq = 1;
-      if (c < 0x80) seq = 1;
-      else if ((c & 0xE0) == 0xC0) seq = 2;
-      else if ((c & 0xF0) == 0xE0) seq = 3;
-      else if ((c & 0xF8) == 0xF0) seq = 4;
-      else { ++i; continue; }
-      if (i + seq > n) break;
-      i += seq;
-    }
-    return i;
-  }
-
-  std::string pending_;
-};
-
-// Reusable pool of pre-allocated Session objects (zero heap allocations during decode)
-class SessionPool {
- public:
-  SessionPool(const hymt::Engine& engine, int slots, int max_ctx) {
-    slots = std::max(1, slots);
-    for (int i = 0; i < slots; ++i) {
-      pool_.push(engine.CreateSession(max_ctx));
-    }
-  }
-
-  struct Guard {
-    SessionPool* owner;
-    std::unique_ptr<hymt::Session> session;
-    ~Guard() {
-      if (owner && session) owner->Release(std::move(session));
-    }
-    hymt::Session* operator->() const { return session.get(); }
-  };
-
-  Guard Acquire() {
-    std::unique_lock<std::mutex> lock(mu_);
-    cv_.wait(lock, [&]() { return !pool_.empty(); });
-    auto s = std::move(pool_.front());
-    pool_.pop();
-    return Guard{this, std::move(s)};
-  }
-
- private:
-  void Release(std::unique_ptr<hymt::Session> s) {
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      pool_.push(std::move(s));
-    }
-    cv_.notify_one();
-  }
-
-  std::mutex mu_;
-  std::condition_variable cv_;
-  std::queue<std::unique_ptr<hymt::Session>> pool_;
-};
-
 struct ServerContext {
   std::unique_ptr<hymt::Engine> engine;
-  std::unique_ptr<SessionPool> sessions;
   std::string model_id;
   std::atomic<uint64_t> req_counter{0};
 };
@@ -1084,35 +999,28 @@ void HandleTranslate(SocketFd fd, ServerContext& ctx, const hymt_json::Value& re
   const bool stream = req.GetBool("stream", false);
   const hymt::GenerateOptions opts = ParseGenOptions(req);
 
-  auto guard = ctx.sessions->Acquire();
   hymt::GenerateStats stats;
 
   if (!stream) {
-    std::string translation = guard->Translate(text, target_lang, opts, nullptr, &stats);
+    std::string translation = ctx.engine->Translate(text, target_lang, opts, nullptr, &stats);
     std::string body = "{\"translation\":" + hymt_json::Quote(translation) +
                        ",\"usage\":" + FormatUsageJson(stats) +
                        ",\"timings\":" + FormatTimingsJson(stats) + "}";
     SendJsonResponse(fd, 200, "OK", body);
   } else {
     if (!SendSseHeaders(fd)) return;
-    Utf8StreamBuffer u8;
     bool client_ok = true;
-    guard->Translate(
+    ctx.engine->Translate(
         text, target_lang, opts,
         [&](const std::string& piece) -> bool {
-          std::string ready = u8.Push(piece);
-          if (!ready.empty()) {
-            if (!SendSseData(fd, "{\"delta\":" + hymt_json::Quote(ready) + "}")) {
-              client_ok = false;
-              return false;
-            }
+          if (!piece.empty() && !SendSseData(fd, "{\"delta\":" + hymt_json::Quote(piece) + "}")) {
+            client_ok = false;
+            return false;
           }
           return true;
         },
         &stats);
     if (client_ok) {
-      std::string tail = u8.Flush();
-      if (!tail.empty()) SendSseData(fd, "{\"delta\":" + hymt_json::Quote(tail) + "}");
       SendSseData(fd, "{\"done\":true,\"usage\":" + FormatUsageJson(stats) +
                           ",\"timings\":" + FormatTimingsJson(stats) + "}");
       SendSseData(fd, "[DONE]");
@@ -1136,11 +1044,10 @@ void HandleChatCompletions(SocketFd fd, ServerContext& ctx, const hymt_json::Val
   const int64_t created = static_cast<int64_t>(std::time(nullptr));
   const std::string cmpl_id = "chatcmpl-hymt-" + std::to_string(id_num);
 
-  auto guard = ctx.sessions->Acquire();
   hymt::GenerateStats stats;
 
   if (!stream) {
-    auto out_ids = guard->GenerateTokens(prompt_ids, opts, nullptr, &stats);
+    auto out_ids = ctx.engine->GenerateTokens(prompt_ids, opts, nullptr, &stats);
     std::string content = ctx.engine->Decode(out_ids);
     const char* finish_reason = (stats.generated_tokens >= opts.max_new_tokens) ? "length" : "stop";
 
@@ -1157,35 +1064,25 @@ void HandleChatCompletions(SocketFd fd, ServerContext& ctx, const hymt_json::Val
   } else {
     if (!SendSseHeaders(fd)) return;
 
-    // Initial role chunk
-    {
+    auto send_chunk = [&](const std::string& delta_json, const std::string& finish_json,
+                          const std::string& extra = "") -> bool {
       std::ostringstream oss;
       oss << "{\"id\":" << hymt_json::Quote(cmpl_id)
           << ",\"object\":\"chat.completion.chunk\""
           << ",\"created\":" << created
           << ",\"model\":" << hymt_json::Quote(ctx.model_id)
-          << ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}";
-      if (!SendSseData(fd, oss.str())) return;
-    }
-
-    Utf8StreamBuffer u8;
-    bool client_ok = true;
-    auto send_delta = [&](const std::string& delta) -> bool {
-      std::ostringstream oss;
-      oss << "{\"id\":" << hymt_json::Quote(cmpl_id)
-          << ",\"object\":\"chat.completion.chunk\""
-          << ",\"created\":" << created
-          << ",\"model\":" << hymt_json::Quote(ctx.model_id)
-          << ",\"choices\":[{\"index\":0,\"delta\":{\"content\":"
-          << hymt_json::Quote(delta) << "},\"finish_reason\":null}]}";
+          << ",\"choices\":[{\"index\":0,\"delta\":" << delta_json
+          << ",\"finish_reason\":" << finish_json << "}]" << extra << "}";
       return SendSseData(fd, oss.str());
     };
 
-    guard->GenerateTokens(
+    if (!send_chunk("{\"role\":\"assistant\"}", "null")) return;
+
+    bool client_ok = true;
+    ctx.engine->GenerateTokens(
         prompt_ids, opts,
         [&](const std::string& piece) -> bool {
-          std::string ready = u8.Push(piece);
-          if (!ready.empty() && !send_delta(ready)) {
+          if (!piece.empty() && !send_chunk("{\"content\":" + hymt_json::Quote(piece) + "}", "null")) {
             client_ok = false;
             return false;
           }
@@ -1194,17 +1091,9 @@ void HandleChatCompletions(SocketFd fd, ServerContext& ctx, const hymt_json::Val
         &stats);
 
     if (client_ok) {
-      std::string tail = u8.Flush();
-      if (!tail.empty()) send_delta(tail);
       const char* finish_reason = (stats.generated_tokens >= opts.max_new_tokens) ? "length" : "stop";
-      std::ostringstream oss;
-      oss << "{\"id\":" << hymt_json::Quote(cmpl_id)
-          << ",\"object\":\"chat.completion.chunk\""
-          << ",\"created\":" << created
-          << ",\"model\":" << hymt_json::Quote(ctx.model_id)
-          << ",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" << finish_reason << "\"}]"
-          << ",\"usage\":" << FormatUsageJson(stats) << "}";
-      SendSseData(fd, oss.str());
+      send_chunk("{}", std::string("\"") + finish_reason + "\"",
+                 ",\"usage\":" + FormatUsageJson(stats));
       SendSseData(fd, "[DONE]");
     }
   }
@@ -1281,9 +1170,10 @@ void PrintUsage(const char* prog) {
             << "  --host <ip>            Bind host address (default: 127.0.0.1)\n"
             << "  --port <N>             Listen port (default: 8080)\n"
             << "  -j, --threads <N>      CPU inference threads (default: auto)\n"
-            << "  --ctx <N>              Max context length per session (default: "
+            << "  --ctx <N>              Max context length per request (default: "
             << hymt::EngineOptions{}.max_context << ")\n"
-            << "  --slots <N>            Pre-allocated inference sessions (default: 1)\n";
+            << "  --max-batch <N>        Max concurrent batched requests (default: "
+            << hymt::EngineOptions{}.max_batch << ")\n";
 }
 
 std::string ExtractModelId(const std::string& path) {
@@ -1323,7 +1213,6 @@ int main(int argc, char** argv) {
   std::string model_path;
   std::string host = "127.0.0.1";
   int port = 8080;
-  int slots = 1;
   hymt::EngineOptions eng_opts;
 
   for (size_t i = 1; i < args.size(); ++i) {
@@ -1340,7 +1229,7 @@ int main(int argc, char** argv) {
     else if (arg == "--port") port = std::atoi(need_val("--port").c_str());
     else if (arg == "-j" || arg == "--threads") eng_opts.num_threads = std::atoi(need_val("-j").c_str());
     else if (arg == "--ctx") eng_opts.max_context = std::atoi(need_val("--ctx").c_str());
-    else if (arg == "--slots") slots = std::atoi(need_val("--slots").c_str());
+    else if (arg == "--max-batch") eng_opts.max_batch = std::atoi(need_val("--max-batch").c_str());
     else if (arg == "-h" || arg == "--help") { PrintUsage(args[0].c_str()); return 0; }
     else {
       std::cerr << "Unknown argument: " << arg << "\n";
@@ -1362,7 +1251,6 @@ int main(int argc, char** argv) {
     return 1;
   }
   ctx.model_id = ExtractModelId(model_path);
-  ctx.sessions = std::make_unique<SessionPool>(*ctx.engine, slots, eng_opts.max_context);
 
 #ifdef _WIN32
   WSADATA wsa{};
@@ -1408,11 +1296,11 @@ int main(int argc, char** argv) {
 
   const auto& info = ctx.engine->Info();
   std::fprintf(stderr,
-               "[hymt_server] Loaded %s (%s) | SIMD=%s | slots=%d\n"
+               "[hymt_server] Loaded %s (%s) | SIMD=%s | max_batch=%d\n"
                "[hymt_server] Web UI:    http://%s:%d/\n"
                "[hymt_server] Endpoints: GET /, GET /health, GET /v1/models, POST /v1/translate, POST /v1/chat/completions\n",
                ctx.model_id.c_str(), info.architecture.c_str(),
-               ctx.engine->SimdTargetName().c_str(), std::max(1, slots),
+               ctx.engine->SimdTargetName().c_str(), std::max(1, eng_opts.max_batch),
                host.c_str(), port);
   std::fflush(stderr);
 
