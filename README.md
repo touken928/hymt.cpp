@@ -122,9 +122,9 @@ Measured on **AMD Ryzen 7 PRO 5755G** (Zen 3 8C/16T, AVX2 without VNNI, zero-cop
 
 | Model File | Quantization | Prefill (8T / 12T) | Decode (8T / 12T) |
 | --- | --- | --- | --- |
-| [`Hy-MT2-1.8B-2Bit.gguf`](https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF) (595 MB) | `Q2_0C` + `Q6_K` | **325–336 / 375–393 tok/s** | **50.5–50.8 / 52.8–53.2 tok/s** |
-| [`Hy-MT3-1.8B-Q4_K_M.gguf`](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) (1.34 GB) | `Q8_0` + `Q4_K` + `Q6_K` | **200–201 / 237–238 tok/s** | **24.5–24.7 / 25.9 tok/s** |
-| [`Hy-MT3-7B-Q4_K_M.gguf`](https://huggingface.co/tencent/Hy-MT3-7B-GGUF) (5.15 GB) | `Q8_0` + `Q4_K` + `Q6_K` | **44.0–49.7 / 58.6–60.5 tok/s** | **6.7–6.9 / 7.0 tok/s** |
+| [`Hy-MT2-1.8B-2Bit.gguf`](https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF) (595 MB) | `Q2_0C` + `Q6_K` | **339–354 / 397–406 tok/s** | **52.7–54.3 / 56.6–57.2 tok/s** |
+| [`Hy-MT3-1.8B-Q4_K_M.gguf`](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) (1.34 GB) | `Q8_0` + `Q4_K` + `Q6_K` | **202–213 / 239–240 tok/s** | **25.5–25.9 / 27.1–27.2 tok/s** |
+| [`Hy-MT3-7B-Q4_K_M.gguf`](https://huggingface.co/tencent/Hy-MT3-7B-GGUF) (5.15 GB) | `Q8_0` + `Q4_K` + `Q6_K` | **45.2–53.2 / 58.2–58.8 tok/s** | **6.8–7.1 / 6.9–7.0 tok/s** |
 
 ## License
 
