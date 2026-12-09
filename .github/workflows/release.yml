@@ -11,8 +11,18 @@ permissions:
 
 jobs:
   build-binaries:
-    name: Cross-compile Release Binaries & sdist (Windows MinGW + Linux musl)
+    name: Build ${{ matrix.os }} binaries (amd64, arm64)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows
+            targets: "amd64:x86_64-windows-gnu:.exe arm64:aarch64-windows-gnu:.exe"
+            archive_ext: zip
+          - os: linux
+            targets: "amd64:x86_64-linux-musl: arm64:aarch64-linux-musl:"
+            archive_ext: tar.gz
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -26,20 +36,16 @@ jobs:
       - name: Set up Zig (Clang + MinGW / musl cross-compiler)
         uses: mlugg/setup-zig@v2
 
-      - name: Cross-compile Windows (amd64/arm64 MinGW) & Linux (amd64/arm64 musl)
+      - name: Cross-compile ${{ matrix.os }} (amd64, arm64)
         run: |
           set -euo pipefail
           zig c++ --version
+          os="${{ matrix.os }}"
           tag=$([ "${GITHUB_REF_TYPE:-}" = "tag" ] && echo "$GITHUB_REF_NAME" || echo "dev")
           mkdir -p dist
 
-          for spec in \
-            "windows:amd64:x86_64-windows-gnu:.exe" \
-            "windows:arm64:aarch64-windows-gnu:.exe" \
-            "linux:amd64:x86_64-linux-musl:" \
-            "linux:arm64:aarch64-linux-musl:"
-          do
-            IFS=: read -r os arch ztarget ext <<< "$spec"
+          for spec in ${{ matrix.targets }}; do
+            IFS=: read -r arch ztarget ext <<< "$spec"
             bdir="build-${os}-${arch}"
             echo "=== Building ${os}-${arch} (${ztarget}) ==="
             cmake -B "$bdir" -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/zig.cmake -DZIG_TARGET="$ztarget"
@@ -68,26 +74,27 @@ jobs:
             fi
           done
 
-          ls -lh dist/*.zip dist/*.tar.gz
+          ls -lh dist/*.${{ matrix.archive_ext }}
 
-      - name: Upload release archives
+      - name: Upload ${{ matrix.os }} release archives
         uses: actions/upload-artifact@v4
         with:
-          name: hymt-binaries
-          path: |
-            dist/*.zip
-            dist/*.tar.gz
+          name: hymt-${{ matrix.os }}
+          path: dist/*.${{ matrix.archive_ext }}
           if-no-files-found: error
 
       - name: Set up uv
+        if: matrix.os == 'linux'
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: false
 
       - name: Build Python sdist
+        if: matrix.os == 'linux'
         run: uv build --sdist --out-dir dist-sdist
 
       - name: Upload sdist
+        if: matrix.os == 'linux'
         uses: actions/upload-artifact@v4
         with:
           name: python-sdist
@@ -220,7 +227,8 @@ jobs:
       - name: Download release archives
         uses: actions/download-artifact@v4
         with:
-          name: hymt-binaries
+          pattern: hymt-*
+          merge-multiple: true
           path: dist
 
       - name: Set up Docker Buildx
