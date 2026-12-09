@@ -10,24 +10,28 @@ RUN apk add --no-cache curl ca-certificates \
     && chmod 0644 /models/Hy-MT2-1.8B-2Bit.gguf \
     && touch -t 197001010000.00 /models/Hy-MT2-1.8B-2Bit.gguf /models
 
-# Stage 2: Build static musl hymt_server with Clang on Alpine
-FROM alpine:latest AS builder
+# Stage 2: Native cross-compile static musl hymt_server with Zig (Clang) on Alpine (no QEMU needed)
+FROM --platform=$BUILDPLATFORM alpine:latest AS builder
+ARG TARGETARCH
 
-RUN apk add --no-cache cmake ninja clang build-base
+RUN apk add --no-cache cmake ninja zig
 
 WORKDIR /src
 COPY CMakeLists.txt ./
+COPY cmake ./cmake
 COPY third_party/highway ./third_party/highway
 COPY include ./include
 COPY src ./src
 COPY apps ./apps
 
-RUN cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_C_COMPILER=clang \
-      -DCMAKE_CXX_COMPILER=clang++ \
-      -DCMAKE_EXE_LINKER_FLAGS="-static -static-libgcc -static-libstdc++" \
-    && cmake --build build --target hymt_server -j"$(nproc)" \
-    && strip build/hymt_server
+RUN set -eu; \
+    case "${TARGETARCH}" in \
+      amd64) ZIG_TARGET="x86_64-linux-musl" ;; \
+      arm64) ZIG_TARGET="aarch64-linux-musl" ;; \
+      *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    cmake -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/zig.cmake -DZIG_TARGET="${ZIG_TARGET}"; \
+    cmake --build build --target hymt_server -j"$(nproc)"
 
 # Stage 3: Minimal Alpine runtime image (deterministic model layer first so upgrades only pull the ~0.7 MB binary)
 FROM alpine:latest AS runtime

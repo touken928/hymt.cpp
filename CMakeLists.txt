@@ -46,7 +46,11 @@ add_library(hwy_thread_pool STATIC
 )
 target_link_libraries(hwy_thread_pool PUBLIC hwy Threads::Threads)
 if(MINGW)
-  target_link_libraries(hwy_thread_pool PUBLIC synchronization)
+  if(HWY_HAVE_WIN32_SYNCHRONIZATION_LIB)
+    target_link_libraries(hwy_thread_pool PUBLIC synchronization)
+  else()
+    target_link_libraries(hwy_thread_pool PUBLIC api-ms-win-core-synch-l1-2-0)
+  endif()
 endif()
 
 # Core inference library
