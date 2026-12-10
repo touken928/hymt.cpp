@@ -175,28 +175,11 @@ void MatVecRowsQ8_0Impl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_ro
 template <class D32, class V32>
 HWY_INLINE void ReduceSum4Q8ToAccF32(D32 d32, V32 v0, V32 v1, V32 v2, V32 v3,
                                      float dx, const float* yd4, float* acc_out) {
-  const size_t N32 = hn::Lanes(d32);
-  if (N32 == 4) {
-    const hn::Rebind<float, D32> df;
-    const auto fsum = hn::ConvertTo(df, Hsum4I32x4(d32, v0, v1, v2, v3));
-    const auto vyd = hn::LoadU(df, yd4);
-    const auto vdx = hn::Set(df, dx);
-    const auto vacc = hn::LoadU(df, acc_out);
-    hn::StoreU(hn::MulAdd(hn::Mul(vdx, vyd), fsum, vacc), df, acc_out);
-  } else if (N32 == 8) {
-    const hn::Half<D32> dh32;
-    const hn::Rebind<float, decltype(dh32)> dhf;
-    const auto fsum = hn::ConvertTo(dhf, Hsum4I32x8(d32, v0, v1, v2, v3));
-    const auto vyd = hn::LoadU(dhf, yd4);
-    const auto vdx = hn::Set(dhf, dx);
-    const auto vacc = hn::LoadU(dhf, acc_out);
-    hn::StoreU(hn::MulAdd(hn::Mul(vdx, vyd), fsum, vacc), dhf, acc_out);
-  } else {
-    acc_out[0] += dx * yd4[0] * static_cast<float>(hn::ReduceSum(d32, v0));
-    acc_out[1] += dx * yd4[1] * static_cast<float>(hn::ReduceSum(d32, v1));
-    acc_out[2] += dx * yd4[2] * static_cast<float>(hn::ReduceSum(d32, v2));
-    acc_out[3] += dx * yd4[3] * static_cast<float>(hn::ReduceSum(d32, v3));
-  }
+  const hn::FixedTag<float, 4> df4;
+  const auto fsum = hn::ConvertTo(df4, Hsum4I32ToI32x4(d32, v0, v1, v2, v3));
+  hn::StoreU(hn::MulAdd(hn::Mul(hn::Set(df4, dx), hn::LoadU(df4, yd4)), fsum,
+                        hn::LoadU(df4, acc_out)),
+             df4, acc_out);
 }
 
 HWY_NOINLINE void KernelQ8_0_2xN(const int8_t* HWY_RESTRICT w0_qs,

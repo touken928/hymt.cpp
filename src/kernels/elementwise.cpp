@@ -299,25 +299,16 @@ template <class D32, class V32>
 HWY_INLINE void Reduce4I32(D32 d32, V32 s0, V32 s1, V32 s2, V32 s3,
                            int32_t& r0, int32_t& r1, int32_t& r2, int32_t& r3) {
 #if HWY_TARGET != HWY_SCALAR
-  const size_t L = hn::Lanes(d32);
-  if (L == 4) {
-    alignas(16) int32_t tmp[4];
-    hn::Store(Hsum4I32x4(d32, s0, s1, s2, s3), d32, tmp);
-    r0 = tmp[0]; r1 = tmp[1]; r2 = tmp[2]; r3 = tmp[3];
-    return;
-  }
-  if (L == 8) {
-    const hn::Half<D32> dh32;
-    alignas(16) int32_t tmp[4];
-    hn::Store(Hsum4I32x8(d32, s0, s1, s2, s3), dh32, tmp);
-    r0 = tmp[0]; r1 = tmp[1]; r2 = tmp[2]; r3 = tmp[3];
-    return;
-  }
-#endif
+  const hn::FixedTag<int32_t, 4> di4;
+  HWY_ALIGN int32_t tmp[4];
+  hn::Store(Hsum4I32ToI32x4(d32, s0, s1, s2, s3), di4, tmp);
+  r0 = tmp[0]; r1 = tmp[1]; r2 = tmp[2]; r3 = tmp[3];
+#else
   r0 = hn::ReduceSum(d32, s0);
   r1 = hn::ReduceSum(d32, s1);
   r2 = hn::ReduceSum(d32, s2);
   r3 = hn::ReduceSum(d32, s3);
+#endif
 }
 
 // 4-vector simultaneous int8 x int8 dot product: shares one common vector `shared`

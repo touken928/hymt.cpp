@@ -86,14 +86,14 @@ void MatMulGroup(hwy::ThreadPool& pool,
                  const uint8_t* q_buf,
                  size_t q_stride,
                  int batch) {
-  const uint64_t n_workers = std::max<uint64_t>(1, static_cast<uint64_t>(pool.NumWorkers()));
+  const uint64_t n_threads = static_cast<uint64_t>(pool.NumWorkers()) + 1;
   uint64_t b_end[4] = {0, 0, 0, 0};
   for (int i = 0; i < count; ++i) {
     b_end[i + 1] = b_end[i] + (targets[i].w->rows + 15) / 16;
   }
   const uint64_t total_b = b_end[count];
   const uint64_t mult = (count == 1 && targets[0].w->rows >= 16384) ? 8 : 4;
-  const uint64_t tasks = std::min(n_workers * mult, total_b);
+  const uint64_t tasks = std::min(n_threads * mult, total_b);
   const int cols = static_cast<int>(targets[0].w->cols);
   const GgmlType wtype = targets[0].w->type;
 

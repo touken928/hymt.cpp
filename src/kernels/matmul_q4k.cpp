@@ -322,32 +322,11 @@ HWY_INLINE void ReduceSum4PairToAccF32(D32 d32, V32 v0, V32 v1, V32 v2, V32 v3,
                                        V32 m0, V32 m1, V32 m2, V32 m3,
                                        float dx, float dmin,
                                        const float* yd4, float* acc_out) {
-  const size_t N32 = hn::Lanes(d32);
-  if (N32 == 4) {
-    const hn::Rebind<float, D32> df;
-    const auto fval = hn::ConvertTo(df, Hsum4I32x4(d32, v0, v1, v2, v3));
-    const auto fmin = hn::ConvertTo(df, Hsum4I32x4(d32, m0, m1, m2, m3));
-    const auto vyd = hn::LoadU(df, yd4);
-    const auto vdx = hn::Set(df, dx);
-    const auto vdmin = hn::Set(df, dmin);
-    const auto vacc = hn::LoadU(df, acc_out);
-    hn::StoreU(hn::MulAdd(vyd, hn::NegMulAdd(vdmin, fmin, hn::Mul(vdx, fval)), vacc), df, acc_out);
-  } else if (N32 == 8) {
-    const hn::Half<D32> dh32;
-    const hn::Rebind<float, decltype(dh32)> dhf;
-    const auto fval = hn::ConvertTo(dhf, Hsum4I32x8(d32, v0, v1, v2, v3));
-    const auto fmin = hn::ConvertTo(dhf, Hsum4I32x8(d32, m0, m1, m2, m3));
-    const auto vyd = hn::LoadU(dhf, yd4);
-    const auto vdx = hn::Set(dhf, dx);
-    const auto vdmin = hn::Set(dhf, dmin);
-    const auto vacc = hn::LoadU(dhf, acc_out);
-    hn::StoreU(hn::MulAdd(vyd, hn::NegMulAdd(vdmin, fmin, hn::Mul(vdx, fval)), vacc), dhf, acc_out);
-  } else {
-    acc_out[0] += yd4[0] * (dx * static_cast<float>(hn::ReduceSum(d32, v0)) - dmin * static_cast<float>(hn::ReduceSum(d32, m0)));
-    acc_out[1] += yd4[1] * (dx * static_cast<float>(hn::ReduceSum(d32, v1)) - dmin * static_cast<float>(hn::ReduceSum(d32, m1)));
-    acc_out[2] += yd4[2] * (dx * static_cast<float>(hn::ReduceSum(d32, v2)) - dmin * static_cast<float>(hn::ReduceSum(d32, m2)));
-    acc_out[3] += yd4[3] * (dx * static_cast<float>(hn::ReduceSum(d32, v3)) - dmin * static_cast<float>(hn::ReduceSum(d32, m3)));
-  }
+  const hn::FixedTag<float, 4> df4;
+  const auto fval = hn::ConvertTo(df4, Hsum4I32ToI32x4(d32, v0, v1, v2, v3));
+  const auto fmin = hn::ConvertTo(df4, Hsum4I32ToI32x4(d32, m0, m1, m2, m3));
+  const auto term = hn::NegMulAdd(hn::Set(df4, dmin), fmin, hn::Mul(hn::Set(df4, dx), fval));
+  hn::StoreU(hn::MulAdd(hn::LoadU(df4, yd4), term, hn::LoadU(df4, acc_out)), df4, acc_out);
 }
 
 // Isolated zero-spill 2x4 microkernel for Q4_K: keeps loop rolled over s=0..7 so Clang
