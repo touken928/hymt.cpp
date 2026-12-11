@@ -18,6 +18,7 @@ void ComputeRopeCosSin(float* cos_out, float* sin_out, int head_dim, int pos, fl
 void ApplyRopeNeoxPrecomputed(float* vec, const float* cos_tbl, const float* sin_tbl, int head_dim);
 void ApplyRopeNeox(float* vec, int head_dim, int pos, float freq_base);
 void SwiGLU(float* out, const float* gate, const float* up, int n);
+int SwiGLUVectorLanes();
 void Softmax(float* x, int n);
 void VecAdd(float* dst, const float* src, int n);
 float DotF32(const float* a, const float* b, int n);

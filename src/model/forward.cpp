@@ -143,6 +143,35 @@ void ProjectSharedInput(hwy::ThreadPool& pool,
   }
 }
 
+uint8_t* TryPrepareQ2FfnDown(hwy::ThreadPool& pool, const LayerWeights& weights,
+                             Scratchpad& sp, int hidden, int inter) {
+  constexpr int kChunk = kActQ2_0CBlock;
+  if (weights.ffn_gate.type != GgmlType::Q2_0C ||
+      weights.ffn_up.type != GgmlType::Q2_0C ||
+      weights.ffn_down.type != GgmlType::Q2_0C ||
+      inter % kChunk != 0 || kChunk % kernels::SwiGLUVectorLanes() != 0) {
+    return nullptr;
+  }
+
+  auto* input = sp.q_buf.get();
+  auto* down = input + sp.q_stride;
+  kernels::QuantizeInputFor(GgmlType::Q2_0C, sp.xb.get(), hidden, input);
+  // Each task produces one complete Down activation block. Keep its storage
+  // separate from the shared Gate/Up input until all tasks have finished.
+  pool.Run(0, inter / kChunk, [&](uint64_t block, size_t) {
+    const size_t row = static_cast<size_t>(block) * kChunk;
+    float* gate = sp.hb.get() + row;
+    float* up = sp.hb2.get() + row;
+    kernels::MatVecRowsQ2_0C(weights.ffn_gate.RowPtr(row), weights.ffn_gate.row_bytes,
+                             kChunk, input, hidden, gate);
+    kernels::MatVecRowsQ2_0C(weights.ffn_up.RowPtr(row), weights.ffn_up.row_bytes,
+                             kChunk, input, hidden, up);
+    kernels::SwiGLU(gate, gate, up, kChunk);
+    kernels::QuantizeInputFor(GgmlType::Q2_0C, gate, kChunk, down + block * sizeof(ActQ2_0C));
+  });
+  return down;
+}
+
 inline void ApplyHeadsRopeAndNorm(float* vec, int n_heads, int head_dim,
                                   const float* cos, const float* sin,
                                   const float* norm_w, float eps) {
@@ -248,16 +277,20 @@ void ForwardToken(const ModelWeights& model,
 
     // 2g-2h. Pre-FFN RMSNorm + fused FFN Gate & Up projections
     kernels::RmsNorm(xb, x, lw.ffn_norm.AsF32(), hidden, cfg.rms_norm_eps);
-    const ProjTarget ffn_gu[2] = {
-        {&lw.ffn_gate, hb, 0},
-        {&lw.ffn_up, hb2, 0},
-    };
-    ProjectSharedInput(pool, xb, hidden, ffn_gu, 2, q_buf, 0, 1, false);
+    uint8_t* down_q = TryPrepareQ2FfnDown(pool, lw, sp, hidden, inter);
+    if (!down_q) {
+      const ProjTarget ffn_gu[2] = {
+          {&lw.ffn_gate, hb, 0},
+          {&lw.ffn_up, hb2, 0},
+      };
+      ProjectSharedInput(pool, xb, hidden, ffn_gu, 2, q_buf, 0, 1, false);
+      kernels::SwiGLU(hb, hb, hb2, inter);
+    }
 
-    // 2i. SwiGLU + Down projection + residual
-    kernels::SwiGLU(hb, hb, hb2, inter);
+    // 2i. Down projection + residual
     const ProjTarget ffn_d = {&lw.ffn_down, xb, 0};
-    ProjectSharedInput(pool, hb, inter, &ffn_d, 1, q_buf, 0, 1, false);
+    ProjectSharedInput(pool, hb, inter, &ffn_d, 1, down_q ? down_q : q_buf, 0, 1,
+                       down_q != nullptr);
     kernels::VecAdd(x, xb, hidden);
   }
 

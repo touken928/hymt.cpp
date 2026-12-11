@@ -71,6 +71,10 @@ void SwiGLUImpl(float* out, const float* gate, const float* up, int n) {
   }
 }
 
+int SwiGLUVectorLanesImpl() {
+  return static_cast<int>(hn::Lanes(hn::ScalableTag<float>()));
+}
+
 void SoftmaxImpl(float* x, int n) {
   if (n <= 0) return;
   const hn::ScalableTag<float> d;
@@ -580,6 +584,7 @@ namespace kernels {
 HWY_EXPORT(TargetNameImpl);
 HWY_EXPORT(RmsNormImpl);
 HWY_EXPORT(SwiGLUImpl);
+HWY_EXPORT(SwiGLUVectorLanesImpl);
 HWY_EXPORT(SoftmaxImpl);
 HWY_EXPORT(VecAddImpl);
 HWY_EXPORT(DotF32Impl);
@@ -631,6 +636,10 @@ void ApplyRopeNeox(float* vec, int head_dim, int pos, float freq_base) {
 
 void SwiGLU(float* out, const float* gate, const float* up, int n) {
   HWY_DYNAMIC_DISPATCH(SwiGLUImpl)(out, gate, up, n);
+}
+
+int SwiGLUVectorLanes() {
+  return HWY_DYNAMIC_DISPATCH(SwiGLUVectorLanesImpl)();
 }
 
 void Softmax(float* x, int n) {
