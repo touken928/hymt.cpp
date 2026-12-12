@@ -504,8 +504,11 @@ textarea::placeholder{color:var(--muted);opacity:.7}
 textarea::-webkit-scrollbar,.output::-webkit-scrollbar{width:6px}
 textarea::-webkit-scrollbar-track,.output::-webkit-scrollbar-track{background:transparent}
 textarea::-webkit-scrollbar-thumb,.output::-webkit-scrollbar-thumb{background:var(--border);border-radius:999px}
-.output.empty{color:var(--muted);opacity:.65}
-.cursor{
+.output:not(.streaming) #result:empty::before{
+  content:"Translation will stream here…";color:var(--muted);opacity:.65;
+}
+.output.streaming #result::after{
+  content:"";
   display:inline-block;width:2px;height:1.05em;background:var(--accent);
   vertical-align:-.15em;margin-left:2px;animation:blink .9s steps(1) infinite;
 }
@@ -589,7 +592,7 @@ footer{
           <button id="copyBtn" class="mini-btn" type="button">Copy</button>
         </div>
       </div>
-      <div id="out" class="output empty">Translation will stream here…</div>
+      <div id="out" class="output"><div id="result"></div></div>
     </section>
   </main>
 
@@ -611,7 +614,31 @@ R"HYMT_JS(<script>
 
   let targetLang = localStorage.getItem('hymt_lang') || 'English';
   let controller = null;
-  let lastResult = '';
+  const result = $('result');
+  const outputText = document.createTextNode('');
+  result.appendChild(outputText);
+  let pending = '', frame = 0, follow = true;
+
+  // Follow new lines after layout, without forcing layout on every delta.
+  out.onscroll = () => { follow = out.scrollHeight - out.scrollTop - out.clientHeight < 60; };
+  new ResizeObserver(() => {
+    if (follow) out.scrollTop = out.scrollHeight;
+  }).observe(result);
+
+  function flushOutput() {
+    frame = 0;
+    if (pending) outputText.appendData(pending);
+    pending = '';
+  }
+
+  function resetOutput() {
+    controller?.abort();
+    controller = null;
+    cancelAnimationFrame(frame);
+    frame = 0;
+    pending = outputText.data = '';
+    follow = true;
+  }
 
   function applyTheme(t) {
     document.documentElement.dataset.theme = t;
@@ -637,15 +664,19 @@ R"HYMT_JS(<script>
   src.oninput = () => { charCount.textContent = src.value.length + ' chars'; };
   clearBtn.onclick = () => {
     src.value = ''; charCount.textContent = '0 chars';
-    lastResult = ''; out.className = 'output empty'; out.textContent = 'Translation will stream here…';
+    if (controller) stats.textContent = 'Stopped';
+    resetOutput();
+    setBusy(false);
     src.focus();
   };
   swapBtn.onclick = () => {
+    const lastResult = outputText.data + pending;
     if (!lastResult) return;
     src.value = lastResult; charCount.textContent = src.value.length + ' chars';
     src.focus();
   };
   copyBtn.onclick = async () => {
+    const lastResult = outputText.data + pending;
     if (!lastResult) return;
     try {
       await navigator.clipboard.writeText(lastResult);
@@ -668,30 +699,18 @@ R"HYMT_JS(<script>
   loadHealth();
 
   function setBusy(busy) {
+    out.classList.toggle('streaming', busy);
     goBtn.disabled = busy;
     stopBtn.classList.toggle('show', busy);
-  }
-
-  function renderOutput(text, streaming) {
-    const stick = (out.scrollHeight - out.scrollTop - out.clientHeight) < 60;
-    out.className = text ? 'output' : 'output empty';
-    out.textContent = text || (streaming ? '' : 'Translation will stream here…');
-    if (streaming) {
-      const cur = document.createElement('span');
-      cur.className = 'cursor';
-      out.appendChild(cur);
-      if (stick) out.scrollTop = out.scrollHeight;
-    }
   }
 
   async function translate() {
     const text = src.value.trim();
     if (!text) { src.focus(); return; }
-    if (controller) controller.abort();
-    controller = new AbortController();
-    lastResult = '';
+    resetOutput();
+    const request = new AbortController();
+    controller = request;
     setBusy(true);
-    renderOutput('', true);
     stats.className = 'stats';
     stats.textContent = 'Translating…';
     const t0 = performance.now();
@@ -701,7 +720,7 @@ R"HYMT_JS(<script>
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text, target_lang: targetLang, stream: true }),
-        signal: controller.signal
+        signal: request.signal
       });
       if (!resp.ok) {
         const errText = await resp.text();
@@ -714,6 +733,7 @@ R"HYMT_JS(<script>
 
       while (true) {
         const { value, done } = await reader.read();
+        if (controller !== request) return;
         if (done) break;
         buf += decoder.decode(value, { stream: true });
         let idx;
@@ -727,15 +747,14 @@ R"HYMT_JS(<script>
             try {
               const obj = JSON.parse(payload);
               if (obj.delta) {
-                lastResult += obj.delta;
-                renderOutput(lastResult, true);
+                pending += obj.delta;
+                if (!frame) frame = requestAnimationFrame(flushOutput);
               }
               if (obj.done) finalInfo = obj;
             } catch {}
           }
         }
       }
-      renderOutput(lastResult, false);
       const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
       if (finalInfo && finalInfo.timings && finalInfo.usage) {
         const u = finalInfo.usage, tm = finalInfo.timings;
@@ -751,7 +770,7 @@ R"HYMT_JS(<script>
         stats.textContent = `Done in ${elapsed}s`;
       }
     } catch (e) {
-      renderOutput(lastResult, false);
+      if (controller !== request) return;
       if (e.name === 'AbortError') {
         stats.textContent = 'Stopped';
       } else {
@@ -759,8 +778,12 @@ R"HYMT_JS(<script>
         stats.textContent = 'Error: ' + (e.message || e);
       }
     } finally {
-      controller = null;
-      setBusy(false);
+      if (controller === request) {
+        cancelAnimationFrame(frame);
+        flushOutput();
+        controller = null;
+        setBusy(false);
+      }
     }
   }
 
