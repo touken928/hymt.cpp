@@ -26,13 +26,16 @@ HWY_INLINE V32 DotPos8xI8Acc(D32 d32, VU8 q_u8, VI8 x_i8, V32 acc) {
 }
 #endif
 
+// Keep the Highway target attributes under clang-cl delayed template parsing.
+template <class D32, class V32>
+HWY_INLINE V32 AddPairsI32x4(D32 d32, V32 a, V32 b) {
+  return hn::Add(hn::ConcatEven(d32, b, a), hn::ConcatOdd(d32, b, a));
+}
+
 // 4-way horizontal sum of 4 x int32[4] vectors -> 1 x int32[4].
 template <class D32, class V32>
 HWY_INLINE V32 Hsum4I32x4(D32 d32, V32 x0, V32 x1, V32 x2, V32 x3) {
-  auto pairs = [&](auto a, auto b) {
-    return hn::Add(hn::ConcatEven(d32, b, a), hn::ConcatOdd(d32, b, a));
-  };
-  return pairs(pairs(x0, x1), pairs(x2, x3));
+  return AddPairsI32x4(d32, AddPairsI32x4(d32, x0, x1), AddPairsI32x4(d32, x2, x3));
 }
 
 // 4-way horizontal sum of 4 x int32[8] vectors -> 1 x int32[4].
