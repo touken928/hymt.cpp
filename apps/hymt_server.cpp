@@ -549,21 +549,28 @@ footer{
       <button class="lang-chip" data-lang="Japanese" type="button">日本語</button>
       <button class="lang-chip" data-lang="Korean" type="button">한국어</button>
       <select id="langSelect" class="lang-select" aria-label="More languages">
-        <option value="English" selected>English</option>
+        <option value="Arabic">Arabic (العربية)</option>
+        <option value="Bengali">Bengali (বাংলা)</option>
         <option value="Chinese">Chinese (中文)</option>
-        <option value="Traditional Chinese">Traditional Chinese (繁體)</option>
-        <option value="Japanese">Japanese (日本語)</option>
-        <option value="Korean">Korean (한국어)</option>
+        <option value="Dutch">Dutch (Nederlands)</option>
+        <option value="English" selected>English</option>
         <option value="French">French (Français)</option>
         <option value="German">German (Deutsch)</option>
-        <option value="Spanish">Spanish (Español)</option>
+        <option value="Hindi">Hindi (हिन्दी)</option>
+        <option value="Indonesian">Indonesian (Bahasa Indonesia)</option>
+        <option value="Italian">Italian (Italiano)</option>
+        <option value="Japanese">Japanese (日本語)</option>
+        <option value="Korean">Korean (한국어)</option>
+        <option value="Malay">Malay (Bahasa Melayu)</option>
+        <option value="Persian">Persian (فارسی)</option>
+        <option value="Polish">Polish (Polski)</option>
         <option value="Portuguese">Portuguese (Português)</option>
         <option value="Russian">Russian (Русский)</option>
-        <option value="Italian">Italian (Italiano)</option>
-        <option value="Arabic">Arabic (العربية)</option>
+        <option value="Spanish">Spanish (Español)</option>
         <option value="Thai">Thai (ไทย)</option>
+        <option value="Turkish">Turkish (Türkçe)</option>
+        <option value="Urdu">Urdu (اردو)</option>
         <option value="Vietnamese">Vietnamese (Tiếng Việt)</option>
-        <option value="Indonesian">Indonesian</option>
       </select>
     </div>
     <div class="actions">
@@ -592,7 +599,7 @@ footer{
           <button id="copyBtn" class="mini-btn" type="button">Copy</button>
         </div>
       </div>
-      <div id="out" class="output"><div id="result"></div></div>
+      <div id="out" class="output"><div id="result" dir="auto"></div></div>
     </section>
   </main>
 
@@ -612,7 +619,6 @@ R"HYMT_JS(<script>
   const themeBtn = $('themeBtn');
   const chips = [...document.querySelectorAll('.lang-chip')];
 
-  let targetLang = localStorage.getItem('hymt_lang') || 'English';
   let controller = null;
   const result = $('result');
   const outputText = document.createTextNode('');
@@ -651,13 +657,14 @@ R"HYMT_JS(<script>
   themeBtn.onclick = () => applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
 
   function setLang(lang) {
-    targetLang = lang;
-    localStorage.setItem('hymt_lang', lang);
     langSelect.value = lang;
+    if (!langSelect.value) langSelect.value = 'English';
+    lang = langSelect.value;
+    localStorage.setItem('hymt_lang', lang);
     outLabel.textContent = 'Translation · ' + lang;
     chips.forEach(c => c.classList.toggle('active', c.dataset.lang === lang));
   }
-  setLang(targetLang);
+  setLang(localStorage.getItem('hymt_lang') || 'English');
   chips.forEach(c => c.onclick = () => setLang(c.dataset.lang));
   langSelect.onchange = () => setLang(langSelect.value);
 
@@ -719,7 +726,7 @@ R"HYMT_JS(<script>
       const resp = await fetch('/v1/translate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, target_lang: targetLang, stream: true }),
+        body: JSON.stringify({ text, target_lang: langSelect.value, stream: true }),
         signal: request.signal
       });
       if (!resp.ok) {
