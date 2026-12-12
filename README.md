@@ -118,7 +118,7 @@ print(f"\n{stats.prefill_tok_per_sec:.1f} / {stats.decode_tok_per_sec:.1f} tok/s
 
 ## Benchmarks
 
-On Windows and macOS, we translate the [Gettysburg Address](tests/gettysburg.txt) from English to Chinese and report the median speed across ten runs. We keep the published speed if the new median is within ±5% of it.
+On Windows and macOS, we translate the [Gettysburg Address](tests/gettysburg.txt) from English to Chinese and report the median speed across ten runs. We keep the published speed if the new median is within ±3% of it.
 
 **macOS · MacBook Air M5 (24 GB) · 8T**
 
