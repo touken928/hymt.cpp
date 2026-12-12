@@ -141,9 +141,9 @@ HWY_INLINE auto Q2Scales4(const uint16_t* bits) {
 }
 #endif
 
-// Four rows share each activation load. Split each packed byte into nibbles
-// once. Within a nibble, accumulate bits 2–3 at their original scale (4*q)
-// and divide that accumulator by four after the dot loop.
+// Four rows share each activation load. Dot32 leaves the middle two
+// fields at 4x and 16x scale until reduction. Pairwise16 splits nibbles
+// to keep the intermediate sums within int16 range.
 HWY_INLINE void DotRow4Q2_0C(const BlockQ2_0C* w0,
                              const BlockQ2_0C* w1,
                              const BlockQ2_0C* w2,
@@ -191,30 +191,33 @@ HWY_INLINE void DotRow4Q2_0C(const BlockQ2_0C* w0,
       auto scaled2 = hn::Zero(d32);
       auto scaled3 = hn::Zero(d32);
 
+      auto high0 = hn::Zero(d32), high1 = hn::Zero(d32);
+      auto high2 = hn::Zero(d32), high3 = hn::Zero(d32);
+      const auto v30 = hn::Set(du8, static_cast<uint8_t>(48));
       for (size_t i = 0; i < 64; i += N8) {
         const auto x0 = hn::LoadU(di8, xb[sb].qs0 + i);
         const auto x1 = hn::LoadU(di8, xb[sb].qs1 + i);
         const auto x2 = hn::LoadU(di8, xb[sb].qs2 + i);
         const auto x3 = hn::LoadU(di8, xb[sb].qs3 + i);
 
-        auto dot_row = [&](const uint8_t* qp, auto& unscaled, auto& scaled) {
+        auto dot_row = [&](const uint8_t* qp, auto& unscaled, auto& scaled, auto& high) {
           const auto p = hn::LoadU(du8, qp);
-          const auto upper = hn::ShiftRight<4>(p);
+          const auto upper = hn::ShiftRight<6>(p);
           unscaled = DotPos8xI8Acc(d32, hn::And(p, v03), x0, unscaled);
           scaled = DotPos8xI8Acc(d32, hn::And(p, v0c), x1, scaled);
-          unscaled = DotPos8xI8Acc(d32, hn::And(upper, v03), x2, unscaled);
-          scaled = DotPos8xI8Acc(d32, hn::And(upper, v0c), x3, scaled);
+          high = DotPos8xI8Acc(d32, hn::And(p, v30), x2, high);
+          unscaled = DotPos8xI8Acc(d32, upper, x3, unscaled);
         };
 
-        dot_row(qs0 + off + i, acc0, scaled0);
-        dot_row(qs1 + off + i, acc1, scaled1);
-        dot_row(qs2 + off + i, acc2, scaled2);
-        dot_row(qs3 + off + i, acc3, scaled3);
+        dot_row(qs0 + off + i, acc0, scaled0, high0);
+        dot_row(qs1 + off + i, acc1, scaled1, high1);
+        dot_row(qs2 + off + i, acc2, scaled2, high2);
+        dot_row(qs3 + off + i, acc3, scaled3, high3);
       }
-      acc0 = hn::Add(acc0, hn::ShiftRight<2>(scaled0));
-      acc1 = hn::Add(acc1, hn::ShiftRight<2>(scaled1));
-      acc2 = hn::Add(acc2, hn::ShiftRight<2>(scaled2));
-      acc3 = hn::Add(acc3, hn::ShiftRight<2>(scaled3));
+      acc0 = hn::Add(acc0, hn::Add(hn::ShiftRight<2>(scaled0), hn::ShiftRight<4>(high0)));
+      acc1 = hn::Add(acc1, hn::Add(hn::ShiftRight<2>(scaled1), hn::ShiftRight<4>(high1)));
+      acc2 = hn::Add(acc2, hn::Add(hn::ShiftRight<2>(scaled2), hn::ShiftRight<4>(high2)));
+      acc3 = hn::Add(acc3, hn::Add(hn::ShiftRight<2>(scaled3), hn::ShiftRight<4>(high3)));
 
       const auto sums = Hsum4I32ToI32x4(d32, acc0, acc1, acc2, acc3);
       const auto dot = hn::Sub(hn::ShiftLeft<1>(sums), hn::Set(di4, xsum3));

@@ -92,7 +92,10 @@ void MatMulGroup(hwy::ThreadPool& pool,
     b_end[i + 1] = b_end[i] + (targets[i].w->rows + 15) / 16;
   }
   const uint64_t total_b = b_end[count];
-  const uint64_t mult = (count == 1 && targets[0].w->rows >= 16384) ? 8 : 4;
+  // Short matvec slices reduce the time spent waiting for slower cores.
+  // Batched projections benefit from larger slices for activation reuse.
+  const bool large_output = count == 1 && targets[0].w->rows >= 16384;
+  const uint64_t mult = batch == 1 ? 16 : (large_output ? 8 : 4);
   const uint64_t tasks = std::min(n_threads * mult, total_b);
   const int cols = static_cast<int>(targets[0].w->cols);
   const GgmlType wtype = targets[0].w->type;

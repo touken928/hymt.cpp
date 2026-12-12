@@ -235,7 +235,11 @@ HWY_INLINE void DotRow2Q6K(const BlockQ6K* r0,
 
   if (N8 == 32 || N8 == 16) {
     const auto zero32 = hn::Zero(d32);
-    float tot0 = 0.0f, tot1 = 0.0f;
+    const hn::FixedTag<float, 2> df;
+    const hn::FixedTag<int32_t, 2> di;
+    const hn::FixedTag<uint16_t, 2> du;
+    const hn::FixedTag<hwy::float16_t, 2> dh;
+    auto total = hn::Zero(df);
 
     for (int b = 0; b < nb; ++b) {
       const float yd = y[b].d;
@@ -300,15 +304,10 @@ HWY_INLINE void DotRow2Q6K(const BlockQ6K* r0,
               const auto ql0 = hn::LoadU(du8, ql);
               const auto ql1 = hn::LoadU(du8, ql + 32);
               const auto qhv = hn::LoadU(du8, qh);
-              const auto ql0_16 = hn::BitCast(du16, ql0);
-              const auto ql1_16 = hn::BitCast(du16, ql1);
-              const auto qh_16 = hn::BitCast(du16, qhv);
-
-              const auto q1 = hn::Or(hn::And(ql0, v0f), hn::And(hn::BitCast(du8, hn::ShiftLeft<4>(qh_16)), v30));
-              const auto q2 = hn::Or(hn::And(ql1, v0f), hn::And(hn::BitCast(du8, hn::ShiftLeft<2>(qh_16)), v30));
-              const auto q3 = hn::Or(hn::And(hn::BitCast(du8, hn::ShiftRight<4>(ql0_16)), v0f), hn::And(qhv, v30));
-              const auto q4 = hn::Or(hn::And(hn::BitCast(du8, hn::ShiftRight<4>(ql1_16)), v0f),
-                                     hn::And(hn::BitCast(du8, hn::ShiftRight<2>(qh_16)), v30));
+              const auto q1 = hn::Or(hn::And(ql0, v0f), hn::And(hn::ShiftLeft<4>(qhv), v30));
+              const auto q2 = hn::Or(hn::And(ql1, v0f), hn::And(hn::ShiftLeft<2>(qhv), v30));
+              const auto q3 = hn::Or(hn::ShiftRight<4>(ql0), hn::And(qhv, v30));
+              const auto q4 = hn::Or(hn::ShiftRight<4>(ql1), hn::And(hn::ShiftRight<2>(qhv), v30));
 
               acc = hn::MulAdd(DotPos8xI8Acc(d32, q1, x0, zero32), hn::Set(d32, static_cast<int32_t>(sc[grp + 0])), acc);
               acc = hn::MulAdd(DotPos8xI8Acc(d32, q2, x1, zero32), hn::Set(d32, static_cast<int32_t>(sc[grp + 2])), acc);
@@ -322,12 +321,14 @@ HWY_INLINE void DotRow2Q6K(const BlockQ6K* r0,
         }
       }
 
-      tot0 += yd * Fp16ToFp32(r0[b].d) * static_cast<float>(hn::ReduceSum(d32, a0) - 32 * c0);
-      tot1 += yd * Fp16ToFp32(r1[b].d) * static_cast<float>(hn::ReduceSum(d32, a1) - 32 * c1);
+      const uint16_t scale_bits[] = {r0[b].d, r1[b].d};
+      const int32_t dots[] = {hn::ReduceSum(d32, a0) - 32 * c0,
+                              hn::ReduceSum(d32, a1) - 32 * c1};
+      const auto scales = hn::PromoteTo(df, hn::BitCast(dh, hn::LoadU(du, scale_bits)));
+      total = hn::MulAdd(hn::Mul(hn::Set(df, yd), scales), hn::ConvertTo(df, hn::LoadU(di, dots)), total);
     }
 
-    y_out[0] = tot0;
-    y_out[1] = tot1;
+    hn::StoreU(total, df, y_out);
     return;
   }
 #endif

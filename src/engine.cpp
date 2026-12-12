@@ -78,6 +78,15 @@ int DetectPhysicalCores() {
     for (const auto& pkg : topo.packages) {
       phys_cores += pkg.cores.size();
     }
+    // Highway may report only performance cores. When it reports no SMT
+    // and no affinity mask, try at most one extra worker per reported core.
+    // Leave one logical CPU free to limit contention with spinning workers.
+    const size_t hw = std::thread::hardware_concurrency();
+    hwy::LogicalProcessorSet allowed;
+    if (phys_cores && phys_cores == topo.lps.size() && hw > phys_cores &&
+        !hwy::GetThreadAffinity(allowed)) {
+      phys_cores = std::min(2 * phys_cores, hw - 1);
+    }
   }
   if (phys_cores > 0) return static_cast<int>(phys_cores);
   unsigned hw = std::thread::hardware_concurrency();
