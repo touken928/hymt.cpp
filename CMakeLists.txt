@@ -68,6 +68,7 @@ add_library(hymt_core STATIC
   src/model/weights.cpp
   src/model/kv_cache.cpp
   src/model/forward.cpp
+  src/model/lm_head.cpp
   src/model/sampler.cpp
   src/engine.cpp
 )
@@ -109,7 +110,7 @@ endif()
 option(HYMT_BUILD_TESTS "Build kernel regression tests" OFF)
 if(HYMT_BUILD_TESTS)
   enable_testing()
-  foreach(kernel IN ITEMS q2 q6 decode)
+  foreach(kernel IN ITEMS q2 q6 decode lm_head)
     add_executable(hymt_test_${kernel} tests/${kernel}.cpp)
     target_include_directories(hymt_test_${kernel} PRIVATE src)
     target_link_libraries(hymt_test_${kernel} PRIVATE hymt_core hymt_options)

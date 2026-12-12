@@ -195,7 +195,7 @@ void ForwardToken(const ModelWeights& model,
                   hwy::ThreadPool& pool,
                   int32_t token_id,
                   int pos,
-                  bool compute_logits) {
+                  bool needs_output) {
   const ModelConfig& cfg = model.config;
   const int hidden = cfg.hidden_size;
   const int head_dim = cfg.head_dim;
@@ -300,12 +300,8 @@ void ForwardToken(const ModelWeights& model,
 
   kv.set_current_len(seq_len);
 
-  // 3. Final RMSNorm + LM Head projection
-  if (compute_logits) {
-    kernels::RmsNorm(x, x, model.output_norm.AsF32(), hidden, cfg.rms_norm_eps);
-    const ProjTarget lm_head = {&model.output, sp.logits.get(), 0};
-    ProjectSharedInput(pool, x, hidden, &lm_head, 1, q_buf, 0, 1, false);
-  }
+  if (needs_output)
+    kernels::RmsNorm(xb, x, model.output_norm.AsF32(), hidden, cfg.rms_norm_eps);
 }
 
 }  // namespace
@@ -348,12 +344,8 @@ void ForwardBatch(const ModelWeights& model,
   uint8_t* q_buf = sp.q_buf.get();
 
   int max_seq_len = 0;
-  int n_logits = 0;
   for (int t = 0; t < batch; ++t) {
     max_seq_len = std::max(max_seq_len, items[t].pos + 1);
-    if (items[t].logit_slot >= 0) {
-      n_logits = std::max(n_logits, items[t].logit_slot + 1);
-    }
   }
   const bool use_gqa4 = (kv_group == 4) && (batch >= 4 || max_seq_len >= 256);
 
@@ -469,18 +461,11 @@ void ForwardBatch(const ModelWeights& model,
     ProjectSharedInput(pool, hb, inter, &ffn_d, 1, q_buf, q_stride, batch, true);
   }
 
-  // Update each KvCache's populated length
-  for (int t = 0; t < batch; ++t) {
-    const int new_len = items[t].pos + 1;
-    if (new_len > items[t].kv->current_len()) {
-      items[t].kv->set_current_len(new_len);
-    }
-  }
-
-  // 3. Final FFN residual + Final RMSNorm + batched LM Head only for tokens needing logits
-  if (n_logits <= 0) return;
+  // Update cache lengths and normalize only rows requested by the LM head.
   const float* out_norm_w = model.output_norm.AsF32();
   for (int t = 0; t < batch; ++t) {
+    auto& kv = *items[t].kv;
+    kv.set_current_len(std::max(kv.current_len(), items[t].pos + 1));
     const int slot = items[t].logit_slot;
     if (slot < 0) continue;
     float* xt = x + static_cast<size_t>(t) * hidden;
@@ -488,8 +473,13 @@ void ForwardBatch(const ModelWeights& model,
     kernels::VecAdd(xt, xb2 + static_cast<size_t>(t) * hidden, hidden);
     kernels::RmsNorm(dst, xt, out_norm_w, hidden, cfg.rms_norm_eps);
   }
-  const ProjTarget lm_head = {&model.output, sp.logits.get(), static_cast<size_t>(cfg.vocab_size)};
-  ProjectSharedInput(pool, xb, hidden, &lm_head, 1, q_buf, q_stride, n_logits, false);
+}
+
+void ProjectLogits(const TensorView& w, const float* input, Scratchpad& sp,
+                   hwy::ThreadPool& pool, int count) {
+  const ProjTarget target = {&w, sp.logits.get(), static_cast<size_t>(w.rows)};
+  ProjectSharedInput(pool, input, static_cast<int>(w.cols), &target, 1,
+                     sp.q_buf.get(), sp.q_stride, count, false);
 }
 
 }  // namespace hymt

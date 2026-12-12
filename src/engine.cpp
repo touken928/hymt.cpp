@@ -6,6 +6,7 @@
 #include "kernels/kernels.h"
 #include "model/forward.h"
 #include "model/kv_cache.h"
+#include "model/lm_head.h"
 #include "model/sampler.h"
 #include "model/scratchpad.h"
 #include "model/weights.h"
@@ -97,18 +98,24 @@ int DetectPhysicalCores() {
 // Stream callbacks always execute on the caller thread so slow I/O or Python GIL never
 // stalls other concurrent requests in the batch.
 struct Request {
-  std::vector<int32_t> prompt_tokens;
-  GenerateOptions gen_opts;
-  bool want_stream = false;
+  Request(const std::vector<int32_t>& prompt, const GenerateOptions& opts, int budget, bool stream)
+      : history(prompt), sampler(history, opts), prompt_len(static_cast<int>(prompt.size())),
+        max_tokens(prompt_len + budget), want_stream(stream) {}
+
+  std::vector<int32_t> history;
+  Sampler sampler;
+  const int prompt_len;
+  const int max_tokens;  // Prompt and generation together.
+  const bool want_stream;
 
   std::mutex mu;
   std::condition_variable cv;
   std::deque<std::string> chunks;
-  std::vector<int32_t> output_tokens;
   GenerateStats stats;
   std::atomic<bool> cancelled{false};
   bool done = false;
 
+  bool InPrefill() const { return static_cast<int>(history.size()) == prompt_len; }
   bool IsCancelled() const { return cancelled.load(std::memory_order_relaxed); }
 
   void PushChunk(std::string chunk) {
@@ -119,10 +126,9 @@ struct Request {
     cv.notify_one();
   }
 
-  void Finish(std::vector<int32_t> out, const GenerateStats& st) {
+  void Finish(const GenerateStats& st) {
     {
       std::lock_guard<std::mutex> lk(mu);
-      output_tokens = std::move(out);
       stats = st;
       done = true;
     }
@@ -134,10 +140,9 @@ struct Request {
 // Owned exclusively by the batch worker thread.
 class KvPool {
  public:
-  void Init(const ModelConfig* cfg, int max_ctx, int max_batch) {
+  void Init(const ModelConfig* cfg, int max_ctx) {
     cfg_ = cfg;
     max_ctx_ = max_ctx;
-    max_batch_ = max_batch;
     initial_cap_ = std::min(KvCache::kInitialCapacity, max_ctx);
   }
 
@@ -155,10 +160,9 @@ class KvPool {
     return kv;
   }
 
-  void Release(std::unique_ptr<KvCache> kv, int peak_len) {
-    if (!kv) return;
+  void Release(std::unique_ptr<KvCache> kv) {
     if (kv->capacity() > initial_cap_) {
-      if (peak_len <= initial_cap_) {
+      if (kv->current_len() <= initial_cap_) {
         if (++short_streak_ >= kShrinkAfterShortRuns) {
           kv->ShrinkToInitial();
           short_streak_ = 0;
@@ -167,8 +171,6 @@ class KvPool {
         short_streak_ = 0;
       }
     }
-    if (static_cast<int>(free_.size()) >= max_batch_) return;
-    kv->Reset();
     free_.push_back(std::move(kv));
   }
 
@@ -192,31 +194,19 @@ class KvPool {
 
   const ModelConfig* cfg_ = nullptr;
   int max_ctx_ = 0;
-  int max_batch_ = 1;
   int initial_cap_ = 0;
   int short_streak_ = 0;
   std::vector<std::unique_ptr<KvCache>> free_;
 };
 
 struct ActiveSlot {
-  enum class Phase { kPrefill, kDecode };
-
   std::shared_ptr<Request> req;
   std::unique_ptr<KvCache> kv;
-  Sampler sampler;
-  std::vector<int32_t> history;
-  std::vector<int32_t> generated;
   std::string utf8_pending;
 
-  Phase phase = Phase::kPrefill;
-  int n_prompt = 0;
-  int prefill_pos = 0;
-  int pos = 0;
-  int32_t next_input_token = 0;
   int logit_slot = -1;
 
   Clock::time_point t_prefill_start{};
-  Clock::time_point t_prefill_end{};
   Clock::time_point t_decode_start{};
 
   void EmitToken(const BpeTokenizer& tokenizer, int32_t token_id) {
@@ -241,17 +231,10 @@ struct ActiveSlot {
   }
 
   GenerateStats BuildStats(Clock::time_point now) const {
-    GenerateStats st;
-    st.prompt_tokens = n_prompt;
-    st.generated_tokens = static_cast<int>(generated.size());
-    if (phase == Phase::kPrefill) {
-      st.prefill_ms = std::chrono::duration<double, std::milli>(now - t_prefill_start).count();
-    } else {
-      st.prefill_ms =
-          std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
-      st.decode_ms = std::chrono::duration<double, std::milli>(now - t_decode_start).count();
-    }
-    return st;
+    const auto split = req->InPrefill() ? now : t_decode_start;
+    using Milliseconds = std::chrono::duration<double, std::milli>;
+    return {req->prompt_len, static_cast<int>(req->history.size()) - req->prompt_len,
+            Milliseconds(split - t_prefill_start).count(), Milliseconds(now - split).count()};
   }
 };
 
@@ -268,6 +251,7 @@ struct Engine::Impl {
   // Owned exclusively by `worker` thread once started.
   std::unique_ptr<hwy::ThreadPool> pool;
   Scratchpad sp;
+  LmHead head;
   KvPool kv_pool;
 
   // Request submission queue (protected by `mu`).
@@ -289,10 +273,8 @@ struct Engine::Impl {
   void CompleteSlot(std::vector<ActiveSlot>& active, size_t idx) {
     ActiveSlot& slot = active[idx];
     slot.FlushStream();
-    const GenerateStats st = slot.BuildStats(Clock::now());
-    const int peak_len = slot.kv ? slot.kv->current_len() : 0;
-    slot.req->Finish(std::move(slot.generated), st);
-    kv_pool.Release(std::move(slot.kv), peak_len);
+    slot.req->Finish(slot.BuildStats(Clock::now()));
+    kv_pool.Release(std::move(slot.kv));
     active.erase(active.begin() + static_cast<ptrdiff_t>(idx));
   }
 
@@ -312,85 +294,62 @@ struct Engine::Impl {
     while (static_cast<int>(active.size()) < max_batch && !pending.empty()) {
       auto req = std::move(pending.front());
       pending.pop_front();
-      const int n_prompt = static_cast<int>(req->prompt_tokens.size());
       if (req->IsCancelled()) {
-        req->Finish({}, {});
+        req->Finish({});
         continue;
       }
-      ActiveSlot slot;
+      auto& slot = active.emplace_back();
       slot.req = std::move(req);
       slot.kv = kv_pool.Acquire();
-      slot.sampler.Reset(slot.req->gen_opts.seed);
-      slot.n_prompt = n_prompt;
-      slot.history = slot.req->prompt_tokens;
       slot.t_prefill_start = Clock::now();
-      active.push_back(std::move(slot));
     }
     return true;
   }
 
-  void DropCancelled(std::vector<ActiveSlot>& active) {
-    for (size_t i = 0; i < active.size();) {
-      if (active[i].req->IsCancelled()) {
-        CompleteSlot(active, i);
-      } else {
-        ++i;
-      }
-    }
-  }
-
-  void BuildBatch(std::vector<ActiveSlot>& active, std::vector<BatchToken>& items) {
+  void BuildBatch(std::vector<ActiveSlot>& active, std::vector<BatchToken>& items,
+                  std::vector<const Sampler*>& outputs) {
     items.clear();
-    int n_logits = 0;
-    int max_att_needed = kv_pool.initial_cap();
+    outputs.clear();
+    int capacity = kv_pool.initial_cap();
 
-    // Priority 1: all Decode slots (1 token each, keeps streaming latency smooth).
-    for (size_t i = 0; i < active.size();) {
-      ActiveSlot& slot = active[i];
-      slot.logit_slot = -1;
-      if (slot.phase != ActiveSlot::Phase::kDecode) {
+    // Decode first, then fill the remaining budget with prompt chunks.
+    // In either phase the KV cache covers the consumed prefix of history.
+    int budget = Scratchpad::kPrefillBatch;
+    for (bool prefill : {false, true}) {
+      for (size_t i = 0; i < active.size() && budget > 0;) {
+        auto& slot = active[i];
+        if (!prefill) {
+          slot.logit_slot = -1;
+          if (slot.req->IsCancelled()) {
+            CompleteSlot(active, i);
+            continue;
+          }
+        }
+        if (slot.req->InPrefill() != prefill) {
+          ++i;
+          continue;
+        }
+        const int begin = slot.kv->current_len();
+        const auto& history = slot.req->history;
+        const int size = static_cast<int>(history.size());
+        const int end = std::min(size, begin + budget);
+        if (!slot.kv->Reserve(end)) {
+          CompleteSlot(active, i);
+          continue;
+        }
+        capacity = std::max(capacity, slot.kv->capacity());
+        for (int p = begin; p < end; ++p)
+          items.push_back({history[p], p, slot.kv.get()});
+        if (end == size) {
+          slot.logit_slot = static_cast<int>(outputs.size());
+          items.back().logit_slot = slot.logit_slot;
+          outputs.push_back(&slot.req->sampler);
+        }
+        budget -= end - begin;
         ++i;
-        continue;
       }
-      if (!slot.kv->Reserve(slot.pos + 1)) {
-        CompleteSlot(active, i);
-        continue;
-      }
-      max_att_needed = std::max(max_att_needed, slot.kv->capacity());
-      slot.logit_slot = n_logits++;
-      items.push_back(BatchToken{slot.next_input_token, slot.pos, slot.kv.get(), slot.logit_slot});
-      ++i;
     }
-
-    // Priority 2: Chunked Prefill fills remaining token budget (Scratchpad::kPrefillBatch = 128).
-    int budget = Scratchpad::kPrefillBatch - static_cast<int>(items.size());
-    for (size_t i = 0; i < active.size() && budget > 0;) {
-      ActiveSlot& slot = active[i];
-      if (slot.phase != ActiveSlot::Phase::kPrefill) {
-        ++i;
-        continue;
-      }
-      const int chunk = std::min(budget, slot.n_prompt - slot.prefill_pos);
-      if (!slot.kv->Reserve(slot.prefill_pos + chunk)) {
-        CompleteSlot(active, i);
-        continue;
-      }
-      max_att_needed = std::max(max_att_needed, slot.kv->capacity());
-      const bool is_last = (slot.prefill_pos + chunk == slot.n_prompt);
-      for (int k = 0; k < chunk; ++k) {
-        const int p = slot.prefill_pos + k;
-        const int lslot = (is_last && k == chunk - 1) ? (slot.logit_slot = n_logits++) : -1;
-        items.push_back(
-            BatchToken{slot.req->prompt_tokens[static_cast<size_t>(p)], p, slot.kv.get(), lslot});
-      }
-      slot.prefill_pos += chunk;
-      budget -= chunk;
-      ++i;
-    }
-
-    if (!items.empty()) {
-      sp.EnsureAttCapacity(max_att_needed);
-    }
+    if (!items.empty()) sp.EnsureAttCapacity(capacity);
   }
 
   void ProcessOutputs(std::vector<ActiveSlot>& active) {
@@ -402,39 +361,23 @@ struct Engine::Impl {
         continue;
       }
 
-      if (slot.phase == ActiveSlot::Phase::kPrefill) {
-        slot.t_prefill_end = Clock::now();
-        slot.t_decode_start = slot.t_prefill_end;
-        slot.pos = slot.n_prompt;
-      } else {
-        ++slot.pos;
-      }
+      auto& req = *slot.req;
+      if (req.InPrefill()) slot.t_decode_start = Clock::now();
 
       float* logits =
           sp.logits.get() + static_cast<size_t>(slot.logit_slot) * static_cast<size_t>(vocab_size);
-      const int32_t next_id =
-          slot.sampler.Sample(logits, vocab_size, slot.history, slot.req->gen_opts);
+      const int32_t next_id = req.sampler.Sample(logits, vocab_size);
 
       bool done = tokenizer.IsStopToken(next_id);
       if (!done) {
-        slot.generated.push_back(next_id);
-        slot.history.push_back(next_id);
+        req.history.push_back(next_id);
         slot.EmitToken(tokenizer, next_id);
 
-        if (static_cast<int>(slot.generated.size()) >= slot.req->gen_opts.max_new_tokens ||
-            slot.pos >= max_ctx || slot.req->IsCancelled()) {
-          done = true;
-        } else {
-          slot.phase = ActiveSlot::Phase::kDecode;
-          slot.next_input_token = next_id;
-        }
+        done = static_cast<int>(req.history.size()) >= req.max_tokens || req.IsCancelled();
       }
 
-      if (done) {
-        CompleteSlot(active, i);
-      } else {
-        ++i;
-      }
+      if (done) CompleteSlot(active, i);
+      else ++i;
     }
   }
 
@@ -443,26 +386,22 @@ struct Engine::Impl {
     active.reserve(static_cast<size_t>(max_batch));
     std::vector<BatchToken> items;
     items.reserve(static_cast<size_t>(Scratchpad::kPrefillBatch));
+    std::vector<const Sampler*> outputs;
+    outputs.reserve(max_batch);
     bool spinning = false;
 
     while (WaitAndAdmit(active, spinning)) {
-      if (active.empty()) continue;
+      BuildBatch(active, items, outputs);
+      if (items.empty()) continue;
       if (!spinning) {
         pool->SetWaitMode(hwy::PoolWaitMode::kSpin);
         spinning = true;
       }
-      DropCancelled(active);
-      if (active.empty()) continue;
-
-      BuildBatch(active, items);
-      if (items.empty()) continue;
 
       ForwardBatch(weights, sp, *pool, items.data(), static_cast<int>(items.size()));
+      if (outputs.empty()) continue;
+      head.Run(*pool, sp, outputs);
       ProcessOutputs(active);
-    }
-
-    if (spinning) {
-      pool->SetWaitMode(hwy::PoolWaitMode::kBlock);
     }
   }
 };
@@ -504,7 +443,8 @@ std::unique_ptr<Engine> Engine::Load(const std::string& gguf_path,
   const int n_threads = opts.num_threads > 0 ? opts.num_threads : DetectPhysicalCores();
   const size_t workers = n_threads > 1 ? static_cast<size_t>(n_threads - 1) : 0;
   impl->pool = std::make_unique<hwy::ThreadPool>(workers);
-  impl->kv_pool.Init(&cfg, impl->max_ctx, impl->max_batch);
+  impl->head.Init(impl->weights.output, *impl->pool);
+  impl->kv_pool.Init(&cfg, impl->max_ctx);
   impl->sp.Init(cfg, impl->kv_pool.initial_cap(), impl->pool->NumWorkers(), impl->max_batch);
 
   impl->worker = std::thread(&Impl::WorkerLoop, impl.get());
@@ -529,11 +469,7 @@ std::vector<int32_t> Engine::GenerateTokens(
     return {};
   }
 
-  auto req = std::make_shared<Request>();
-  req->prompt_tokens = prompt_tokens;
-  req->gen_opts = gen_opts;
-  req->gen_opts.max_new_tokens = budget;
-  req->want_stream = static_cast<bool>(stream_cb);
+  auto req = std::make_shared<Request>(prompt_tokens, gen_opts, budget, static_cast<bool>(stream_cb));
 
   {
     std::lock_guard<std::mutex> lk(impl_->mu);
@@ -569,7 +505,7 @@ std::vector<int32_t> Engine::GenerateTokens(
   }
 
   if (out_stats) *out_stats = req->stats;
-  return std::move(req->output_tokens);
+  return {req->history.begin() + prompt_len, req->history.end()};
 }
 
 std::string Engine::Chat(const std::string& user_prompt,

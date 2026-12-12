@@ -8,11 +8,8 @@
 
 namespace hymt {
 
-Sampler::Sampler(uint64_t seed) { Reset(seed); }
-
-void Sampler::Reset(uint64_t seed) {
-  rng_state_ = (seed == 0) ? 0x9E3779B97F4A7C15ULL : seed;
-}
+Sampler::Sampler(const std::vector<int32_t>& history, const GenerateOptions& options)
+    : history_(history), opts_(options), rng_state_(options.seed ? options.seed : 0x9E3779B97F4A7C15ULL) {}
 
 float Sampler::NextFloat01() {
   uint64_t x = rng_state_;
@@ -23,53 +20,42 @@ float Sampler::NextFloat01() {
   return static_cast<float>((x * 0x2545F4914F6CDD1DULL) >> 40) * (1.0f / 16777216.0f);
 }
 
-int32_t Sampler::Sample(float* logits,
-                        int vocab_size,
-                        const std::vector<int32_t>& history,
-                        const GenerateOptions& opts) {
-  // 1. Apply repetition penalty to recently generated / prompt tokens
-  if (opts.repetition_penalty > 1.0f && !history.empty()) {
-    const float pen = opts.repetition_penalty;
-    // Deduplicate window of last 128 tokens to avoid double-penalizing the same ID
-    const size_t start = history.size() > 128 ? history.size() - 128 : 0;
-    std::vector<int32_t> seen(history.begin() + static_cast<ptrdiff_t>(start), history.end());
-    std::sort(seen.begin(), seen.end());
-    seen.erase(std::unique(seen.begin(), seen.end()), seen.end());
-    for (int32_t id : seen) {
-      if (id >= 0 && id < vocab_size) {
-        if (logits[id] > 0.0f) {
-          logits[id] /= pen;
-        } else {
-          logits[id] *= pen;
-        }
-      }
-    }
+void Sampler::Penalize(float* logits, int vocab_size) const {
+  const float pen = opts_.repetition_penalty;
+  if (pen <= 1.0f || history_.empty()) return;
+  int32_t seen[128];
+  const size_t n = std::min<size_t>(128, history_.size());
+  std::copy_n(history_.data() + history_.size() - n, n, seen);
+  std::sort(seen, seen + n);
+  const auto end = std::unique(seen, seen + n);
+  for (auto it = seen; it != end; ++it) {
+    if (*it < 0 || *it >= vocab_size) continue;
+    float& value = logits[*it];
+    value = value > 0.0f ? value / pen : value * pen;
   }
+}
 
-  // 2. Greedy decoding fast path
-  if (opts.temperature <= 0.0f || opts.top_k == 1) {
-    return kernels::ArgMax(logits, vocab_size);
-  }
+int32_t Sampler::Sample(float* logits, int vocab_size) {
+  Penalize(logits, vocab_size);
+  if (IsGreedy()) return kernels::ArgMax(logits, vocab_size);
 
-  // 3. Top-K selection
-  const int k = (opts.top_k > 0 && opts.top_k < vocab_size) ? opts.top_k : vocab_size;
+  // Top-K selection
+  const int k = (opts_.top_k > 0 && opts_.top_k < vocab_size) ? opts_.top_k : vocab_size;
   std::vector<std::pair<float, int32_t>> cand;
   cand.reserve(static_cast<size_t>(vocab_size));
   for (int i = 0; i < vocab_size; ++i) {
     cand.emplace_back(logits[i], i);
   }
 
-  auto cmp = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
-    return a.first > b.first;
-  };
+  auto cmp = [](const auto& a, const auto& b) { return a.first > b.first; };
   if (k < vocab_size) {
     std::nth_element(cand.begin(), cand.begin() + k, cand.end(), cmp);
     cand.resize(static_cast<size_t>(k));
   }
   std::sort(cand.begin(), cand.end(), cmp);
 
-  // 4. Temperature-scaled softmax
-  const float inv_temp = 1.0f / opts.temperature;
+  // Temperature-scaled softmax
+  const float inv_temp = 1.0f / opts_.temperature;
   const float max_logit = cand[0].first;
   float sum = 0.0f;
   for (auto& c : cand) {
@@ -79,13 +65,13 @@ int32_t Sampler::Sample(float* logits,
   const float inv_sum = 1.0f / sum;
   for (auto& c : cand) c.first *= inv_sum;
 
-  // 5. Top-P (nucleus) truncation
+  // Top-P (nucleus) truncation
   float cum = 0.0f;
   size_t cutoff = cand.size();
-  if (opts.top_p > 0.0f && opts.top_p < 1.0f) {
+  if (opts_.top_p > 0.0f && opts_.top_p < 1.0f) {
     for (size_t i = 0; i < cand.size(); ++i) {
       cum += cand[i].first;
-      if (cum >= opts.top_p) {
+      if (cum >= opts_.top_p) {
         cutoff = i + 1;
         break;
       }
@@ -94,7 +80,7 @@ int32_t Sampler::Sample(float* logits,
     cum = 1.0f;
   }
 
-  // 6. Sample from truncated distribution
+  // Sample from truncated distribution
   const float r = NextFloat01() * cum;
   float acc = 0.0f;
   for (size_t i = 0; i < cutoff; ++i) {

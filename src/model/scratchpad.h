@@ -48,7 +48,9 @@ struct Scratchpad {
     constexpr size_t B = static_cast<size_t>(kPrefillBatch);
     att_slots = std::max<size_t>(1, num_workers);
     att_capacity = 0;
-    x = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.hidden_size));
+    // After the last layer, x can hold zero-padded inputs for the Q2 output projection.
+    const size_t padded = (cfg.hidden_size + kQk2_0C - 1) / kQk2_0C * kQk2_0C;
+    x = hwy::AllocateAligned<float>(B * padded);
     xb = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.hidden_size));
     xb2 = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.hidden_size));
     q = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.q_dim()));
@@ -62,7 +64,7 @@ struct Scratchpad {
     rope_cos = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.head_dim / 2));
     rope_sin = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.head_dim / 2));
 
-    const int max_cols = std::max({cfg.hidden_size, cfg.intermediate_size, cfg.q_dim()});
+    const int max_cols = std::max({static_cast<int>(padded), cfg.intermediate_size, cfg.q_dim()});
     const size_t q_bytes = std::max<size_t>({
         static_cast<size_t>(max_cols) * sizeof(float),
         static_cast<size_t>((max_cols + kQkK - 1) / kQkK) * sizeof(BlockQ8K),

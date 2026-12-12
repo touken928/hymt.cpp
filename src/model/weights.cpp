@@ -49,6 +49,15 @@ bool ModelWeights::LoadFromGguf(const GgufFile& gguf, std::string* out_error) {
     output = token_embd;
   }
 
+  if (output.cols != static_cast<uint64_t>(config.hidden_size) || output.rows != token_embd.rows) {
+    if (out_error) *out_error = "LM head shape does not match hidden size and vocabulary";
+    return false;
+  }
+  if (output.type == GgmlType::BF16 || output.type == GgmlType::Q8_K) {
+    if (out_error) *out_error = std::string("Unsupported LM head type: ") + GgmlTypeName(output.type);
+    return false;
+  }
+
   layers.clear();
   layers.resize(static_cast<size_t>(config.num_layers));
 
