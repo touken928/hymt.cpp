@@ -1,10 +1,8 @@
 #include "model/lm_head.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <limits>
 #include <numeric>
 
 #include "model/forward.h"
@@ -56,27 +54,58 @@ bool Check(GgmlType type, int cols, int batch) {
 
   ProjectLogits(w, sp.xb.get(), sp, pool, batch);
   std::vector<float> ref(sp.logits.get(), sp.logits.get() + batch * rows);
-  head.Run(pool, sp, req);
+  const auto* candidates = head.Run(pool, sp, req);
+  if ((candidates == nullptr) != (type == GgmlType::Q2_0C)) return false;
   for (int t = 0; t < batch; ++t) {
     float* scores = sp.logits.get() + t * rows;
-    int selected = 0;
-    for (int r = 0; r < rows; ++r) {
-      if (scores[r] == -std::numeric_limits<float>::infinity()) continue;
-      if (scores[r] != ref[t * rows + r]) return false;
-      ++selected;
+    const auto* ids = candidates ? candidates + t : nullptr;
+    if (ids) {
+      for (int id : *ids)
+        if (scores[id] != ref[t * rows + id]) return false;
     }
-    if (selected != (type == GgmlType::Q2_0C ? rows : 128)) return false;
-    if (sampler.Sample(scores, rows) != (t % 2 ? 0 : rows - 129)) return false;
+    if (sampler.Sample(scores, rows, ids) != (t % 2 ? 0 : rows - 129)) return false;
   }
   opts.temperature = 0.8f;
   Sampler stochastic(history, opts);
   req.back() = &stochastic;
-  head.Run(pool, sp, req);
+  if (head.Run(pool, sp, req)) return false;
   return std::equal(ref.begin(), ref.end(), sp.logits.get());
+}
+
+// Equal scores across uneven worker ranges must favor the smallest unpenalized IDs.
+bool CheckTies() {
+  constexpr int cols = 32, rows = 16387;
+  std::vector<float> weights(rows * cols, 1.f);
+  TensorView w{reinterpret_cast<const uint8_t*>(weights.data()), cols, rows, GgmlType::F32,
+               cols * sizeof(float)};
+  ModelConfig cfg;
+  cfg.hidden_size = cols;
+  cfg.vocab_size = rows;
+  hwy::ThreadPool pool(3);
+  Scratchpad sp;
+  sp.Init(cfg, 16, pool.NumWorkers(), 2);
+  LmHead head;
+  head.Init(w, pool);
+  std::vector<int32_t> history{0, 0, 1, 4095, 4096, 8193, rows - 1, -1, rows};
+  Sampler sampler(history, {});
+  std::fill_n(sp.xb.get(), 2 * cols, 1.f);
+  for (int batch : {1, 2}) {
+    auto* result = head.Run(pool, sp, std::vector<const Sampler*>(batch, &sampler));
+    if (!result) return false;
+    for (int t = 0; t < batch; ++t) {
+      auto ids = result[t];
+      std::sort(ids.begin(), ids.end());
+      for (int i = 0; i < static_cast<int>(ids.size()); ++i)
+        if (ids[i] != i + 2) return false;
+      if (sampler.Sample(sp.logits.get() + t * rows, rows, &result[t]) != 2) return false;
+    }
+  }
+  return true;
 }
 }  // namespace
 
 int main() {
+  if (!CheckTies()) return 1;
   for (auto type :
        {GgmlType::F32, GgmlType::F16, GgmlType::Q8_0, GgmlType::Q6_K, GgmlType::Q4_K, GgmlType::Q2_0C}) {
     if (!Check(type, 512, 1) || !Check(type, type == GgmlType::Q2_0C ? 1024 : 768, 5)) {

@@ -1,19 +1,17 @@
 #include "model/lm_head.h"
 
 #include <algorithm>
-#include <array>
 #include <cmath>
 #include <cstring>
-#include <limits>
 #include <numeric>
 
 #include "kernels/kernels.h"
 #include "model/forward.h"
-#include "model/sampler.h"
 
 namespace hymt {
 namespace {
 constexpr int kTile = 8;
+constexpr int kCandidates = Sampler::Candidates{}.size();
 
 // Fit the four levels {-3,-1,1,3} per block by alternating assignment
 // and least-squares scale updates. Never change the tied embedding.
@@ -43,18 +41,18 @@ void Pack(const float* x, int valid, BlockQ2_0C& dst) {
   }
 }
 
-template <size_t K>
-void Select(const float* scores, int rows, std::array<int, K>& ids) {
-  auto better = [&](int a, int b) { return scores[a] > scores[b] || (scores[a] == scores[b] && a < b); };
-  std::iota(ids.begin(), ids.end(), 0);
-  std::make_heap(ids.begin(), ids.end(), better);
-  float cutoff = scores[ids.front()];
-  for (int i = K; i < rows; ++i) {
+void Select(const float* scores, int begin, int end, int32_t* ids) {
+  const Sampler::BestFirst better{scores};
+  auto* last = ids + kCandidates;
+  std::iota(ids, last, begin);
+  std::make_heap(ids, last, better);
+  float cutoff = scores[ids[0]];
+  for (int i = begin + kCandidates; i < end; ++i) {
     if (scores[i] <= cutoff) continue;
-    std::pop_heap(ids.begin(), ids.end(), better);
-    ids.back() = i;
-    std::push_heap(ids.begin(), ids.end(), better);
-    cutoff = scores[ids.front()];
+    std::pop_heap(ids, last, better);
+    ids[kCandidates - 1] = i;
+    std::push_heap(ids, last, better);
+    cutoff = scores[ids[0]];
   }
 }
 }  // namespace
@@ -64,6 +62,7 @@ void LmHead::Init(const TensorView& output, hwy::ThreadPool& pool) {
   coarse_ = {};
   if (output.type == GgmlType::Q2_0C || output.rows <= kCandidates) return;
 
+  partial_.resize(pool.NumWorkers() * kCandidates);
   const size_t blocks = (output.cols + kQk2_0C - 1) / kQk2_0C;
   const size_t cols = blocks * kQk2_0C;
   auto scratch = hwy::AllocateAligned<float>(pool.NumWorkers() * cols);
@@ -83,14 +82,15 @@ void LmHead::Init(const TensorView& output, hwy::ThreadPool& pool) {
              blocks * sizeof(BlockQ2_0C)};
 }
 
-void LmHead::Run(hwy::ThreadPool& pool, Scratchpad& sp, const std::vector<const Sampler*>& samplers) {
+const Sampler::Candidates* LmHead::Run(hwy::ThreadPool& pool, Scratchpad& sp,
+                                       const std::vector<const Sampler*>& samplers) {
   const int count = static_cast<int>(samplers.size());
-  if (!count) return;
+  if (!count) return nullptr;
   // Share one full weight pass if any request needs the sampling distribution.
   if (!coarse_.Valid() ||
       std::any_of(samplers.begin(), samplers.end(), [](const Sampler* s) { return !s->IsGreedy(); })) {
     ProjectLogits(full_, sp.xb.get(), sp, pool, count);
-    return;
+    return nullptr;
   }
 
   const float* input = sp.xb.get();
@@ -103,32 +103,50 @@ void LmHead::Run(hwy::ThreadPool& pool, Scratchpad& sp, const std::vector<const 
     input = sp.x.get();
   }
   ProjectLogits(coarse_, input, sp, pool, count);
-  std::array<int, kCandidates> ids[Scratchpad::kPrefillBatch];
+  // Split large vocabularies only when there are idle workers per token.
+  constexpr int kMinRows = 4096;
+  static_assert(kMinRows >= kCandidates);
+  const int shards = std::max(1, std::min<int>(pool.NumWorkers() / count, full_.rows / kMinRows));
   pool.Run(0, count, [&](uint64_t t, size_t) {
     float* scores = sp.logits.get() + t * full_.rows;
     samplers[t]->Penalize(scores, full_.rows);
-    Select(scores, full_.rows, ids[t]);
-    // Sample applies the penalty once to the original scores after refinement.
-    std::fill_n(scores, full_.rows, -std::numeric_limits<float>::infinity());
+    if (shards == 1) Select(scores, 0, full_.rows, candidates_[t].data());
     kernels::QuantizeInputFor(full_.type, sp.xb.get() + t * full_.cols, full_.cols,
                               sp.q_buf.get() + t * sp.q_stride);
   });
+  // The global top K is contained in the union of the local top K lists.
+  if (shards > 1) {
+    pool.Run(0, count * shards, [&](uint64_t i, size_t) {
+      const int j = i % shards;
+      Select(sp.logits.get() + (i / shards) * full_.rows, full_.rows * j / shards,
+             full_.rows * (j + 1) / shards, partial_.data() + i * kCandidates);
+    });
+    for (int t = 0; t < count; ++t) {
+      const float* scores = sp.logits.get() + t * full_.rows;
+      auto* first = partial_.data() + t * shards * kCandidates;
+      std::nth_element(first, first + kCandidates, first + shards * kCandidates,
+                       Sampler::BestFirst{scores});
+      std::copy_n(first, kCandidates, candidates_[t].data());
+    }
+  }
 
   // Keep the same multi-row kernels as the full projection (notably Q4_K).
   constexpr int tiles = kCandidates / kTile;
   static_assert(kCandidates % kTile == 0);
   pool.Run(0, count * tiles, [&](uint64_t i, size_t worker) {
     const size_t t = i / tiles;
-    const int* rows = ids[t].data() + (i % tiles) * kTile;
+    const auto* rows = candidates_[t].data() + (i % tiles) * kTile;
     uint8_t* tile = gathered_.get() + worker * kTile * full_.row_bytes;
     for (int j = 0; j < kTile; ++j)
       std::memcpy(tile + j * full_.row_bytes, full_.RowPtr(rows[j]), full_.row_bytes);
     float exact[kTile];
     kernels::DispatchMatVecRows(full_.type, tile, full_.row_bytes, kTile,
                                 sp.q_buf.get() + t * sp.q_stride, full_.cols, exact);
+    // Overwrite the penalized estimates so Sample applies the penalty once to exact scores.
     float* scores = sp.logits.get() + t * full_.rows;
     for (int j = 0; j < kTile; ++j) scores[rows[j]] = exact[j];
   });
+  return candidates_;
 }
 
 }  // namespace hymt

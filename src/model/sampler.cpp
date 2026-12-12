@@ -35,8 +35,9 @@ void Sampler::Penalize(float* logits, int vocab_size) const {
   }
 }
 
-int32_t Sampler::Sample(float* logits, int vocab_size) {
+int32_t Sampler::Sample(float* logits, int vocab_size, const Candidates* ids) {
   Penalize(logits, vocab_size);
+  if (ids) return *std::min_element(ids->begin(), ids->end(), BestFirst{logits});
   if (IsGreedy()) return kernels::ArgMax(logits, vocab_size);
 
   // Top-K selection

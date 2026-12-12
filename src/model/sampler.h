@@ -2,6 +2,7 @@
 
 #include "hymt/engine.h"
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -14,7 +15,16 @@ class Sampler {
 
   bool IsGreedy() const { return opts_.temperature <= 0.0f || opts_.top_k == 1; }
   void Penalize(float* logits, int vocab_size) const;
-  int32_t Sample(float* logits, int vocab_size);
+
+  using Candidates = std::array<int32_t, 128>;
+  // Rank equal scores by token ID, including across disjoint worker ranges.
+  struct BestFirst {
+    const float* scores;
+    bool operator()(int a, int b) const {
+      return scores[a] > scores[b] || (scores[a] == scores[b] && a < b);
+    }
+  };
+  int32_t Sample(float* logits, int vocab_size, const Candidates* ids = nullptr);
 
  private:
   float NextFloat01();

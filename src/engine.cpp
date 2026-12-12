@@ -352,7 +352,7 @@ struct Engine::Impl {
     if (!items.empty()) sp.EnsureAttCapacity(capacity);
   }
 
-  void ProcessOutputs(std::vector<ActiveSlot>& active) {
+  void ProcessOutputs(std::vector<ActiveSlot>& active, const Sampler::Candidates* candidates) {
     const int vocab_size = weights.config.vocab_size;
     for (size_t i = 0; i < active.size();) {
       ActiveSlot& slot = active[i];
@@ -366,7 +366,8 @@ struct Engine::Impl {
 
       float* logits =
           sp.logits.get() + static_cast<size_t>(slot.logit_slot) * static_cast<size_t>(vocab_size);
-      const int32_t next_id = req.sampler.Sample(logits, vocab_size);
+      const int32_t next_id = req.sampler.Sample(
+          logits, vocab_size, candidates ? candidates + slot.logit_slot : nullptr);
 
       bool done = tokenizer.IsStopToken(next_id);
       if (!done) {
@@ -400,8 +401,8 @@ struct Engine::Impl {
 
       ForwardBatch(weights, sp, *pool, items.data(), static_cast<int>(items.size()));
       if (outputs.empty()) continue;
-      head.Run(*pool, sp, outputs);
-      ProcessOutputs(active);
+      const auto* candidates = head.Run(*pool, sp, outputs);
+      ProcessOutputs(active, candidates);
     }
   }
 };
