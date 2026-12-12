@@ -118,21 +118,21 @@ print(f"\n{stats.prefill_tok_per_sec:.1f} / {stats.decode_tok_per_sec:.1f} tok/s
 
 ## Benchmarks
 
-Measured on **AMD Ryzen 7 PRO 5755G** (Zen 3 8C/16T, AVX2 without VNNI, zero-copy `mmap`, `~560`-token prefill / `128`-token decode):
+On Windows and macOS, we translate the [Gettysburg Address](tests/gettysburg.txt) from English to Chinese and report the median speed across ten runs. We keep the published speed if the new median is within ±5% of it.
 
-| Model File | Quantization | Prefill (8T / 12T) | Decode (8T / 12T) |
-| --- | --- | --- | --- |
-| [`Hy-MT2-1.8B-2Bit.gguf`](https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF) (595 MB) | `Q2_0C` + `Q6_K` | **339–354 / 397–406 tok/s** | **52.7–54.3 / 56.6–57.2 tok/s** |
-| [`Hy-MT3-1.8B-Q4_K_M.gguf`](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) (1.34 GB) | `Q8_0` + `Q4_K` + `Q6_K` | **202–213 / 239–240 tok/s** | **25.5–25.9 / 27.1–27.2 tok/s** |
-| [`Hy-MT3-7B-Q4_K_M.gguf`](https://huggingface.co/tencent/Hy-MT3-7B-GGUF) (5.15 GB) | `Q8_0` + `Q4_K` + `Q6_K` | **45.2–53.2 / 58.2–58.8 tok/s** | **6.8–7.1 / 6.9–7.0 tok/s** |
+**macOS · MacBook Air M5 (24 GB) · 8T**
 
-**MacBook Air (M5, 24 GB)** · [LICENSE](LICENSE) English → Chinese · Auto threads · 280 input / 162 output tokens
+| Model | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: |
+| [`Hy-MT2-1.8B-2Bit`](https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF) | **509.95** | **167.4** |
 
-**533.1 tok/s prefill** and **181.6 tok/s decode** (medians of 5 runs after 1 warm-up).
+**Windows · Ryzen 7 PRO 5755G · 12T** (previous benchmark)
 
-```bash
-./build/hymt_cli -m models/Hy-MT2-1.8B-2Bit.gguf -t "$(cat LICENSE)" -l Chinese
-```
+| Model | Prefill (tok/s) | Decode (tok/s) |
+| --- | ---: | ---: |
+| [`Hy-MT2-1.8B-2Bit`](https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF) | **406** | **57.2** |
+| [`Hy-MT3-1.8B-Q4_K_M`](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) | **240** | **27.2** |
+| [`Hy-MT3-7B-Q4_K_M`](https://huggingface.co/tencent/Hy-MT3-7B-GGUF) | **58.8** | **7.0** |
 
 ## License
 
