@@ -95,7 +95,10 @@ void MatMulGroup(hwy::ThreadPool& pool,
   // Short matvec slices reduce the time spent waiting for slower cores.
   // Batched projections benefit from larger slices for activation reuse.
   const bool large_output = count == 1 && targets[0].w->rows >= 16384;
-  const uint64_t mult = batch == 1 ? 16 : (large_output ? 8 : 4);
+  // A full vocabulary projection spans far more rows than the FFN.
+  // Give workers smaller pieces of the final projection to balance the tail.
+  const uint64_t decode_slices = large_output ? 48 : 16;
+  const uint64_t mult = batch == 1 ? decode_slices : (large_output ? 8 : 4);
   const uint64_t tasks = std::min(n_threads * mult, total_b);
   const int cols = static_cast<int>(targets[0].w->cols);
   const GgmlType wtype = targets[0].w->type;
@@ -163,14 +166,12 @@ uint8_t* TryPrepareQ2FfnDown(hwy::ThreadPool& pool, const LayerWeights& weights,
   // separate from the shared Gate/Up input until all tasks have finished.
   pool.Run(0, inter / kChunk, [&](uint64_t block, size_t) {
     const size_t row = static_cast<size_t>(block) * kChunk;
-    float* gate = sp.hb.get() + row;
-    float* up = sp.hb2.get() + row;
+    alignas(64) float gate[kChunk], up[kChunk];
     kernels::MatVecRowsQ2_0C(weights.ffn_gate.RowPtr(row), weights.ffn_gate.row_bytes,
                              kChunk, input, hidden, gate);
     kernels::MatVecRowsQ2_0C(weights.ffn_up.RowPtr(row), weights.ffn_up.row_bytes,
                              kChunk, input, hidden, up);
-    kernels::SwiGLU(gate, gate, up, kChunk);
-    kernels::QuantizeInputFor(GgmlType::Q2_0C, gate, kChunk, down + block * sizeof(ActQ2_0C));
+    kernels::SwiGLUQ2(gate, up, reinterpret_cast<ActQ2_0C*>(down) + block);
   });
   return down;
 }

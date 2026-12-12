@@ -1,5 +1,7 @@
 #include "model/sampler.h"
 
+#include "kernels/kernels.h"
+
 #include <algorithm>
 #include <cmath>
 #include <utility>
@@ -46,15 +48,7 @@ int32_t Sampler::Sample(float* logits,
 
   // 2. Greedy decoding fast path
   if (opts.temperature <= 0.0f || opts.top_k == 1) {
-    int32_t best_id = 0;
-    float best_val = logits[0];
-    for (int i = 1; i < vocab_size; ++i) {
-      if (logits[i] > best_val) {
-        best_val = logits[i];
-        best_id = i;
-      }
-    }
-    return best_id;
+    return kernels::ArgMax(logits, vocab_size);
   }
 
   // 3. Top-K selection

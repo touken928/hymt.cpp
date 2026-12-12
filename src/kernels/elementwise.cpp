@@ -4,6 +4,7 @@
 
 #include "hwy/highway.h"
 #include "hwy/contrib/math/math-inl.h"
+#include "hwy/contrib/algo/find-inl.h"
 
 #include "kernels/kernels.h"
 
@@ -23,6 +24,41 @@ namespace hn = hwy::HWY_NAMESPACE;
 
 const char* TargetNameImpl() {
   return hwy::TargetName(HWY_TARGET);
+}
+
+// Keep the scalar strict-greater tie rule, including a NaN at index zero.
+// Only revisit the winning block to locate the first matching token.
+int ArgMaxImpl(const float* x, int n) {
+  if (n <= 1 || std::isnan(x[0])) return 0;
+  const hn::ScalableTag<float> d;
+  const int lanes = static_cast<int>(hn::Lanes(d));
+  const int block = 256 * lanes;
+  float best = x[0];
+  int start = 0;
+  int i = 0;
+  for (; i <= n - block; i += block) {
+    auto m0 = hn::Set(d, best), m1 = m0, m2 = m0, m3 = m0;
+    for (int j = i; j < i + block; j += 4 * lanes) {
+      m0 = hn::MaxNumber(m0, hn::LoadU(d, x + j));
+      m1 = hn::MaxNumber(m1, hn::LoadU(d, x + j + lanes));
+      m2 = hn::MaxNumber(m2, hn::LoadU(d, x + j + 2 * lanes));
+      m3 = hn::MaxNumber(m3, hn::LoadU(d, x + j + 3 * lanes));
+    }
+    const float value = hn::ReduceMax(d, hn::Max(hn::Max(m0, m1), hn::Max(m2, m3)));
+    if (value > best) {
+      best = value;
+      start = i;
+    }
+  }
+  int idx = 0;
+  for (; i < n; ++i) {
+    if (x[i] > best) {
+      best = x[i];
+      idx = i;
+    }
+  }
+  if (idx != 0 || best == x[0]) return idx;
+  return start + static_cast<int>(hn::Find(d, best, x + start, block));
 }
 
 void RmsNormImpl(float* out, const float* x, const float* weight, int n, float eps) {
@@ -51,8 +87,12 @@ void RmsNormImpl(float* out, const float* x, const float* weight, int n, float e
   }
 }
 
-void SwiGLUImpl(float* out, const float* gate, const float* up, int n) {
+#include "kernels/common/pack_q2-inl.h"
+
+template <bool kQuantize>
+HWY_INLINE void RunSwiGLU(float* out, const float* gate, const float* up, int n, ActQ2_0C* dst) {
   const hn::ScalableTag<float> d;
+  auto vmax = hn::Zero(d);
   const size_t N = hn::Lanes(d);
   const auto vone = hn::Set(d, 1.0f);
   int i = 0;
@@ -63,12 +103,26 @@ void SwiGLUImpl(float* out, const float* gate, const float* up, int n) {
     const auto vneg_g = hn::Neg(vg);
     const auto vexp = hn::Exp(d, vneg_g);
     const auto vsilu = hn::Div(vg, hn::Add(vone, vexp));
-    hn::StoreU(hn::Mul(vsilu, vu), d, out + i);
+    const auto value = hn::Mul(vsilu, vu);
+    hn::StoreU(value, d, out + i);
+    if constexpr (kQuantize) vmax = hn::Max(vmax, hn::Abs(value));
   }
+  float amax = 0;
+  if constexpr (kQuantize) amax = hn::ReduceMax(d, vmax);
   for (; i < n; ++i) {
     const float g = gate[i];
     out[i] = (g / (1.0f + std::exp(-g))) * up[i];
+    if constexpr (kQuantize) amax = std::fmax(amax, std::fabs(out[i]));
   }
+  if constexpr (kQuantize) PackQ2Activation(out, amax, *dst);
+}
+
+void SwiGLUImpl(float* out, const float* gate, const float* up, int n) {
+  RunSwiGLU<false>(out, gate, up, n, nullptr);
+}
+
+void SwiGLUQ2Impl(float* gate, const float* up, ActQ2_0C* dst) {
+  RunSwiGLU<true>(gate, gate, up, kActQ2_0CBlock, dst);
 }
 
 int SwiGLUVectorLanesImpl() {
@@ -417,11 +471,12 @@ void AttentionHeadQ8Impl(const float* q, const int8_t* k_base, const float* k_sc
 
   // 3. Register-blocked P * V with full-width int8 loads (16 B on NEON, 32 B on AVX2):
   // zero `out` loads/stores inside the `s` loop, 4x fewer V loads & half the widening ops.
+  const size_t hd = static_cast<size_t>(head_dim);
+  size_t i = 0;
+#if HWY_TARGET != HWY_SCALAR
   const hn::Repartition<int16_t, decltype(df)> d16_full;
   const hn::Repartition<int8_t, decltype(df)> d8_full;
   const size_t N8 = hn::Lanes(d8_full);  // 4 * N
-  const size_t hd = static_cast<size_t>(head_dim);
-  size_t i = 0;
   for (; i + N8 <= hd; i += N8) {
     auto y0 = hn::Zero(df), y1 = hn::Zero(df), y2 = hn::Zero(df), y3 = hn::Zero(df);
     for (int t = 0; t < seq_len; ++t) {
@@ -439,6 +494,7 @@ void AttentionHeadQ8Impl(const float* q, const int8_t* k_base, const float* k_sc
     hn::StoreU(y2, df, out + i + N * 2);
     hn::StoreU(y3, df, out + i + N * 3);
   }
+#endif
   for (; i + N <= hd; i += N) {
     auto y0 = hn::Zero(df);
     for (int t = 0; t < seq_len; ++t) {
@@ -517,11 +573,12 @@ void AttentionGqa4Q8Impl(const float* q4, const int8_t* k_base, const float* k_s
   float* o1 = out4 + 1 * head_dim;
   float* o2 = out4 + 2 * head_dim;
   float* o3 = out4 + 3 * head_dim;
+  const size_t hd = static_cast<size_t>(head_dim);
+  size_t i = 0;
+#if HWY_TARGET != HWY_SCALAR
   const hn::Repartition<int16_t, decltype(df)> d16_full;
   const hn::Rebind<int8_t, decltype(d16_full)> d8_half;  // 2 * N bytes
   const size_t step2 = N * 2;
-  const size_t hd = static_cast<size_t>(head_dim);
-  size_t i = 0;
   for (; i + step2 <= hd; i += step2) {
     auto y0a = hn::Zero(df), y0b = hn::Zero(df);
     auto y1a = hn::Zero(df), y1b = hn::Zero(df);
@@ -546,6 +603,7 @@ void AttentionGqa4Q8Impl(const float* q4, const int8_t* k_base, const float* k_s
     hn::StoreU(y2a, df, o2 + i); hn::StoreU(y2b, df, o2 + i + N);
     hn::StoreU(y3a, df, o3 + i); hn::StoreU(y3b, df, o3 + i + N);
   }
+#endif
   for (; i + N <= hd; i += N) {
     auto y0 = hn::Zero(df), y1 = hn::Zero(df), y2 = hn::Zero(df), y3 = hn::Zero(df);
     for (int t = 0; t < seq_len; ++t) {
@@ -583,7 +641,9 @@ namespace kernels {
 
 HWY_EXPORT(TargetNameImpl);
 HWY_EXPORT(RmsNormImpl);
+HWY_EXPORT(ArgMaxImpl);
 HWY_EXPORT(SwiGLUImpl);
+HWY_EXPORT(SwiGLUQ2Impl);
 HWY_EXPORT(SwiGLUVectorLanesImpl);
 HWY_EXPORT(SoftmaxImpl);
 HWY_EXPORT(VecAddImpl);
@@ -597,6 +657,10 @@ HWY_EXPORT(AttentionGqa4Q8Impl);
 
 const char* ActiveSimdTargetName() {
   return HWY_DYNAMIC_DISPATCH(TargetNameImpl)();
+}
+
+int ArgMax(const float* x, int n) {
+  return HWY_DYNAMIC_DISPATCH(ArgMaxImpl)(x, n);
 }
 
 void RmsNorm(float* out, const float* x, const float* weight, int n, float eps) {
@@ -636,6 +700,10 @@ void ApplyRopeNeox(float* vec, int head_dim, int pos, float freq_base) {
 
 void SwiGLU(float* out, const float* gate, const float* up, int n) {
   HWY_DYNAMIC_DISPATCH(SwiGLUImpl)(out, gate, up, n);
+}
+
+void SwiGLUQ2(float* gate, const float* up, ActQ2_0C* dst) {
+  HWY_DYNAMIC_DISPATCH(SwiGLUQ2Impl)(gate, up, dst);
 }
 
 int SwiGLUVectorLanes() {

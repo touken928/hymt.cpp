@@ -13,11 +13,14 @@ namespace kernels {
 const char* ActiveSimdTargetName();
 
 // Elementwise & attention primitives
+int ArgMax(const float* x, int n);
 void RmsNorm(float* out, const float* x, const float* weight, int n, float eps);
 void ComputeRopeCosSin(float* cos_out, float* sin_out, int head_dim, int pos, float freq_base);
 void ApplyRopeNeoxPrecomputed(float* vec, const float* cos_tbl, const float* sin_tbl, int head_dim);
 void ApplyRopeNeox(float* vec, int head_dim, int pos, float freq_base);
 void SwiGLU(float* out, const float* gate, const float* up, int n);
+// Overwrites one 256-element gate block with SwiGLU and packs it for Down.
+void SwiGLUQ2(float* gate, const float* up, ActQ2_0C* dst);
 int SwiGLUVectorLanes();
 void Softmax(float* x, int n);
 void VecAdd(float* dst, const float* src, int n);

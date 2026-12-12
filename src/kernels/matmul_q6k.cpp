@@ -21,7 +21,7 @@ namespace hn = hwy::HWY_NAMESPACE;
 #if HWY_TARGET != HWY_SCALAR
 
 template <class D32, class D16>
-HWY_INLINE int32_t DotScBsums16(D32 d32, D16 d16, const int8_t* sc, const int16_t* bsums) {
+HWY_INLINE auto ScBsumLanes(D32 d32, D16 d16, const int8_t* sc, const int16_t* bsums) {
   const hn::Rebind<int8_t, D16> di8;
   const size_t N16 = hn::Lanes(d16);
   auto c0 = hn::Zero(d32), c1 = hn::Zero(d32);
@@ -30,7 +30,7 @@ HWY_INLINE int32_t DotScBsums16(D32 d32, D16 d16, const int8_t* sc, const int16_
     const auto vbs = hn::LoadU(d16, bsums + i);
     c0 = hn::ReorderWidenMulAccumulate(d32, vsc, vbs, c0, c1);
   }
-  return hn::ReduceSum(d32, hn::Add(c0, c1));
+  return hn::Add(c0, c1);
 }
 
 #endif  // HWY_TARGET != HWY_SCALAR
@@ -48,7 +48,7 @@ HWY_INLINE float DotRow1Q6K(const BlockQ6K* x, const BlockQ8K* y, int nb) {
 
   float sumf = 0.0f;
   for (int b = 0; b < nb; ++b) {
-    const int32_t c_bsum = DotScBsums16(d32, d16, x[b].scales, y[b].bsums);
+    const int32_t c_bsum = hn::ReduceSum(d32, ScBsumLanes(d32, d16, x[b].scales, y[b].bsums));
 #if HYMT_USE_DOT32
     auto acc = hn::Zero(d32);
     const auto zero32 = hn::Zero(d32);
@@ -243,8 +243,9 @@ HWY_INLINE void DotRow2Q6K(const BlockQ6K* r0,
 
     for (int b = 0; b < nb; ++b) {
       const float yd = y[b].d;
-      const int32_t c0 = DotScBsums16(d32, d16, r0[b].scales, y[b].bsums);
-      const int32_t c1 = DotScBsums16(d32, d16, r1[b].scales, y[b].bsums);
+      // Fold the -32 offset into the dot lanes before the single reduction per row.
+      const auto c0 = ScBsumLanes(d32, d16, r0[b].scales, y[b].bsums);
+      const auto c1 = ScBsumLanes(d32, d16, r1[b].scales, y[b].bsums);
 
       auto a0 = hn::Zero(d32);
       auto a1 = hn::Zero(d32);
@@ -322,8 +323,8 @@ HWY_INLINE void DotRow2Q6K(const BlockQ6K* r0,
       }
 
       const uint16_t scale_bits[] = {r0[b].d, r1[b].d};
-      const int32_t dots[] = {hn::ReduceSum(d32, a0) - 32 * c0,
-                              hn::ReduceSum(d32, a1) - 32 * c1};
+      const int32_t dots[] = {hn::ReduceSum(d32, hn::Sub(a0, hn::ShiftLeft<5>(c0))),
+                              hn::ReduceSum(d32, hn::Sub(a1, hn::ShiftLeft<5>(c1)))};
       const auto scales = hn::PromoteTo(df, hn::BitCast(dh, hn::LoadU(du, scale_bits)));
       total = hn::MulAdd(hn::Mul(hn::Set(df, yd), scales), hn::ConvertTo(df, hn::LoadU(di, dots)), total);
     }
