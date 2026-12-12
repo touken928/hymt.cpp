@@ -29,12 +29,10 @@ HWY_INLINE V32 DotPos8xI8Acc(D32 d32, VU8 q_u8, VI8 x_i8, V32 acc) {
 // 4-way horizontal sum of 4 x int32[4] vectors -> 1 x int32[4].
 template <class D32, class V32>
 HWY_INLINE V32 Hsum4I32x4(D32 d32, V32 x0, V32 x1, V32 x2, V32 x3) {
-  const hn::Repartition<int64_t, D32> d64;
-  const auto t0 = hn::Add(hn::InterleaveLower(d32, x0, x1), hn::InterleaveUpper(d32, x0, x1));
-  const auto t1 = hn::Add(hn::InterleaveLower(d32, x2, x3), hn::InterleaveUpper(d32, x2, x3));
-  return hn::Add(
-      hn::BitCast(d32, hn::InterleaveLower(d64, hn::BitCast(d64, t0), hn::BitCast(d64, t1))),
-      hn::BitCast(d32, hn::InterleaveUpper(d64, hn::BitCast(d64, t0), hn::BitCast(d64, t1))));
+  auto pairs = [&](auto a, auto b) {
+    return hn::Add(hn::ConcatEven(d32, b, a), hn::ConcatOdd(d32, b, a));
+  };
+  return pairs(pairs(x0, x1), pairs(x2, x3));
 }
 
 // 4-way horizontal sum of 4 x int32[8] vectors -> 1 x int32[4].

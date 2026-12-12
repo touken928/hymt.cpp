@@ -132,6 +132,15 @@ HWY_INLINE float DotRow1Q2_0C(const BlockQ2_0C* w_blocks, const ActQ2_0C* x_bloc
 #endif
 }
 
+#if HWY_TARGET != HWY_SCALAR
+HWY_INLINE auto Q2Scales4(const uint16_t* bits) {
+  const hn::FixedTag<float, 4> df;
+  const hn::FixedTag<hwy::float16_t, 4> df16;
+  const hn::FixedTag<uint16_t, 4> du16;
+  return hn::PromoteTo(df, hn::BitCast(df16, hn::LoadU(du16, bits)));
+}
+#endif
+
 // Four rows share each activation load. Split each packed byte into nibbles
 // once. Within a nibble, accumulate bits 2–3 at their original scale (4*q)
 // and divide that accumulator by four after the dot loop.
@@ -147,32 +156,17 @@ HWY_INLINE void DotRow4Q2_0C(const BlockQ2_0C* w0,
   const hn::CappedTag<int32_t, 16> d32;
   const hn::Repartition<uint8_t, decltype(d32)> du8;
   const hn::Repartition<int8_t, decltype(d32)> di8;
-#if !(HWY_TARGET & HWY_ALL_NEON) || !HWY_ARCH_ARM_A64
-  const hn::Repartition<uint16_t, decltype(d32)> du16;
-#endif
   const size_t N8 = hn::Lanes(du8);
   const auto v03 = hn::Set(du8, static_cast<uint8_t>(3));
   const auto v0c = hn::Set(du8, static_cast<uint8_t>(12));
 
-#if (HWY_TARGET & HWY_ALL_NEON) && HWY_ARCH_ARM_A64
-  const hn::Rebind<float, decltype(d32)> df;
-  const hn::Rebind<hwy::float16_t, decltype(d32)> df16;
-  const hn::Rebind<uint16_t, decltype(d32)> du16_scales;
+  const hn::FixedTag<float, 4> df;
+  const hn::FixedTag<int32_t, 4> di4;
   auto total = hn::Zero(df);
-#else
-  float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
-#endif
 
   for (int b = 0; b < nb; ++b) {
-#if (HWY_TARGET & HWY_ALL_NEON) && HWY_ARCH_ARM_A64
     const uint16_t scale_bits[] = {w0[b].d, w1[b].d, w2[b].d, w3[b].d};
-    const auto scales = hn::PromoteTo(df, hn::BitCast(df16, hn::LoadU(du16_scales, scale_bits)));
-#else
-    const float dw0 = Fp16ToFp32(w0[b].d);
-    const float dw1 = Fp16ToFp32(w1[b].d);
-    const float dw2 = Fp16ToFp32(w2[b].d);
-    const float dw3 = Fp16ToFp32(w3[b].d);
-#endif
+    const auto scales = Q2Scales4(scale_bits);
 
     const uint8_t* qs0 = w0[b].qs;
     const uint8_t* qs1 = w1[b].qs;
@@ -180,11 +174,7 @@ HWY_INLINE void DotRow4Q2_0C(const BlockQ2_0C* w0,
     const uint8_t* qs3 = w3[b].qs;
     const ActQ2_0C* xb = x_blocks + b * (kQk2_0C / kActQ2_0CBlock);
 
-#if (HWY_TARGET & HWY_ALL_NEON) && HWY_ARCH_ARM_A64
     auto block = hn::Zero(df);
-#else
-    float bs0 = 0.0f, bs1 = 0.0f, bs2 = 0.0f, bs3 = 0.0f;
-#endif
 
     for (int sb = 0; sb < 2; ++sb) {
       const int off = sb * 64;
@@ -209,11 +199,7 @@ HWY_INLINE void DotRow4Q2_0C(const BlockQ2_0C* w0,
 
         auto dot_row = [&](const uint8_t* qp, auto& unscaled, auto& scaled) {
           const auto p = hn::LoadU(du8, qp);
-#if (HWY_TARGET & HWY_ALL_NEON) && HWY_ARCH_ARM_A64
           const auto upper = hn::ShiftRight<4>(p);
-#else
-          const auto upper = hn::BitCast(du8, hn::ShiftRight<4>(hn::BitCast(du16, p)));
-#endif
           unscaled = DotPos8xI8Acc(d32, hn::And(p, v03), x0, unscaled);
           scaled = DotPos8xI8Acc(d32, hn::And(p, v0c), x1, scaled);
           unscaled = DotPos8xI8Acc(d32, hn::And(upper, v03), x2, unscaled);
@@ -230,37 +216,15 @@ HWY_INLINE void DotRow4Q2_0C(const BlockQ2_0C* w0,
       acc2 = hn::Add(acc2, hn::ShiftRight<2>(scaled2));
       acc3 = hn::Add(acc3, hn::ShiftRight<2>(scaled3));
 
-#if (HWY_TARGET & HWY_ALL_NEON) && HWY_ARCH_ARM_A64
-      const hn::Vec<decltype(d32)> sums{
-          vpaddq_s32(vpaddq_s32(acc0.raw, acc1.raw), vpaddq_s32(acc2.raw, acc3.raw))};
-      const auto dot = hn::Sub(hn::ShiftLeft<1>(sums), hn::Set(d32, xsum3));
+      const auto sums = Hsum4I32ToI32x4(d32, acc0, acc1, acc2, acc3);
+      const auto dot = hn::Sub(hn::ShiftLeft<1>(sums), hn::Set(di4, xsum3));
       block = hn::MulAdd(hn::Set(df, xd), hn::ConvertTo(df, dot), block);
-#else
-      bs0 += xd * static_cast<float>(2 * hn::ReduceSum(d32, acc0) - xsum3);
-      bs1 += xd * static_cast<float>(2 * hn::ReduceSum(d32, acc1) - xsum3);
-      bs2 += xd * static_cast<float>(2 * hn::ReduceSum(d32, acc2) - xsum3);
-      bs3 += xd * static_cast<float>(2 * hn::ReduceSum(d32, acc3) - xsum3);
-#endif
     }
 
-#if (HWY_TARGET & HWY_ALL_NEON) && HWY_ARCH_ARM_A64
     total = hn::MulAdd(scales, block, total);
-#else
-    tot0 += dw0 * bs0;
-    tot1 += dw1 * bs1;
-    tot2 += dw2 * bs2;
-    tot3 += dw3 * bs3;
-#endif
   }
 
-#if (HWY_TARGET & HWY_ALL_NEON) && HWY_ARCH_ARM_A64
   hn::StoreU(total, df, y_out);
-#else
-  y_out[0] = tot0;
-  y_out[1] = tot1;
-  y_out[2] = tot2;
-  y_out[3] = tot3;
-#endif
 #else
   const hn::CappedTag<int16_t, 32> d16;
   const hn::Repartition<int32_t, decltype(d16)> d32;
@@ -410,7 +374,7 @@ HWY_INLINE void ReduceSum4I16ToAccF32(D16 d16, V16 a0, V16 a1, V16 a2, V16 a3,
 }
 #endif
 
-// Isolated zero-spill 4x2 microkernel for Q2_0C (supports both Dot32 and Pairwise16).
+// Dot32 uses a 4x4 tile. Pairwise16 keeps a 4x2 tile to limit register pressure.
 HWY_NOINLINE void KernelQ2_0C_4xN(const uint8_t* HWY_RESTRICT uq0,
                                   const uint8_t* HWY_RESTRICT uq1,
                                   const uint8_t* HWY_RESTRICT uq2,
@@ -418,12 +382,12 @@ HWY_NOINLINE void KernelQ2_0C_4xN(const uint8_t* HWY_RESTRICT uq0,
                                   const ActQ2_0C* HWY_RESTRICT sb_acts,
                                   const float* HWY_RESTRICT scale2,
                                   const float* HWY_RESTRICT bias3,
-                                  const float* HWY_RESTRICT dw4,
+                                  const uint16_t* HWY_RESTRICT scale_bits,
                                   int n_len,
                                   float* HWY_RESTRICT acc_t_major,
                                   size_t acc_stride) {
   const hn::FixedTag<float, 4> df4;
-  const auto vdw = hn::LoadU(df4, dw4);
+  const auto vdw = Q2Scales4(scale_bits);
 
 #if HYMT_USE_DOT32
   const hn::CappedTag<int32_t, 16> d32;
@@ -440,29 +404,38 @@ HWY_NOINLINE void KernelQ2_0C_4xN(const uint8_t* HWY_RESTRICT uq0,
   };
 
   int t = 0;
-  for (; t + 2 <= n_len; t += 2) {
-    const int8_t* xp0 = sb_acts[t + 0].qs0;
-    const int8_t* xp1 = sb_acts[t + 1].qs0;
+  // Reuse each weight vector across four tokens and each activation
+  // across four rows. Keep the accumulators independent until reduction.
+  for (; t + 4 <= n_len; t += 4) {
+    const auto* x0 = reinterpret_cast<const int8_t*>(sb_acts + t);
+    const auto* x1 = reinterpret_cast<const int8_t*>(sb_acts + t + 1);
+    const auto* x2 = reinterpret_cast<const int8_t*>(sb_acts + t + 2);
+    const auto* x3 = reinterpret_cast<const int8_t*>(sb_acts + t + 3);
     auto a00 = hn::Zero(d32), a10 = hn::Zero(d32), a20 = hn::Zero(d32), a30 = hn::Zero(d32);
     auto a01 = hn::Zero(d32), a11 = hn::Zero(d32), a21 = hn::Zero(d32), a31 = hn::Zero(d32);
+    auto a02 = hn::Zero(d32), a12 = hn::Zero(d32), a22 = hn::Zero(d32), a32 = hn::Zero(d32);
+    auto a03 = hn::Zero(d32), a13 = hn::Zero(d32), a23 = hn::Zero(d32), a33 = hn::Zero(d32);
     for (size_t i = 0; i < 256; i += N8) {
-      const auto vx0 = hn::LoadU(di8, xp0 + i);
-      const auto vx1 = hn::LoadU(di8, xp1 + i);
-      const auto vw0 = hn::LoadU(du8, uq0 + i);
-      a00 = DotPos8xI8Acc(d32, vw0, vx0, a00);
-      a01 = DotPos8xI8Acc(d32, vw0, vx1, a01);
-      const auto vw1 = hn::LoadU(du8, uq1 + i);
-      a10 = DotPos8xI8Acc(d32, vw1, vx0, a10);
-      a11 = DotPos8xI8Acc(d32, vw1, vx1, a11);
-      const auto vw2 = hn::LoadU(du8, uq2 + i);
-      a20 = DotPos8xI8Acc(d32, vw2, vx0, a20);
-      a21 = DotPos8xI8Acc(d32, vw2, vx1, a21);
-      const auto vw3 = hn::LoadU(du8, uq3 + i);
-      a30 = DotPos8xI8Acc(d32, vw3, vx0, a30);
-      a31 = DotPos8xI8Acc(d32, vw3, vx1, a31);
+      const auto vx0 = hn::LoadU(di8, x0 + i);
+      const auto vx1 = hn::LoadU(di8, x1 + i);
+      const auto vx2 = hn::LoadU(di8, x2 + i);
+      const auto vx3 = hn::LoadU(di8, x3 + i);
+      auto dot = [&](const uint8_t* w, auto& a, auto& b, auto& c, auto& d) {
+        const auto vw = hn::LoadU(du8, w + i);
+        a = DotPos8xI8Acc(d32, vw, vx0, a);
+        b = DotPos8xI8Acc(d32, vw, vx1, b);
+        c = DotPos8xI8Acc(d32, vw, vx2, c);
+        d = DotPos8xI8Acc(d32, vw, vx3, d);
+      };
+      dot(uq0, a00, a01, a02, a03);
+      dot(uq1, a10, a11, a12, a13);
+      dot(uq2, a20, a21, a22, a23);
+      dot(uq3, a30, a31, a32, a33);
     }
-    reduce_4rows(a00, a10, a20, a30, t + 0);
+    reduce_4rows(a00, a10, a20, a30, t);
     reduce_4rows(a01, a11, a21, a31, t + 1);
+    reduce_4rows(a02, a12, a22, a32, t + 2);
+    reduce_4rows(a03, a13, a23, a33, t + 3);
   }
   for (; t < n_len; ++t) {
     const int8_t* xp = sb_acts[t].qs0;
@@ -490,10 +463,10 @@ HWY_NOINLINE void KernelQ2_0C_4xN(const uint8_t* HWY_RESTRICT uq0,
       const auto vbi = hn::Set(df4, bias3[t]);
       hn::StoreU(hn::MulAdd(vdw, hn::MulSub(fsums, vsc, vbi), hn::LoadU(df4, dst)), df4, dst);
     } else {
-      dst[0] += dw4[0] * (static_cast<float>(ReduceQ2Dot(d16, a0)) * scale2[t] - bias3[t]);
-      dst[1] += dw4[1] * (static_cast<float>(ReduceQ2Dot(d16, a1)) * scale2[t] - bias3[t]);
-      dst[2] += dw4[2] * (static_cast<float>(ReduceQ2Dot(d16, a2)) * scale2[t] - bias3[t]);
-      dst[3] += dw4[3] * (static_cast<float>(ReduceQ2Dot(d16, a3)) * scale2[t] - bias3[t]);
+      dst[0] += hn::ExtractLane(vdw, 0) * (static_cast<float>(ReduceQ2Dot(d16, a0)) * scale2[t] - bias3[t]);
+      dst[1] += hn::ExtractLane(vdw, 1) * (static_cast<float>(ReduceQ2Dot(d16, a1)) * scale2[t] - bias3[t]);
+      dst[2] += hn::ExtractLane(vdw, 2) * (static_cast<float>(ReduceQ2Dot(d16, a2)) * scale2[t] - bias3[t]);
+      dst[3] += hn::ExtractLane(vdw, 3) * (static_cast<float>(ReduceQ2Dot(d16, a3)) * scale2[t] - bias3[t]);
     }
   };
 
@@ -543,34 +516,30 @@ HWY_NOINLINE void KernelQ2_0C_4xN(const uint8_t* HWY_RESTRICT uq0,
 
 #endif  // HWY_TARGET != HWY_SCALAR
 
-// L1-tiled 2D batched Q2_0C GEMM (supports any batch >= 1 with block-major packed ActQ2_0C[num_sb][batch]):
-// - Unpacks each pair of weight rows ONCE per subblock and reuses across all tokens in the tile (up to 64x reuse!)
-// - Activations for one subblock (~18 KB for batch=64) stay 100% resident in L1D across kMTile=8 rows
-// - Isolated zero-spill 2x4 microkernel + vectorized 4-way horizontal reduction
+// Block-major activations share scales and bias across the row tile.
+// Each group of four rows is unpacked once per 64-token tile.
 void MatMulBatchQ2_0CImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
                           const uint8_t* q_inputs, size_t /*q_stride*/, int batch,
                           int cols, float* y_out, size_t y_stride) {
   const int nb = cols / kQk2_0C;
   const auto* acts = reinterpret_cast<const ActQ2_0C*>(q_inputs);
-  constexpr size_t kMTile = 16;
+  constexpr size_t kMTile = 64;
   constexpr int kNTile = 64;
 
 #if HWY_TARGET != HWY_SCALAR
   const hn::CappedTag<int16_t, 32> d16;
   const hn::Repartition<uint8_t, decltype(d16)> du8;
   const hn::Repartition<int8_t, decltype(d16)> di8;
-  const hn::Repartition<uint16_t, decltype(d16)> du16;
   const size_t N8 = hn::Lanes(du8);
   const auto v03 = hn::Set(du8, static_cast<uint8_t>(3));
 
   auto unpack_sb = [&](const uint8_t* qptr, uint8_t* uq) {
     for (size_t i = 0; i < 64; i += N8) {
       const auto vq = hn::LoadU(du8, qptr + i);
-      const auto vq16 = hn::BitCast(du16, vq);
-      hn::StoreU(hn::And(vq, v03), du8, uq + 0 + i);
-      hn::StoreU(hn::And(hn::BitCast(du8, hn::ShiftRight<2>(vq16)), v03), du8, uq + 64 + i);
-      hn::StoreU(hn::And(hn::BitCast(du8, hn::ShiftRight<4>(vq16)), v03), du8, uq + 128 + i);
-      hn::StoreU(hn::And(hn::BitCast(du8, hn::ShiftRight<6>(vq16)), v03), du8, uq + 192 + i);
+      hn::StoreU(hn::And(vq, v03), du8, uq + i);
+      hn::StoreU(hn::And(hn::ShiftRight<2>(vq), v03), du8, uq + 64 + i);
+      hn::StoreU(hn::And(hn::ShiftRight<4>(vq), v03), du8, uq + 128 + i);
+      hn::StoreU(hn::ShiftRight<6>(vq), du8, uq + 192 + i);
     }
   };
 
@@ -601,14 +570,14 @@ void MatMulBatchQ2_0CImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_
 
           size_t mr = 0;
           for (; mr + 4 <= m_len; mr += 4) {
-            HWY_ALIGN float dw4[4];
+            uint16_t scale_bits[4];
             for (int r = 0; r < 4; ++r) {
               const auto* w =
                   reinterpret_cast<const BlockQ2_0C*>(rows_ptr + (r0 + mr + r) * row_bytes) + b;
-              dw4[r] = Fp16ToFp32(w->d);
+              scale_bits[r] = w->d;
               unpack_sb(w->qs + sb * 64, uq[r]);
             }
-            KernelQ2_0C_4xN(uq[0], uq[1], uq[2], uq[3], sb_acts, scale2, bias3, dw4, n_len,
+            KernelQ2_0C_4xN(uq[0], uq[1], uq[2], uq[3], sb_acts, scale2, bias3, scale_bits, n_len,
                             &acc[0][mr], kMTile);
           }
 
