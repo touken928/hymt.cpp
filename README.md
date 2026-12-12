@@ -126,6 +126,8 @@ Measured on **AMD Ryzen 7 PRO 5755G** (Zen 3 8C/16T, AVX2 without VNNI, zero-cop
 | [`Hy-MT3-1.8B-Q4_K_M.gguf`](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) (1.34 GB) | `Q8_0` + `Q4_K` + `Q6_K` | **202–213 / 239–240 tok/s** | **25.5–25.9 / 27.1–27.2 tok/s** |
 | [`Hy-MT3-7B-Q4_K_M.gguf`](https://huggingface.co/tencent/Hy-MT3-7B-GGUF) (5.15 GB) | `Q8_0` + `Q4_K` + `Q6_K` | **45.2–53.2 / 58.2–58.8 tok/s** | **6.8–7.1 / 6.9–7.0 tok/s** |
 
+On a **MacBook Air (M5, 24 GB)** with 8 CPU threads, `Hy-MT2-1.8B-2Bit.gguf` reached **488.8–518.3 tok/s prefill** and **134.3–138.5 tok/s decode** across three runs (550 input tokens, 128 output tokens).
+
 ## License
 
 Licensed under the [MIT License](LICENSE).

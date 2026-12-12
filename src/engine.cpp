@@ -312,8 +312,8 @@ struct Engine::Impl {
     while (static_cast<int>(active.size()) < max_batch && !pending.empty()) {
       auto req = std::move(pending.front());
       pending.pop_front();
-      const int n_prompt = std::min<int>(static_cast<int>(req->prompt_tokens.size()), max_ctx - 1);
-      if (req->IsCancelled() || n_prompt <= 0 || req->gen_opts.max_new_tokens <= 0) {
+      const int n_prompt = static_cast<int>(req->prompt_tokens.size());
+      if (req->IsCancelled()) {
         req->Finish({}, {});
         continue;
       }
@@ -322,8 +322,7 @@ struct Engine::Impl {
       slot.kv = kv_pool.Acquire();
       slot.sampler.Reset(slot.req->gen_opts.seed);
       slot.n_prompt = n_prompt;
-      slot.history.assign(slot.req->prompt_tokens.begin(),
-                          slot.req->prompt_tokens.begin() + static_cast<ptrdiff_t>(n_prompt));
+      slot.history = slot.req->prompt_tokens;
       slot.t_prefill_start = Clock::now();
       active.push_back(std::move(slot));
     }
@@ -497,7 +496,7 @@ std::unique_ptr<Engine> Engine::Load(const std::string& gguf_path,
   impl->info.max_position_embeddings = cfg.max_position_embeddings;
   impl->info.rope_freq_base = cfg.rope_freq_base;
 
-  impl->max_ctx = std::clamp(opts.max_context > 0 ? opts.max_context : 32768,
+  impl->max_ctx = std::clamp(opts.max_context > 0 ? opts.max_context : EngineOptions{}.max_context,
                              2, std::max(2, cfg.max_position_embeddings));
   impl->max_batch = std::clamp(opts.max_batch > 0 ? opts.max_batch : 8,
                                1, Scratchpad::kPrefillBatch);
@@ -517,14 +516,23 @@ std::vector<int32_t> Engine::GenerateTokens(
     const GenerateOptions& gen_opts,
     std::function<bool(const std::string&)> stream_cb,
     GenerateStats* out_stats) const {
-  if (prompt_tokens.empty() || gen_opts.max_new_tokens <= 0) {
-    if (out_stats) *out_stats = GenerateStats{};
+  // The prefill pass already emits the first token. Resolve the exact output
+  // budget before enqueueing so the final token also fits in the context.
+  const int prompt_len = static_cast<int>(std::min<size_t>(prompt_tokens.size(), impl_->max_ctx));
+  const int remaining = impl_->max_ctx - prompt_len;
+  const int budget = gen_opts.max_new_tokens == -1 ? remaining : std::min(gen_opts.max_new_tokens, remaining);
+  if (prompt_tokens.empty() || budget <= 0) {
+    if (out_stats) {
+      *out_stats = GenerateStats{};
+      out_stats->prompt_tokens = prompt_len;
+    }
     return {};
   }
 
   auto req = std::make_shared<Request>();
   req->prompt_tokens = prompt_tokens;
   req->gen_opts = gen_opts;
+  req->gen_opts.max_new_tokens = budget;
   req->want_stream = static_cast<bool>(stream_cb);
 
   {

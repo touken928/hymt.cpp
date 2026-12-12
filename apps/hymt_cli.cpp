@@ -22,7 +22,7 @@ void PrintUsage(const char* prog) {
             << "  -t, --text <text>      Source text to translate\n"
             << "  -l, --lang <lang>      Target language (default: English; e.g. Chinese, Japanese)\n"
             << "  -p, --prompt <text>    Raw chat prompt (bypasses translate template)\n"
-            << "  -n, --max-tokens <N>   Max generated tokens (default: 256)\n"
+            << "  -n, --max-tokens <N>   Max generated tokens (default: remaining context)\n"
             << "  -j, --threads <N>      Number of CPU threads (default: auto)\n"
             << "  --temp <F>             Sampling temperature (0.0 = greedy, default: 0.0)\n"
             << "  --top-k <N>            Top-K sampling (default: 20)\n"
@@ -63,7 +63,6 @@ int main(int argc, char** argv) {
   std::string raw_prompt;
   hymt::EngineOptions eng_opts;
   hymt::GenerateOptions gen_opts;
-  gen_opts.max_new_tokens = 256;
 
   for (size_t i = 1; i < args.size(); ++i) {
     const std::string& arg = args[i];

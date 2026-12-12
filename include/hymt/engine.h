@@ -15,7 +15,8 @@ struct EngineOptions {
 };
 
 struct GenerateOptions {
-  int max_new_tokens = 512;
+  // -1 uses the remaining context after prompt formatting and tokenization.
+  int max_new_tokens = -1;
   float temperature = 0.0f;         // 0.0 = greedy decoding
   int top_k = 20;
   float top_p = 0.8f;

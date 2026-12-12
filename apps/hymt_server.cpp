@@ -743,6 +743,10 @@ R"HYMT_JS(<script>
           `In ${u.prompt_tokens} tok · Out ${u.completion_tokens} tok · ` +
           `Prefill ${tm.prefill_tok_per_sec.toFixed(1)} tok/s · ` +
           `Decode ${tm.decode_tok_per_sec.toFixed(1)} tok/s · ${elapsed}s`;
+        if (finalInfo.finish_reason === 'length') {
+          stats.className = 'stats error';
+          stats.textContent = 'Length limit reached. Translation may be incomplete. ' + stats.textContent;
+        }
       } else {
         stats.textContent = `Done in ${elapsed}s`;
       }
@@ -931,12 +935,19 @@ bool ReadHttpRequest(SocketFd fd, HttpRequest& req) {
 struct ServerContext {
   std::unique_ptr<hymt::Engine> engine;
   std::string model_id;
+  int max_context = 0;
+
+  const char* FinishReason(const hymt::GenerateOptions& opts, const hymt::GenerateStats& stats) const {
+    const bool capped = opts.max_new_tokens != -1 && stats.generated_tokens >= opts.max_new_tokens;
+    return capped || stats.generated_tokens >= max_context - stats.prompt_tokens ? "length" : "stop";
+  }
+
   std::atomic<uint64_t> req_counter{0};
 };
 
 hymt::GenerateOptions ParseGenOptions(const hymt_json::Value& j) {
   hymt::GenerateOptions opts;
-  opts.max_new_tokens = std::clamp(j.GetInt("max_tokens", 512), 1, 8192);
+  opts.max_new_tokens = j.GetInt("max_tokens", opts.max_new_tokens);
   opts.temperature = static_cast<float>(j.GetDouble("temperature", 0.0));
   opts.top_k = j.GetInt("top_k", 20);
   opts.top_p = static_cast<float>(j.GetDouble("top_p", 0.8));
@@ -1004,6 +1015,7 @@ void HandleTranslate(SocketFd fd, ServerContext& ctx, const hymt_json::Value& re
   if (!stream) {
     std::string translation = ctx.engine->Translate(text, target_lang, opts, nullptr, &stats);
     std::string body = "{\"translation\":" + hymt_json::Quote(translation) +
+                       ",\"finish_reason\":" + hymt_json::Quote(ctx.FinishReason(opts, stats)) +
                        ",\"usage\":" + FormatUsageJson(stats) +
                        ",\"timings\":" + FormatTimingsJson(stats) + "}";
     SendJsonResponse(fd, 200, "OK", body);
@@ -1021,7 +1033,9 @@ void HandleTranslate(SocketFd fd, ServerContext& ctx, const hymt_json::Value& re
         },
         &stats);
     if (client_ok) {
-      SendSseData(fd, "{\"done\":true,\"usage\":" + FormatUsageJson(stats) +
+      SendSseData(fd, "{\"done\":true,\"finish_reason\":" +
+                          hymt_json::Quote(ctx.FinishReason(opts, stats)) +
+                          ",\"usage\":" + FormatUsageJson(stats) +
                           ",\"timings\":" + FormatTimingsJson(stats) + "}");
       SendSseData(fd, "[DONE]");
     }
@@ -1049,7 +1063,7 @@ void HandleChatCompletions(SocketFd fd, ServerContext& ctx, const hymt_json::Val
   if (!stream) {
     auto out_ids = ctx.engine->GenerateTokens(prompt_ids, opts, nullptr, &stats);
     std::string content = ctx.engine->Decode(out_ids);
-    const char* finish_reason = (stats.generated_tokens >= opts.max_new_tokens) ? "length" : "stop";
+    const char* finish_reason = ctx.FinishReason(opts, stats);
 
     std::ostringstream oss;
     oss << "{\"id\":" << hymt_json::Quote(cmpl_id)
@@ -1091,7 +1105,7 @@ void HandleChatCompletions(SocketFd fd, ServerContext& ctx, const hymt_json::Val
         &stats);
 
     if (client_ok) {
-      const char* finish_reason = (stats.generated_tokens >= opts.max_new_tokens) ? "length" : "stop";
+      const char* finish_reason = ctx.FinishReason(opts, stats);
       send_chunk("{}", std::string("\"") + finish_reason + "\"",
                  ",\"usage\":" + FormatUsageJson(stats));
       SendSseData(fd, "[DONE]");
@@ -1251,6 +1265,9 @@ int main(int argc, char** argv) {
     return 1;
   }
   ctx.model_id = ExtractModelId(model_path);
+  ctx.max_context = std::clamp(
+      eng_opts.max_context > 0 ? eng_opts.max_context : hymt::EngineOptions{}.max_context,
+      2, std::max(2, ctx.engine->Info().max_position_embeddings));
 
 #ifdef _WIN32
   WSADATA wsa{};
