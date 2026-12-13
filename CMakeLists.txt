@@ -53,11 +53,20 @@ if(MINGW)
   endif()
 endif()
 
-# Core inference library
-add_library(hymt_core STATIC
+# Core inference library (layered acyclic DAG: gguf -> tokenizer/model -> core)
+add_library(hymt_gguf STATIC
   src/gguf/mmap_file.cpp
   src/gguf/gguf_parser.cpp
+)
+target_include_directories(hymt_gguf PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(hymt_gguf PRIVATE hymt_options)
+
+add_library(hymt_tokenizer STATIC
   src/tokenizer/bpe_tokenizer.cpp
+)
+target_link_libraries(hymt_tokenizer PUBLIC hymt_gguf PRIVATE hymt_options)
+
+add_library(hymt_kernels STATIC
   src/kernels/dispatch.cpp
   src/kernels/elementwise.cpp
   src/kernels/quantize.cpp
@@ -65,18 +74,28 @@ add_library(hymt_core STATIC
   src/kernels/matmul_q4k.cpp
   src/kernels/matmul_q6k.cpp
   src/kernels/matmul_q8_0.cpp
+)
+target_include_directories(hymt_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(hymt_kernels PUBLIC hwy PRIVATE hymt_options)
+
+add_library(hymt_model STATIC
   src/model/weights.cpp
   src/model/kv_cache.cpp
   src/model/forward.cpp
   src/model/lm_head.cpp
   src/model/sampler.cpp
+)
+target_include_directories(hymt_model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(hymt_model
+  PUBLIC  hymt_gguf hymt_kernels hwy_thread_pool
+  PRIVATE hymt_options
+)
+
+add_library(hymt_core STATIC
   src/engine.cpp
 )
-target_include_directories(hymt_core
-  PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
-  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
-)
-target_link_libraries(hymt_core PRIVATE hymt_options hwy hwy_thread_pool)
+target_include_directories(hymt_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(hymt_core PRIVATE hymt_options hymt_model hymt_tokenizer)
 
 # CLI & HTTP server executables
 if(HYMT_BUILD_APPS)
@@ -110,11 +129,13 @@ endif()
 option(HYMT_BUILD_TESTS "Build kernel regression tests" OFF)
 if(HYMT_BUILD_TESTS)
   enable_testing()
-  foreach(kernel IN ITEMS q2 q6 decode lm_head)
+  foreach(kernel IN ITEMS q2 q6 decode)
     add_executable(hymt_test_${kernel} tests/${kernel}.cpp)
-    target_include_directories(hymt_test_${kernel} PRIVATE src)
-    target_link_libraries(hymt_test_${kernel} PRIVATE hymt_core hymt_options)
-    target_include_directories(hymt_test_${kernel} PRIVATE $<TARGET_PROPERTY:hwy,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_link_libraries(hymt_test_${kernel} PRIVATE hymt_kernels hymt_options)
     add_test(NAME ${kernel} COMMAND hymt_test_${kernel})
   endforeach()
+
+  add_executable(hymt_test_lm_head tests/lm_head.cpp)
+  target_link_libraries(hymt_test_lm_head PRIVATE hymt_model hymt_options)
+  add_test(NAME lm_head COMMAND hymt_test_lm_head)
 endif()

@@ -3,7 +3,6 @@
 #include "tokenizer/unicode_table.h"
 
 #include <algorithm>
-#include <cctype>
 #include <limits>
 #include <queue>
 
@@ -56,7 +55,6 @@ bool BpeTokenizer::LoadFromGguf(const GgufFile& gguf, std::string* out_error) {
   bos_id_ = static_cast<int32_t>(gguf.GetUInt("tokenizer.ggml.bos_token_id", 120000));
   eos_id_ = static_cast<int32_t>(gguf.GetUInt("tokenizer.ggml.eos_token_id", 120020));
   pad_id_ = static_cast<int32_t>(gguf.GetUInt("tokenizer.ggml.padding_token_id", 120002));
-  sep_id_ = static_cast<int32_t>(gguf.GetUInt("tokenizer.ggml.seperator_token_id", 120007));
 
   // Collect special/control tokens (token_type == 3 CONTROL or 4 USER_DEFINED)
   special_tokens_.clear();

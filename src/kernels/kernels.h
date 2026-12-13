@@ -17,15 +17,12 @@ int ArgMax(const float* x, int n);
 void RmsNorm(float* out, const float* x, const float* weight, int n, float eps);
 void ComputeRopeCosSin(float* cos_out, float* sin_out, int head_dim, int pos, float freq_base);
 void ApplyRopeNeoxPrecomputed(float* vec, const float* cos_tbl, const float* sin_tbl, int head_dim);
-void ApplyRopeNeox(float* vec, int head_dim, int pos, float freq_base);
 void SwiGLU(float* out, const float* gate, const float* up, int n);
 // Overwrites one 256-element gate block with SwiGLU and packs it for Down.
 void SwiGLUQ2(float* gate, const float* up, ActQ2_0C* dst);
 int SwiGLUVectorLanes();
-void Softmax(float* x, int n);
 void VecAdd(float* dst, const float* src, int n);
 float DotF32(const float* a, const float* b, int n);
-void AxpyF32(float* y, float a, const float* x, int n);
 float DotF32F16(const float* a, const uint16_t* b, int n);
 float QuantizeF32ToQ8(int8_t* dst, const float* src, int n);
 
@@ -38,7 +35,6 @@ void AttentionGqa4Q8(const float* q4, const int8_t* k_base, const float* k_scale
                      int seq_len, int head_dim, float scale, float* att_buf4, float* out4);
 
 // Online activation quantization & row dequantization
-size_t QuantizedInputBytes(GgmlType weight_type, int cols);
 void QuantizeInputFor(GgmlType weight_type, const float* x, int cols, void* q_scratch);
 // Block-major packed quantization for batched prefill: stores block `b` of token `tok_idx` at `[b * batch + tok_idx]`
 void QuantizeInputPacked(GgmlType weight_type, const float* x, int cols,

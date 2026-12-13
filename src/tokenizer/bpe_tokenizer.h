@@ -14,11 +14,6 @@ class BpeTokenizer {
  public:
   bool LoadFromGguf(const GgufFile& gguf, std::string* out_error = nullptr);
 
-  int32_t vocab_size() const { return static_cast<int32_t>(id_to_token_.size()); }
-  int32_t bos_id() const { return bos_id_; }
-  int32_t eos_id() const { return eos_id_; }
-  int32_t pad_id() const { return pad_id_; }
-
   bool IsSpecialToken(int32_t id) const;
   bool IsStopToken(int32_t id) const;
 
@@ -56,7 +51,6 @@ class BpeTokenizer {
   int32_t bos_id_ = 120000;
   int32_t eos_id_ = 120020;
   int32_t pad_id_ = 120002;
-  int32_t sep_id_ = 120007;
 
   // GPT-2 byte-level BPE lookup tables
   std::string byte_to_unicode_[256];

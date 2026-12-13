@@ -110,6 +110,16 @@ struct BlockQ4K {
 };
 static_assert(sizeof(BlockQ4K) == 144, "BlockQ4K size mismatch");
 
+inline void GetScaleMinK4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+  if (j < 4) {
+    d = q[j] & 63;
+    m = q[j + 4] & 63;
+  } else {
+    d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
+    m = (q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4);
+  }
+}
+
 // Q6_K: 256 6-bit weights = 210 bytes
 struct BlockQ6K {
   uint8_t ql[kQkK / 2];

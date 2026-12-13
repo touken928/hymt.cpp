@@ -154,22 +154,6 @@ HWY_EXPORT(QuantizeRowActQ8_0Impl);
 HWY_EXPORT(QuantizeRowActQ2_0CImpl);
 HWY_EXPORT(QuantizeRowQ8KImpl);
 
-size_t QuantizedInputBytes(GgmlType weight_type, int cols) {
-  switch (weight_type) {
-    case GgmlType::Q2_0C:
-      return static_cast<size_t>(cols / kActQ2_0CBlock) * sizeof(ActQ2_0C);
-    case GgmlType::Q8_0:
-      return static_cast<size_t>(cols / kQk8_0) * sizeof(ActQ8_0);
-    case GgmlType::Q4_K:
-    case GgmlType::Q6_K:
-      return static_cast<size_t>(cols / kQkK) * sizeof(BlockQ8K);
-    case GgmlType::F32:
-    case GgmlType::F16:
-    default:
-      return static_cast<size_t>(cols) * sizeof(float);
-  }
-}
-
 void QuantizeInputFor(GgmlType weight_type, const float* x, int cols, void* q_scratch) {
   switch (weight_type) {
     case GgmlType::Q2_0C:
@@ -220,20 +204,6 @@ void QuantizeInputPacked(GgmlType weight_type, const float* x, int cols,
       break;
   }
 }
-
-namespace {
-
-inline void GetScaleMinK4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
-  if (j < 4) {
-    d = q[j] & 63;
-    m = q[j + 4] & 63;
-  } else {
-    d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
-    m = (q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4);
-  }
-}
-
-}  // namespace
 
 void DequantizeRow(GgmlType type, const uint8_t* row_ptr, float* out, int cols) {
   switch (type) {

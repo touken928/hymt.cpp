@@ -211,21 +211,6 @@ float DotF32Impl(const float* a, const float* b, int n) {
   return sum;
 }
 
-void AxpyF32Impl(float* y, float a, const float* x, int n) {
-  const hn::ScalableTag<float> d;
-  const size_t N = hn::Lanes(d);
-  const auto va = hn::Set(d, a);
-  int i = 0;
-  for (; i + static_cast<int>(N) <= n; i += static_cast<int>(N)) {
-    const auto vy = hn::LoadU(d, y + i);
-    const auto vx = hn::LoadU(d, x + i);
-    hn::StoreU(hn::MulAdd(va, vx, vy), d, y + i);
-  }
-  for (; i < n; ++i) {
-    y[i] += a * x[i];
-  }
-}
-
 float DotF32F16Impl(const float* a, const uint16_t* b, int n) {
   const hn::ScalableTag<float> df;
   const hn::Rebind<hwy::float16_t, decltype(df)> dh;
@@ -645,10 +630,8 @@ HWY_EXPORT(ArgMaxImpl);
 HWY_EXPORT(SwiGLUImpl);
 HWY_EXPORT(SwiGLUQ2Impl);
 HWY_EXPORT(SwiGLUVectorLanesImpl);
-HWY_EXPORT(SoftmaxImpl);
 HWY_EXPORT(VecAddImpl);
 HWY_EXPORT(DotF32Impl);
-HWY_EXPORT(AxpyF32Impl);
 HWY_EXPORT(DotF32F16Impl);
 HWY_EXPORT(ApplyRopeNeoxPrecomputedImpl);
 HWY_EXPORT(QuantizeF32ToQ8Impl);
@@ -683,21 +666,6 @@ void ApplyRopeNeoxPrecomputed(float* vec, const float* cos_tbl, const float* sin
   HWY_DYNAMIC_DISPATCH(ApplyRopeNeoxPrecomputedImpl)(vec, cos_tbl, sin_tbl, head_dim);
 }
 
-void ApplyRopeNeox(float* vec, int head_dim, int pos, float freq_base) {
-  const int half = head_dim / 2;
-  const double inv_dim = -2.0 / static_cast<double>(head_dim);
-  const double log_base = std::log(static_cast<double>(freq_base));
-  for (int i = 0; i < half; ++i) {
-    const double theta = static_cast<double>(pos) * std::exp(static_cast<double>(i) * inv_dim * log_base);
-    const float c = static_cast<float>(std::cos(theta));
-    const float s = static_cast<float>(std::sin(theta));
-    const float x0 = vec[i];
-    const float x1 = vec[i + half];
-    vec[i] = x0 * c - x1 * s;
-    vec[i + half] = x0 * s + x1 * c;
-  }
-}
-
 void SwiGLU(float* out, const float* gate, const float* up, int n) {
   HWY_DYNAMIC_DISPATCH(SwiGLUImpl)(out, gate, up, n);
 }
@@ -710,20 +678,12 @@ int SwiGLUVectorLanes() {
   return HWY_DYNAMIC_DISPATCH(SwiGLUVectorLanesImpl)();
 }
 
-void Softmax(float* x, int n) {
-  HWY_DYNAMIC_DISPATCH(SoftmaxImpl)(x, n);
-}
-
 void VecAdd(float* dst, const float* src, int n) {
   HWY_DYNAMIC_DISPATCH(VecAddImpl)(dst, src, n);
 }
 
 float DotF32(const float* a, const float* b, int n) {
   return HWY_DYNAMIC_DISPATCH(DotF32Impl)(a, b, n);
-}
-
-void AxpyF32(float* y, float a, const float* x, int n) {
-  HWY_DYNAMIC_DISPATCH(AxpyF32Impl)(y, a, x, n);
 }
 
 float DotF32F16(const float* a, const uint16_t* b, int n) {

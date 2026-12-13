@@ -44,23 +44,40 @@ class Cursor {
   size_t pos_ = 0;
 };
 
-bool SkipValue(Cursor& cur, GgufValueType type) {
+size_t FixedValueSize(GgufValueType type) {
   switch (type) {
     case GgufValueType::UINT8:
     case GgufValueType::INT8:
-    case GgufValueType::BOOL:
-      return cur.Skip(1);
+    case GgufValueType::BOOL: return 1;
     case GgufValueType::UINT16:
-    case GgufValueType::INT16:
-      return cur.Skip(2);
+    case GgufValueType::INT16: return 2;
     case GgufValueType::UINT32:
     case GgufValueType::INT32:
-    case GgufValueType::FLOAT32:
-      return cur.Skip(4);
+    case GgufValueType::FLOAT32: return 4;
     case GgufValueType::UINT64:
     case GgufValueType::INT64:
-    case GgufValueType::FLOAT64:
-      return cur.Skip(8);
+    case GgufValueType::FLOAT64: return 8;
+    default: return 0;
+  }
+}
+
+bool SkipValue(Cursor& cur, GgufValueType type);
+
+bool SkipArrayPayload(Cursor& cur, GgufValueType elem_type, uint64_t len) {
+  if (const size_t elem_size = FixedValueSize(elem_type); elem_size > 0) {
+    return cur.Skip(static_cast<size_t>(len) * elem_size);
+  }
+  for (uint64_t i = 0; i < len; ++i) {
+    if (!SkipValue(cur, elem_type)) return false;
+  }
+  return true;
+}
+
+bool SkipValue(Cursor& cur, GgufValueType type) {
+  if (const size_t sz = FixedValueSize(type); sz > 0) {
+    return cur.Skip(sz);
+  }
+  switch (type) {
     case GgufValueType::STRING: {
       std::string_view sv;
       return cur.ReadStringView(sv);
@@ -69,30 +86,7 @@ bool SkipValue(Cursor& cur, GgufValueType type) {
       uint32_t et = 0;
       uint64_t len = 0;
       if (!cur.Read(et) || !cur.Read(len)) return false;
-      auto elem_type = static_cast<GgufValueType>(et);
-      // Fast path for fixed-size arrays
-      size_t elem_size = 0;
-      switch (elem_type) {
-        case GgufValueType::UINT8:
-        case GgufValueType::INT8:
-        case GgufValueType::BOOL: elem_size = 1; break;
-        case GgufValueType::UINT16:
-        case GgufValueType::INT16: elem_size = 2; break;
-        case GgufValueType::UINT32:
-        case GgufValueType::INT32:
-        case GgufValueType::FLOAT32: elem_size = 4; break;
-        case GgufValueType::UINT64:
-        case GgufValueType::INT64:
-        case GgufValueType::FLOAT64: elem_size = 8; break;
-        default: break;
-      }
-      if (elem_size > 0) {
-        return cur.Skip(static_cast<size_t>(len) * elem_size);
-      }
-      for (uint64_t i = 0; i < len; ++i) {
-        if (!SkipValue(cur, elem_type)) return false;
-      }
-      return true;
+      return SkipArrayPayload(cur, static_cast<GgufValueType>(et), len);
     }
     default:
       return false;
@@ -113,7 +107,7 @@ bool ReadValue(Cursor& cur, GgufValueType type, GgufValue& out) {
     case GgufValueType::INT64: { int64_t v = 0; if (!cur.Read(v)) return false; out.i64 = v; out.u64 = static_cast<uint64_t>(v); return true; }
     case GgufValueType::FLOAT32: { float v = 0.0f; if (!cur.Read(v)) return false; out.f64 = v; return true; }
     case GgufValueType::FLOAT64: { double v = 0.0; if (!cur.Read(v)) return false; out.f64 = v; return true; }
-    case GgufValueType::BOOL: { uint8_t v = 0; if (!cur.Read(v)) return false; out.b = (v != 0); return true; }
+    case GgufValueType::BOOL: return cur.Skip(1);
     case GgufValueType::STRING:
       return cur.ReadStringView(out.str);
     case GgufValueType::ARRAY: {
@@ -123,29 +117,7 @@ bool ReadValue(Cursor& cur, GgufValueType type, GgufValue& out) {
       out.array_elem_type = static_cast<GgufValueType>(et);
       out.array_len = len;
       out.array_data = cur.ptr();
-      // Advance cursor past array payload
-      size_t elem_size = 0;
-      switch (out.array_elem_type) {
-        case GgufValueType::UINT8:
-        case GgufValueType::INT8:
-        case GgufValueType::BOOL: elem_size = 1; break;
-        case GgufValueType::UINT16:
-        case GgufValueType::INT16: elem_size = 2; break;
-        case GgufValueType::UINT32:
-        case GgufValueType::INT32:
-        case GgufValueType::FLOAT32: elem_size = 4; break;
-        case GgufValueType::UINT64:
-        case GgufValueType::INT64:
-        case GgufValueType::FLOAT64: elem_size = 8; break;
-        default: break;
-      }
-      if (elem_size > 0) {
-        return cur.Skip(static_cast<size_t>(len) * elem_size);
-      }
-      for (uint64_t i = 0; i < len; ++i) {
-        if (!SkipValue(cur, out.array_elem_type)) return false;
-      }
-      return true;
+      return SkipArrayPayload(cur, out.array_elem_type, len);
     }
     default:
       return false;
@@ -272,10 +244,6 @@ bool GgufFile::Load(const std::string& path, std::string* out_error) {
   return true;
 }
 
-bool GgufFile::HasKey(const std::string& key) const {
-  return kv_.find(key) != kv_.end();
-}
-
 std::string GgufFile::GetString(const std::string& key, const std::string& def) const {
   auto it = kv_.find(key);
   if (it == kv_.end() || it->second.type != GgufValueType::STRING) return def;
@@ -288,12 +256,6 @@ uint64_t GgufFile::GetUInt(const std::string& key, uint64_t def) const {
   return it->second.u64;
 }
 
-int64_t GgufFile::GetInt(const std::string& key, int64_t def) const {
-  auto it = kv_.find(key);
-  if (it == kv_.end()) return def;
-  return it->second.i64;
-}
-
 float GgufFile::GetFloat(const std::string& key, float def) const {
   auto it = kv_.find(key);
   if (it == kv_.end()) return def;
@@ -301,12 +263,6 @@ float GgufFile::GetFloat(const std::string& key, float def) const {
     return static_cast<float>(it->second.f64);
   }
   return static_cast<float>(it->second.i64);
-}
-
-bool GgufFile::GetBool(const std::string& key, bool def) const {
-  auto it = kv_.find(key);
-  if (it == kv_.end() || it->second.type != GgufValueType::BOOL) return def;
-  return it->second.b;
 }
 
 bool GgufFile::GetStringArray(const std::string& key, std::vector<std::string_view>& out) const {
