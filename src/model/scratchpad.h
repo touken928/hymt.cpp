@@ -12,7 +12,7 @@ namespace hymt {
 
 // Pre-allocated 64-byte aligned buffers for zero-allocation prefill & decode.
 struct Scratchpad {
-  static constexpr int kPrefillBatch = 128;
+  static constexpr int kPrefillBatch = 256;
 
   hwy::AlignedFreeUniquePtr<float[]> x;         // [kPrefillBatch * hidden_size]
   hwy::AlignedFreeUniquePtr<float[]> xb;        // [kPrefillBatch * hidden_size]

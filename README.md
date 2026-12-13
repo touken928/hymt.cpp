@@ -124,7 +124,7 @@ On Windows and macOS, we translate the [Gettysburg Address](tests/gettysburg.txt
 
 | Model | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
-| [`Hy-MT2-1.8B-2Bit`](https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF) | **509.95** | **167.4** |
+| [`Hy-MT2-1.8B-2Bit`](https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF) | **510.35** | **171.45** |
 
 **Windows · Ryzen 7 PRO 5755G · 12T** (previous benchmark)
 

@@ -31,7 +31,7 @@ void ParallelTokens(hwy::ThreadPool& pool, int batch, const Fn& fn) {
     for (int t = 0; t < batch; ++t) fn(t);
     return;
   }
-  const uint64_t tasks = std::min<uint64_t>(n_workers, static_cast<uint64_t>(batch));
+  const uint64_t tasks = std::min<uint64_t>(n_workers * 4, static_cast<uint64_t>(batch));
   pool.Run(0, tasks, [&](uint64_t tid, size_t /*worker*/) {
     const int t0 = static_cast<int>((static_cast<uint64_t>(batch) * tid) / tasks);
     const int t1 = static_cast<int>((static_cast<uint64_t>(batch) * (tid + 1)) / tasks);
