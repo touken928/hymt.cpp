@@ -126,13 +126,13 @@ On Windows and macOS, we translate the [Gettysburg Address](tests/gettysburg.txt
 | --- | ---: | ---: |
 | [`Hy-MT2-1.8B-2Bit`](https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF) | **510.35** | **171.45** |
 
-**Windows · Ryzen 7 PRO 5755G · 12T** (previous benchmark)
+**Win/WSL · Ryzen 7 PRO 5755G · 12T**
 
 | Model | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
-| [`Hy-MT2-1.8B-2Bit`](https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF) | **406** | **57.2** |
-| [`Hy-MT3-1.8B-Q4_K_M`](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) | **240** | **27.2** |
-| [`Hy-MT3-7B-Q4_K_M`](https://huggingface.co/tencent/Hy-MT3-7B-GGUF) | **58.8** | **7.0** |
+| [`Hy-MT2-1.8B-2Bit`](https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF) | **422.8** | **69.7** |
+| [`Hy-MT3-1.8B-Q4_K_M`](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) | **237.0** | **29.2** |
+| [`Hy-MT3-7B-Q4_K_M`](https://huggingface.co/tencent/Hy-MT3-7B-GGUF) | **57.1** | **7.2** |
 
 ## License
 
