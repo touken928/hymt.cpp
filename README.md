@@ -1,4 +1,13 @@
+<div align="center">
+
 # hymt.cpp
+
+[![Release](https://img.shields.io/github/v/release/touken928/hymt.cpp)](https://github.com/touken928/hymt.cpp/releases)
+[![PyPI](https://img.shields.io/pypi/v/hymt-cpp)](https://pypi.org/project/hymt-cpp/)
+[![Docker](https://img.shields.io/badge/ghcr.io-hymt.cpp-2496ED?logo=docker&logoColor=white)](https://github.com/touken928/hymt.cpp/pkgs/container/hymt.cpp)
+[![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white)](#build)
+
+</div>
 
 A lightweight, pure C++17, CPU-only GGUF inference engine for Tencent Hunyuan **HY-MT** translation models (`Hy-MT2-1.8B` / `Hy-MT3-1.8B` / `Hy-MT3-7B`, `hunyuan-dense` architecture), with [Google Highway](https://github.com/google/highway) as its sole third-party dependency. No `llama.cpp` required; portable across x64 (SSE4/AVX2/AVX-512), ARM64 (NEON/SVE), and RISC-V (RVV).
 
@@ -136,4 +145,4 @@ On Windows and macOS, we translate the [Gettysburg Address](tests/gettysburg.txt
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [Apache License 2.0](LICENSE).
