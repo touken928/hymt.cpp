@@ -20,7 +20,7 @@ float Sampler::NextFloat01() {
   return static_cast<float>((x * 0x2545F4914F6CDD1DULL) >> 40) * (1.0f / 16777216.0f);
 }
 
-void Sampler::Penalize(float* logits, int vocab_size) const {
+void Sampler::Penalize(float* logits, int vocab_size, const int32_t* vocab_to_row) const {
   const float pen = opts_.repetition_penalty;
   if (pen <= 1.0f || history_.empty()) return;
   int32_t seen[128];
@@ -30,7 +30,9 @@ void Sampler::Penalize(float* logits, int vocab_size) const {
   const auto end = std::unique(seen, seen + n);
   for (auto it = seen; it != end; ++it) {
     if (*it < 0 || *it >= vocab_size) continue;
-    float& value = logits[*it];
+    const int32_t idx = vocab_to_row ? vocab_to_row[*it] : *it;
+    if (idx < 0 || idx >= vocab_size) continue;
+    float& value = logits[idx];
     value = value > 0.0f ? value / pen : value * pen;
   }
 }

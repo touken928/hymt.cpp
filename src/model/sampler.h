@@ -14,7 +14,7 @@ class Sampler {
   Sampler(const std::vector<int32_t>& history, const GenerateOptions& options);
 
   bool IsGreedy() const { return opts_.temperature <= 0.0f || opts_.top_k == 1; }
-  void Penalize(float* logits, int vocab_size) const;
+  void Penalize(float* logits, int vocab_size, const int32_t* vocab_to_row = nullptr) const;
 
   using Candidates = std::array<int32_t, 128>;
   // Rank equal scores by token ID, including across disjoint worker ranges.

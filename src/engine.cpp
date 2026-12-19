@@ -14,11 +14,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -52,6 +55,170 @@ size_t Utf8CompletePrefixLen(const std::string& s) {
                         : (lead >= 0xF0 && lead <= 0xF4) ? 4
                                                          : 1;
   return (n - lead_pos < expected) ? lead_pos : n;
+}
+
+// Universal 4-bucket vocabulary layout where every target language forms ONE contiguous span:
+//   0 CJK          : Hanzi/Kanji and CJK punctuation/fullwidth
+//   1 Common       : special/stop, partial UTF-8 bytes, short/non-alpha ASCII, common punctuation
+//   2 OtherScripts : all other non-ASCII scripts (Kana, Hangul, LatinExt, Cyrillic, Arabic, etc.)
+//   3 AsciiWord    : multi-letter pure-ASCII words (len >= 3, >= 2 letters)
+// Spans: ZH=[0..1], JA=[0..2], RU/KO/AR/TH=[1..2], EN/FR/DE/ES=[1..3], Chat=[0..3].
+enum ScriptBucket : uint8_t {
+  kBucketCjk = 0,
+  kBucketCommon = 1,
+  kBucketOtherScripts = 2,
+  kBucketAsciiWord = 3,
+};
+
+bool NextUtf8Codepoint(const std::string& s, size_t& i, uint32_t& cp) {
+  const uint8_t c = static_cast<uint8_t>(s[i]);
+  if (c < 0x80) {
+    cp = c;
+    i += 1;
+    return true;
+  }
+  const size_t len = (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 0;
+  if (len == 0 || i + len > s.size()) return false;
+  cp = c & (0xFFu >> (len + 1));
+  for (size_t k = 1; k < len; ++k) {
+    const uint8_t ck = static_cast<uint8_t>(s[i + k]);
+    if ((ck & 0xC0) != 0x80) return false;
+    cp = (cp << 6) | (ck & 0x3F);
+  }
+  static constexpr uint32_t kMinCp[5] = {0, 0, 0x80, 0x800, 0x10000};
+  i += len;
+  return cp >= kMinCp[len] && cp <= 0x10FFFF;
+}
+
+std::vector<uint8_t> ClassifyVocabBuckets(const BpeTokenizer& tokenizer, int vocab_size) {
+  std::vector<uint8_t> buckets(static_cast<size_t>(vocab_size), kBucketCommon);
+  for (int32_t id = 0; id < vocab_size; ++id) {
+    if (tokenizer.IsSpecialToken(id) || tokenizer.IsStopToken(id)) continue;
+    const std::string s = tokenizer.DecodeToken(id, false);
+    if (s.empty()) continue;
+
+    bool all_ascii = true, has_cjk = false, has_other = false, valid_utf8 = true;
+    int ascii_letters = 0;
+    for (size_t i = 0; i < s.size();) {
+      uint32_t cp = 0;
+      if (!NextUtf8Codepoint(s, i, cp)) {
+        valid_utf8 = false;
+        break;
+      }
+      if (cp < 0x80) {
+        if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) ++ascii_letters;
+        continue;
+      }
+      all_ascii = false;
+      if ((cp >= 0x00A0 && cp <= 0x00BF) || (cp >= 0x2000 && cp <= 0x20CF) ||
+          (cp >= 0x2190 && cp <= 0x21FF)) {
+        continue;
+      }
+      if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) ||
+          (cp >= 0x3000 && cp <= 0x303F) || (cp >= 0xFF00 && cp <= 0xFFEF) ||
+          (cp >= 0x20000 && cp <= 0x2A6DF)) {
+        has_cjk = true;
+      } else {
+        has_other = true;
+      }
+    }
+    if (!valid_utf8) {
+      buckets[id] = kBucketCommon;
+    } else if (all_ascii) {
+      buckets[id] = (ascii_letters >= 2 && s.size() >= 3) ? kBucketAsciiWord : kBucketCommon;
+    } else if (has_other) {
+      buckets[id] = kBucketOtherScripts;
+    } else if (has_cjk) {
+      buckets[id] = kBucketCjk;
+    }
+  }
+  return buckets;
+}
+
+uint32_t TargetLangBucketMask(const std::string& target_lang) {
+  std::string key;
+  key.reserve(target_lang.size());
+  for (unsigned char c : target_lang) {
+    if (!std::isspace(c)) key.push_back(static_cast<char>(std::tolower(c)));
+  }
+  auto is_any = [&](std::initializer_list<std::string_view> list) {
+    return std::find(list.begin(), list.end(), key) != list.end();
+  };
+  constexpr uint32_t kCommon = 1u << kBucketCommon;
+  constexpr uint32_t kCjk = 1u << kBucketCjk;
+  constexpr uint32_t kOther = 1u << kBucketOtherScripts;
+  constexpr uint32_t kAscii = 1u << kBucketAsciiWord;
+
+  if (is_any({"chinese", "zh", "zh-cn", "zh-tw", "zh-hk", "zh-hans", "zh-hant",
+              "simplifiedchinese", "traditionalchinese", "cantonese", "中文", "简体中文",
+              "繁体中文", "粤语"})) {
+    return kCommon | kCjk;
+  }
+  if (is_any({"japanese", "ja", "jp", "日语", "日文"})) {
+    return kCommon | kCjk | kOther;
+  }
+  if (is_any({"english", "en", "french", "fr", "german", "de", "spanish", "es", "portuguese",
+              "pt", "italian", "it", "dutch", "nl", "polish", "pl", "czech", "cs", "turkish",
+              "tr", "vietnamese", "vi", "indonesian", "id", "malay", "ms", "swedish", "sv",
+              "norwegian", "no", "danish", "da", "finnish", "fi", "romanian", "ro", "hungarian",
+              "hu", "filipino", "tagalog", "tl", "英语", "英文", "法语", "德语", "西班牙语",
+              "葡萄牙语", "意大利语", "荷兰语", "波兰语", "捷克语", "土耳其语", "越南语",
+              "印尼语", "印度尼西亚语", "马来语", "瑞典语", "菲律宾语"})) {
+    return kCommon | kOther | kAscii;
+  }
+  if (is_any({"russian", "ru", "korean", "ko", "kr", "arabic", "ar", "thai", "th", "hindi", "hi",
+              "ukrainian", "uk", "persian", "fa", "urdu", "ur", "greek", "el", "hebrew", "he",
+              "bengali", "bn", "burmese", "my", "khmer", "km", "tibetan", "bo", "俄语", "俄文",
+              "韩语", "韩文", "阿拉伯语", "泰语", "印地语", "乌克兰语", "波斯语", "希腊语",
+              "希伯来语", "藏语"})) {
+    return kCommon | kOther;
+  }
+  return ~0u;
+}
+
+std::vector<int32_t> CollectPromptExtraTokens(const BpeTokenizer& tokenizer,
+                                              const std::vector<uint8_t>& vocab_buckets,
+                                              uint32_t bucket_mask,
+                                              const std::vector<int32_t>& prompt_ids,
+                                              const std::string& source_text) {
+  if (bucket_mask == ~0u || vocab_buckets.empty()) return {};
+
+  std::vector<int32_t> extras;
+  auto add_id = [&](int32_t id) {
+    if (id >= 0 && static_cast<size_t>(id) < vocab_buckets.size() &&
+        !(bucket_mask & (1u << vocab_buckets[id]))) {
+      extras.push_back(id);
+    }
+  };
+  for (int32_t id : prompt_ids) add_id(id);
+
+  // When English word tokens are pruned, preserve both no-space and leading-space forms of
+  // source ASCII identifiers so code/paths/names remain exact.
+  if (!(bucket_mask & (1u << kBucketAsciiWord))) {
+    std::unordered_set<std::string> seen;
+    for (size_t i = 0; i < source_text.size() && seen.size() < 256;) {
+      if (!std::isalnum(static_cast<unsigned char>(source_text[i]))) {
+        ++i;
+        continue;
+      }
+      const size_t start = i;
+      int letters = 0;
+      while (i < source_text.size() && std::isalnum(static_cast<unsigned char>(source_text[i]))) {
+        if (std::isalpha(static_cast<unsigned char>(source_text[i]))) ++letters;
+        ++i;
+      }
+      if (letters >= 2 && i - start >= 3) {
+        std::string word = source_text.substr(start, i - start);
+        if (seen.insert(word).second) {
+          for (int32_t id : tokenizer.Encode(word, false)) add_id(id);
+          for (int32_t id : tokenizer.Encode(" " + word, false)) add_id(id);
+        }
+      }
+    }
+  }
+  std::sort(extras.begin(), extras.end());
+  extras.erase(std::unique(extras.begin(), extras.end()), extras.end());
+  return extras;
 }
 
 int DetectPhysicalCores() {
@@ -98,15 +265,19 @@ int DetectPhysicalCores() {
 // Stream callbacks always execute on the caller thread so slow I/O or Python GIL never
 // stalls other concurrent requests in the batch.
 struct Request {
-  Request(const std::vector<int32_t>& prompt, const GenerateOptions& opts, int budget, bool stream)
+  Request(const std::vector<int32_t>& prompt, const GenerateOptions& opts, int budget, bool stream,
+          uint32_t mask = ~0u, std::vector<int32_t> extras = {})
       : history(prompt), sampler(history, opts), prompt_len(static_cast<int>(prompt.size())),
-        max_tokens(prompt_len + budget), want_stream(stream) {}
+        max_tokens(prompt_len + budget), want_stream(stream), bucket_mask(mask),
+        extra_tokens(std::move(extras)) {}
 
   std::vector<int32_t> history;
   Sampler sampler;
   const int prompt_len;
   const int max_tokens;  // Prompt and generation together.
   const bool want_stream;
+  const uint32_t bucket_mask;
+  const std::vector<int32_t> extra_tokens;
 
   std::mutex mu;
   std::condition_variable cv;
@@ -244,6 +415,7 @@ struct Engine::Impl {
   GgufFile gguf;
   ModelWeights weights;
   BpeTokenizer tokenizer;
+  std::vector<uint8_t> vocab_buckets;
   ModelInfo info;
   int max_ctx = 32768;
   int max_batch = 8;
@@ -307,9 +479,10 @@ struct Engine::Impl {
   }
 
   void BuildBatch(std::vector<ActiveSlot>& active, std::vector<BatchToken>& items,
-                  std::vector<const Sampler*>& outputs) {
+                  std::vector<const Sampler*>& outputs, std::vector<VocabFilter>& filters) {
     items.clear();
     outputs.clear();
+    filters.clear();
     int capacity = kv_pool.initial_cap();
 
     // Decode first, then fill the remaining budget with prompt chunks.
@@ -344,6 +517,8 @@ struct Engine::Impl {
           slot.logit_slot = static_cast<int>(outputs.size());
           items.back().logit_slot = slot.logit_slot;
           outputs.push_back(&slot.req->sampler);
+          filters.push_back({slot.req->bucket_mask,
+                             slot.req->extra_tokens.empty() ? nullptr : &slot.req->extra_tokens});
         }
         budget -= end - begin;
         ++i;
@@ -382,6 +557,67 @@ struct Engine::Impl {
     }
   }
 
+  std::vector<int32_t> RunRequest(const std::vector<int32_t>& prompt_tokens,
+                                  const GenerateOptions& gen_opts,
+                                  std::function<bool(const std::string&)> stream_cb,
+                                  GenerateStats* out_stats,
+                                  uint32_t bucket_mask,
+                                  std::vector<int32_t> extra_tokens) {
+    // The prefill pass already emits the first token. Resolve the exact output
+    // budget before enqueueing so the final token also fits in the context.
+    const int prompt_len = static_cast<int>(std::min<size_t>(prompt_tokens.size(), max_ctx));
+    const int remaining = max_ctx - prompt_len;
+    const int budget =
+        gen_opts.max_new_tokens == -1 ? remaining : std::min(gen_opts.max_new_tokens, remaining);
+    if (prompt_tokens.empty() || budget <= 0) {
+      if (out_stats) {
+        *out_stats = GenerateStats{};
+        out_stats->prompt_tokens = prompt_len;
+      }
+      return {};
+    }
+
+    auto req = std::make_shared<Request>(prompt_tokens, gen_opts, budget,
+                                         static_cast<bool>(stream_cb), bucket_mask,
+                                         std::move(extra_tokens));
+
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      pending.push_back(req);
+    }
+    cv.notify_one();
+
+    // Caller thread consumes stream chunks (so slow I/O or Python GIL never blocks the batch worker).
+    std::unique_lock<std::mutex> lk(req->mu);
+    while (true) {
+      req->cv.wait(lk, [&]() { return req->done || !req->chunks.empty(); });
+      while (!req->chunks.empty()) {
+        std::string chunk = std::move(req->chunks.front());
+        req->chunks.pop_front();
+        if (stream_cb && !req->IsCancelled()) {
+          lk.unlock();
+          bool cont = false;
+          try {
+            cont = stream_cb(chunk);
+          } catch (...) {
+            req->cancelled.store(true, std::memory_order_relaxed);
+            lk.lock();
+            req->cv.wait(lk, [&]() { return req->done; });
+            throw;
+          }
+          lk.lock();
+          if (!cont) {
+            req->cancelled.store(true, std::memory_order_relaxed);
+          }
+        }
+      }
+      if (req->done) break;
+    }
+
+    if (out_stats) *out_stats = req->stats;
+    return {req->history.begin() + prompt_len, req->history.end()};
+  }
+
   void WorkerLoop() {
     std::vector<ActiveSlot> active;
     active.reserve(static_cast<size_t>(max_batch));
@@ -389,10 +625,12 @@ struct Engine::Impl {
     items.reserve(static_cast<size_t>(Scratchpad::kPrefillBatch));
     std::vector<const Sampler*> outputs;
     outputs.reserve(max_batch);
+    std::vector<VocabFilter> filters;
+    filters.reserve(max_batch);
     bool spinning = false;
 
     while (WaitAndAdmit(active, spinning)) {
-      BuildBatch(active, items, outputs);
+      BuildBatch(active, items, outputs, filters);
       if (items.empty()) continue;
       if (!spinning) {
         pool->SetWaitMode(hwy::PoolWaitMode::kSpin);
@@ -401,7 +639,7 @@ struct Engine::Impl {
 
       ForwardBatch(weights, sp, *pool, items.data(), static_cast<int>(items.size()));
       if (outputs.empty()) continue;
-      const auto* candidates = head.Run(*pool, sp, outputs);
+      const auto* candidates = head.Run(*pool, sp, outputs, &filters);
       ProcessOutputs(active, candidates);
     }
   }
@@ -444,7 +682,8 @@ std::unique_ptr<Engine> Engine::Load(const std::string& gguf_path,
   const int n_threads = opts.num_threads > 0 ? opts.num_threads : DetectPhysicalCores();
   const size_t workers = n_threads > 1 ? static_cast<size_t>(n_threads - 1) : 0;
   impl->pool = std::make_unique<hwy::ThreadPool>(workers);
-  impl->head.Init(impl->weights.output, *impl->pool);
+  impl->vocab_buckets = ClassifyVocabBuckets(impl->tokenizer, cfg.vocab_size);
+  impl->head.Init(impl->weights.output, *impl->pool, &impl->vocab_buckets);
   impl->kv_pool.Init(&cfg, impl->max_ctx);
   impl->sp.Init(cfg, impl->kv_pool.initial_cap(), impl->pool->NumWorkers(), impl->max_batch);
 
@@ -457,56 +696,7 @@ std::vector<int32_t> Engine::GenerateTokens(
     const GenerateOptions& gen_opts,
     std::function<bool(const std::string&)> stream_cb,
     GenerateStats* out_stats) const {
-  // The prefill pass already emits the first token. Resolve the exact output
-  // budget before enqueueing so the final token also fits in the context.
-  const int prompt_len = static_cast<int>(std::min<size_t>(prompt_tokens.size(), impl_->max_ctx));
-  const int remaining = impl_->max_ctx - prompt_len;
-  const int budget = gen_opts.max_new_tokens == -1 ? remaining : std::min(gen_opts.max_new_tokens, remaining);
-  if (prompt_tokens.empty() || budget <= 0) {
-    if (out_stats) {
-      *out_stats = GenerateStats{};
-      out_stats->prompt_tokens = prompt_len;
-    }
-    return {};
-  }
-
-  auto req = std::make_shared<Request>(prompt_tokens, gen_opts, budget, static_cast<bool>(stream_cb));
-
-  {
-    std::lock_guard<std::mutex> lk(impl_->mu);
-    impl_->pending.push_back(req);
-  }
-  impl_->cv.notify_one();
-
-  // Caller thread consumes stream chunks (so slow I/O or Python GIL never blocks the batch worker).
-  std::unique_lock<std::mutex> lk(req->mu);
-  while (true) {
-    req->cv.wait(lk, [&]() { return req->done || !req->chunks.empty(); });
-    while (!req->chunks.empty()) {
-      std::string chunk = std::move(req->chunks.front());
-      req->chunks.pop_front();
-      if (stream_cb && !req->IsCancelled()) {
-        lk.unlock();
-        bool cont = false;
-        try {
-          cont = stream_cb(chunk);
-        } catch (...) {
-          req->cancelled.store(true, std::memory_order_relaxed);
-          lk.lock();
-          req->cv.wait(lk, [&]() { return req->done; });
-          throw;
-        }
-        lk.lock();
-        if (!cont) {
-          req->cancelled.store(true, std::memory_order_relaxed);
-        }
-      }
-    }
-    if (req->done) break;
-  }
-
-  if (out_stats) *out_stats = req->stats;
-  return {req->history.begin() + prompt_len, req->history.end()};
+  return impl_->RunRequest(prompt_tokens, gen_opts, std::move(stream_cb), out_stats, ~0u, {});
 }
 
 std::string Engine::Chat(const std::string& user_prompt,
@@ -527,7 +717,11 @@ std::string Engine::Translate(const std::string& text,
                               GenerateStats* out_stats) const {
   const std::string formatted = impl_->tokenizer.FormatTranslatePrompt(text, target_lang);
   const auto ids = impl_->tokenizer.Encode(formatted, true);
-  const auto out_ids = GenerateTokens(ids, gen_opts, std::move(stream_cb), out_stats);
+  const uint32_t mask = TargetLangBucketMask(target_lang);
+  auto extras =
+      CollectPromptExtraTokens(impl_->tokenizer, impl_->vocab_buckets, mask, ids, text);
+  const auto out_ids = impl_->RunRequest(ids, gen_opts, std::move(stream_cb), out_stats,
+                                         mask, std::move(extras));
   return impl_->tokenizer.Decode(out_ids, true);
 }
 

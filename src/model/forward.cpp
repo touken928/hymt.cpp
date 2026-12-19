@@ -476,8 +476,14 @@ void ForwardBatch(const ModelWeights& model,
 }
 
 void ProjectLogits(const TensorView& w, const float* input, Scratchpad& sp,
-                   hwy::ThreadPool& pool, int count) {
-  const ProjTarget target = {&w, sp.logits.get(), static_cast<size_t>(w.rows)};
+                   hwy::ThreadPool& pool, int count,
+                   size_t row_begin, size_t row_end) {
+  if (row_end == 0 || row_end > w.rows) row_end = w.rows;
+  const TensorView view = (row_begin == 0 && row_end == w.rows)
+                              ? w
+                              : TensorView{w.RowPtr(row_begin), w.cols, row_end - row_begin,
+                                           w.type, w.row_bytes};
+  const ProjTarget target = {&view, sp.logits.get() + row_begin, static_cast<size_t>(w.rows)};
   ProjectSharedInput(pool, input, static_cast<int>(w.cols), &target, 1,
                      sp.q_buf.get(), sp.q_stride, count, false);
 }

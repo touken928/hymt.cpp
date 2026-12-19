@@ -28,8 +28,9 @@ void ForwardBatch(const ModelWeights& model,
                   const BatchToken* items,
                   int batch);
 
-// Project the normalized rows into sp.logits using the shared matrix kernels.
+// Project the normalized rows into sp.logits (optionally restricted to [row_begin, row_end)).
 void ProjectLogits(const TensorView& w, const float* input, Scratchpad& sp,
-                   hwy::ThreadPool& pool, int count);
+                   hwy::ThreadPool& pool, int count,
+                   size_t row_begin = 0, size_t row_end = 0);
 
 }  // namespace hymt

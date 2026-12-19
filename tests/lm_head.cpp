@@ -102,10 +102,64 @@ bool CheckTies() {
   }
   return true;
 }
+
+// Bucketed coarse projection must preserve exact winners, tie-breaking, repetition penalties,
+// and prompt-specific extra tokens outside the active bucket mask.
+bool CheckBuckets() {
+  constexpr int cols = 512, rows = 600;
+  std::vector<float> weights(rows * cols, 1.f);
+  for (int r = 0; r < rows; ++r) {
+    std::fill_n(weights.data() + r * cols, cols, (r + 1) / 512.f);
+  }
+  TensorView w{reinterpret_cast<const uint8_t*>(weights.data()), cols, rows, GgmlType::F32,
+               cols * sizeof(float)};
+  std::vector<uint8_t> buckets(rows, 2);
+  for (int r = 0; r < 200; ++r) buckets[r] = 0;
+  for (int r = 200; r < 400; ++r) buckets[r] = 1;
+
+  ModelConfig cfg;
+  cfg.hidden_size = cols;
+  cfg.vocab_size = rows;
+  hwy::ThreadPool pool(2);
+  Scratchpad sp;
+  sp.Init(cfg, 16, pool.NumWorkers(), 2);
+  LmHead head;
+  head.Init(w, pool, &buckets);
+
+  std::vector<int32_t> history{399};
+  GenerateOptions opts;
+  opts.repetition_penalty = 4.f;
+  Sampler sampler(history, opts);
+  std::fill_n(sp.xb.get(), cols, 1.f);
+
+  // 1. Active = buckets 0|1 -> rows [0..399]; 399 is penalized so winner must be 398.
+  std::vector<const Sampler*> req{&sampler};
+  std::vector<VocabFilter> filters{{(1u << 0) | (1u << 1), nullptr}};
+  const auto* cands = head.Run(pool, sp, req, &filters);
+  if (!cands || sampler.Sample(sp.logits.get(), rows, cands) != 398) return false;
+
+  // 2. Same active buckets, plus extra_tokens = {599, 599} (duplicate outside active buckets).
+  // Row 599 has the highest score and must win.
+  std::vector<int32_t> extras{599, 599};
+  filters[0].extra_tokens = &extras;
+  cands = head.Run(pool, sp, req, &filters);
+  if (!cands || sampler.Sample(sp.logits.get(), rows, cands) != 599) return false;
+
+  // 3. Disjoint buckets (0|2, skipping bucket 1) -> row 599 wins.
+  filters[0] = {(1u << 0) | (1u << 2), nullptr};
+  cands = head.Run(pool, sp, req, &filters);
+  if (!cands || sampler.Sample(sp.logits.get(), rows, cands) != 599) return false;
+
+  return true;
+}
 }  // namespace
 
 int main() {
   if (!CheckTies()) return 1;
+  if (!CheckBuckets()) {
+    std::fprintf(stderr, "LM head bucket test failed\n");
+    return 1;
+  }
   for (auto type :
        {GgmlType::F32, GgmlType::F16, GgmlType::Q8_0, GgmlType::Q6_K, GgmlType::Q4_K, GgmlType::Q2_0C}) {
     if (!Check(type, 512, 1) || !Check(type, type == GgmlType::Q2_0C ? 1024 : 768, 5)) {
