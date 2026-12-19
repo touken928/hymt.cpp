@@ -319,11 +319,26 @@ class KvPool {
 
   int initial_cap() const { return initial_cap_; }
 
-  std::unique_ptr<KvCache> Acquire() {
+  std::unique_ptr<KvCache> Acquire(const std::vector<int32_t>& prompt) {
     if (!free_.empty()) {
-      auto kv = std::move(free_.back());
-      free_.pop_back();
-      kv->Reset();
+      auto best = free_.end() - 1;
+      size_t matched = 0;
+      // Leave a suffix for logits and keep packed prefill for short prompts.
+      const size_t limit = prompt.size() > 4 ? prompt.size() - 4 : 0;
+      for (auto it = free_.begin(); it != free_.end(); ++it) {
+        const auto& ids = it->prompt;
+        const size_t n = std::min(limit, ids.size());
+        if (n <= matched) continue;
+        const auto end = std::mismatch(ids.begin(), ids.begin() + n, prompt.begin()).first;
+        const size_t common = static_cast<size_t>(end - ids.begin());
+        if (common > matched) {
+          matched = common;
+          best = it;
+        }
+      }
+      auto kv = std::move(best->kv);
+      free_.erase(best);
+      kv->set_current_len(static_cast<int>(matched));
       return kv;
     }
     auto kv = std::make_unique<KvCache>();
@@ -331,7 +346,7 @@ class KvPool {
     return kv;
   }
 
-  void Release(std::unique_ptr<KvCache> kv) {
+  void Release(std::unique_ptr<KvCache> kv, const Request& req) {
     if (kv->capacity() > initial_cap_) {
       if (kv->current_len() <= initial_cap_) {
         if (++short_streak_ >= kShrinkAfterShortRuns) {
@@ -342,7 +357,11 @@ class KvPool {
         short_streak_ = 0;
       }
     }
-    free_.push_back(std::move(kv));
+    // Only index committed prompt positions, never generated or cancelled suffixes.
+    auto& entry = free_.emplace_back();
+    const int n = std::min(kv->current_len(), req.prompt_len);
+    entry.prompt.assign(req.history.begin(), req.history.begin() + n);
+    entry.kv = std::move(kv);
   }
 
   // When completely idle, keep at most 1 warm KV cache (preferring the smallest capacity)
@@ -351,11 +370,11 @@ class KvPool {
     if (free_.size() > 1) {
       auto smallest = std::min_element(
           free_.begin(), free_.end(),
-          [](const auto& a, const auto& b) { return a->capacity() < b->capacity(); });
+          [](const auto& a, const auto& b) { return a.kv->capacity() < b.kv->capacity(); });
       std::iter_swap(free_.begin(), smallest);
       free_.resize(1);
     }
-    if (free_.empty() || free_[0]->capacity() <= initial_cap_) {
+    if (free_.empty() || free_[0].kv->capacity() <= initial_cap_) {
       sp.ShrinkAtt(initial_cap_);
     }
   }
@@ -367,7 +386,11 @@ class KvPool {
   int max_ctx_ = 0;
   int initial_cap_ = 0;
   int short_streak_ = 0;
-  std::vector<std::unique_ptr<KvCache>> free_;
+  struct Entry {
+    std::unique_ptr<KvCache> kv;
+    std::vector<int32_t> prompt;
+  };
+  std::vector<Entry> free_;
 };
 
 struct ActiveSlot {
@@ -446,7 +469,7 @@ struct Engine::Impl {
     ActiveSlot& slot = active[idx];
     slot.FlushStream();
     slot.req->Finish(slot.BuildStats(Clock::now()));
-    kv_pool.Release(std::move(slot.kv));
+    kv_pool.Release(std::move(slot.kv), *slot.req);
     active.erase(active.begin() + static_cast<ptrdiff_t>(idx));
   }
 
@@ -472,7 +495,7 @@ struct Engine::Impl {
       }
       auto& slot = active.emplace_back();
       slot.req = std::move(req);
-      slot.kv = kv_pool.Acquire();
+      slot.kv = kv_pool.Acquire(slot.req->history);
       slot.t_prefill_start = Clock::now();
     }
     return true;

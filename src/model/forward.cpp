@@ -361,6 +361,7 @@ void ForwardBatch(const ModelWeights& model,
                                head_dim, items[t].pos, cfg.rope_freq_base);
   });
 
+  BatchToken selected[Scratchpad::kPrefillBatch];
   // 2. Transformer layers (reading each weight matrix ONCE for all `batch` tokens)
   for (int l = 0; l < cfg.num_layers; ++l) {
     const LayerWeights& lw = model.layers[static_cast<size_t>(l)];
@@ -397,6 +398,37 @@ void ForwardBatch(const ModelWeights& model,
       ApplyHeadsRopeAndNorm(kt, num_kv_heads, head_dim, ct, st, k_norm_w, cfg.rms_norm_eps);
       items[t].kv->Store(l, items[t].pos, kt, vt);
     });
+
+    // The last layer only needs K/V for non-output prompt rows. Compact
+    // residuals and queries in place after all stores, before attention.
+    if (l + 1 == cfg.num_layers) {
+      int outputs = 0;
+      for (int t = 0; t < batch; ++t) {
+        auto& kv = *items[t].kv;
+        kv.set_current_len(std::max(kv.current_len(), items[t].pos + 1));
+        outputs += items[t].logit_slot >= 0;
+      }
+      if (!outputs) return;
+      // Keep the original matmul family (packed vs matvec) for rounding.
+      const int keep = batch > kSmallBatchMax ? std::max(outputs, kSmallBatchMax + 1) : outputs;
+      if (keep < batch) {
+        int padding = keep - outputs;
+        int dst = 0;
+        for (int t = 0; t < batch; ++t) {
+          if (items[t].logit_slot < 0) {
+            if (!padding) continue;
+            --padding;
+          }
+          if (dst != t) {
+            std::copy_n(x + t * hidden, hidden, x + dst * hidden);
+            std::copy_n(q + t * q_dim, q_dim, q + dst * q_dim);
+          }
+          selected[dst++] = items[t];
+        }
+        items = selected;
+        batch = keep;
+      }
+    }
 
     // 2e. Causal GQA Attention per token against its own KvCache
     const int att_stride = sp.att_capacity;
@@ -461,11 +493,9 @@ void ForwardBatch(const ModelWeights& model,
     ProjectSharedInput(pool, hb, inter, &ffn_d, 1, q_buf, q_stride, batch, true);
   }
 
-  // Update cache lengths and normalize only rows requested by the LM head.
+  // Normalize only rows requested by the LM head.
   const float* out_norm_w = model.output_norm.AsF32();
   for (int t = 0; t < batch; ++t) {
-    auto& kv = *items[t].kv;
-    kv.set_current_len(std::max(kv.current_len(), items[t].pos + 1));
     const int slot = items[t].logit_slot;
     if (slot < 0) continue;
     float* xt = x + static_cast<size_t>(t) * hidden;

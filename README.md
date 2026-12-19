@@ -17,7 +17,7 @@ A lightweight, pure C++17, CPU-only GGUF inference engine for Tencent Hunyuan **
 - **Zero-Copy Loading**: Cross-platform read-only `mmap` (Win32 `MapViewOfFile` / POSIX `mmap`) directly maps GGUF v3 vocabularies and weights.
 - **Regex-Free Tokenizer**: Hand-written UTF-8 Unicode pre-tokenizer state machine + GPT-2 byte-level BPE with built-in Hy-MT translation and chat templates.
 - **High-Throughput Portable SIMD Kernels**:
-  - Native `Q2_0C`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `F32` support, with continuous batching + chunked prefill, dynamic on-demand Q8_0 KV cache (4K → 32K with auto-shrink), fused 4-head GQA INT8 attention, and fused `QKV`/`Gate+Up` scheduling.
+  - Native `Q2_0C`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `F32` support, with continuous batching + chunked prefill, dynamic on-demand Q8_0 KV cache (4K → 32K with auto-shrink), automatic KV prefix reuse, fused 4-head GQA INT8 attention, and fused `QKV`/`Gate+Up` scheduling.
 
   | Kernel Path | Highway Primitive (Instruction) | Highway Targets | Typical CPUs |
   | --- | --- | --- | --- |
