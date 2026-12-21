@@ -139,8 +139,8 @@ On Windows and macOS, we translate the [Gettysburg Address](tests/gettysburg.txt
 
 | Model | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
-| [`Hy-MT2-1.8B-2Bit`](https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF) | **422.8** | **69.7** |
-| [`Hy-MT3-1.8B-Q4_K_M`](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) | **237.0** | **29.2** |
+| [`Hy-MT2-1.8B-2Bit`](https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF) | **433.3** | **70.9** |
+| [`Hy-MT3-1.8B-Q4_K_M`](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) | **246.4** | **30.6** |
 | [`Hy-MT3-7B-Q4_K_M`](https://huggingface.co/tencent/Hy-MT3-7B-GGUF) | **57.1** | **7.2** |
 
 ## License
