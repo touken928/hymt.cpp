@@ -23,7 +23,7 @@ enum class GgmlType : uint32_t {
   Q6_K = 14,
   Q8_K = 15,
   BF16 = 30,
-  Q2_0C = 40,   // Hy-MT 2-bit per-channel symmetric quantization (512 weights / 130 bytes)
+  Q2_0C = 45,   // Hy-MT 2-bit per-channel symmetric quantization (512 weights / 130 bytes; llama.cpp PR #19357)
   STQ1_0 = 41,  // Reserved for 1-bit / ternary extensions
 };
 

@@ -203,7 +203,8 @@ bool GgufFile::Load(const std::string& path, std::string* out_error) {
       if (out_error) *out_error = "Truncated tensor type/offset";
       return false;
     }
-    d.type = static_cast<GgmlType>(ttype);
+    // Temporary compatibility for legacy Hy-MT2 2-bit exports using Q2_0C type ID 40.
+    d.type = (ttype == 40) ? GgmlType::Q2_0C : static_cast<GgmlType>(ttype);
     descs.push_back(std::move(d));
   }
 

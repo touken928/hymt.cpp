@@ -9,7 +9,7 @@
 
 </div>
 
-A lightweight, pure C++17, CPU-only GGUF inference engine for Tencent Hunyuan **HY-MT** translation models (`Hy-MT2-1.8B` / `Hy-MT3-1.8B` / `Hy-MT3-7B`, `hunyuan-dense` architecture), with [Google Highway](https://github.com/google/highway) as its sole third-party dependency. No `llama.cpp` required; portable across x64 (SSE4/AVX2/AVX-512), ARM64 (NEON/SVE), and RISC-V (RVV).
+A lightweight, pure C++17, CPU-only GGUF inference engine for Tencent Hunyuan **HY-MT** translation models (`Hy-MT3-1.8B` / `Hy-MT3-7B`, `hunyuan-dense` architecture), with [Google Highway](https://github.com/google/highway) as its sole third-party dependency. No `llama.cpp` required; portable across x64 (SSE4/AVX2/AVX-512), ARM64 (NEON/SVE), and RISC-V (RVV).
 
 ## Features
 
@@ -59,11 +59,11 @@ Run `--help` on either binary for full command-line options (model path, threads
 
 ```bash
 # CLI translation
-./build/hymt_cli -m models/Hy-MT2-1.8B-2Bit.gguf -t "Hello world!" -l Chinese
+./build/hymt_cli -m models/Hy-MT3-1.8B-2bit.gguf -t "Hello world!" -l Chinese
 ./build/hymt_cli --help
 
 # HTTP server (built-in streaming Web UI at http://127.0.0.1:8080/ + REST/SSE/OpenAI-compatible API)
-./build/hymt_server -m models/Hy-MT2-1.8B-2Bit.gguf --host 127.0.0.1 --port 8080
+./build/hymt_server -m models/Hy-MT3-1.8B-2bit.gguf --host 127.0.0.1 --port 8080
 ./build/hymt_server --help
 ```
 
@@ -71,7 +71,7 @@ Run `--help` on either binary for full command-line options (model path, threads
 
 ## Docker
 
-Multi-arch (`linux/amd64` and `linux/arm64`) images come bundled with `Hy-MT2-1.8B-2Bit.gguf` and start `hymt_server` on port `8080`:
+Multi-arch (`linux/amd64` and `linux/arm64`) images come bundled with `Hy-MT3-1.8B-2bit.gguf` and start `hymt_server` on port `8080`:
 
 ```bash
 docker run -d --name hymt -p 8080:8080 ghcr.io/touken928/hymt.cpp:latest
@@ -87,7 +87,7 @@ Then open `http://localhost:8080/` for the Web UI or call `/v1/translate` and `/
 
 int main() {
   std::string err;
-  auto engine = hymt::Engine::Load("models/Hy-MT2-1.8B-2Bit.gguf", {}, &err);
+  auto engine = hymt::Engine::Load("models/Hy-MT3-1.8B-2bit.gguf", {}, &err);
   if (!engine) {
     std::cerr << err << "\n";
     return 1;
@@ -110,7 +110,7 @@ pip install hymt-cpp
 ```python
 import hymt
 
-engine = hymt.Engine.load("models/Hy-MT2-1.8B-2Bit.gguf")
+engine = hymt.Engine.load("models/Hy-MT3-1.8B-2bit.gguf")
 
 # Thread-safe & automatically continuous-batched across threads (releases GIL)
 print(engine.translate("Hello world!", target_lang="Chinese"))
@@ -129,19 +129,19 @@ print(f"\n{stats.prefill_tok_per_sec:.1f} / {stats.decode_tok_per_sec:.1f} tok/s
 
 On Windows and macOS, we translate the [Gettysburg Address](tests/gettysburg.txt) from English to Chinese and report the median speed across five runs. We keep the published speed if the new median is within ±3% of it.
 
-**macOS · MacBook Air M5 (24 GB) · 8T**
+**macOS · MacBook Air M5 (24 GB) · 8T** *(outdated; measured on `Hy-MT2-1.8B-2Bit`)*
 
 | Model | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
-| [`Hy-MT2-1.8B-2Bit`](https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF) | **528.2** | **178.1** |
+| [`Hy-MT3-1.8B-2bit`](https://huggingface.co/AngelSlim/Hy-MT3-1.8B-2bit-GGUF) | **528.2** | **178.1** |
 
 **Win/WSL · Ryzen 7 PRO 5755G · 12T**
 
 | Model | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
-| [`Hy-MT2-1.8B-2Bit`](https://huggingface.co/tencent/Hy-MT2-1.8B-2Bit-GGUF) | **433.3** | **70.9** |
+| [`Hy-MT3-1.8B-2bit`](https://huggingface.co/AngelSlim/Hy-MT3-1.8B-2bit-GGUF) | **443.7** | **76.3** |
 | [`Hy-MT3-1.8B-Q4_K_M`](https://huggingface.co/tencent/Hy-MT3-1.8B-GGUF) | **246.4** | **30.6** |
-| [`Hy-MT3-7B-Q4_K_M`](https://huggingface.co/tencent/Hy-MT3-7B-GGUF) | **57.1** | **7.2** |
+| [`Hy-MT3-7B-Q4_K_M`](https://huggingface.co/tencent/Hy-MT3-7B-GGUF) | **61.3** | **8.0** |
 
 ## License
 
