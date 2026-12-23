@@ -52,38 +52,43 @@ bool BpeTokenizer::LoadFromGguf(const GgufFile& gguf, std::string* out_error) {
     token_types_.assign(id_to_token_.size(), 1);
   }
 
-  bos_id_ = static_cast<int32_t>(gguf.GetUInt("tokenizer.ggml.bos_token_id", 120000));
-  eos_id_ = static_cast<int32_t>(gguf.GetUInt("tokenizer.ggml.eos_token_id", 120020));
-  pad_id_ = static_cast<int32_t>(gguf.GetUInt("tokenizer.ggml.padding_token_id", 120002));
+  auto read_token_id = [&](const char* key) -> int32_t {
+    constexpr uint64_t kMissing = std::numeric_limits<uint64_t>::max();
+    uint64_t raw = gguf.GetUInt(key, kMissing);
+    if (raw == kMissing || raw >= id_to_token_.size()) return -1;
+    return static_cast<int32_t>(raw);
+  };
+  bos_id_ = read_token_id("tokenizer.ggml.bos_token_id");
+  eos_id_ = read_token_id("tokenizer.ggml.eos_token_id");
+  eot_id_ = read_token_id("tokenizer.ggml.eot_token_id");
+  pad_id_ = read_token_id("tokenizer.ggml.padding_token_id");
+  chat_template_ = ChatTemplate(gguf.GetString("tokenizer.chat_template"));
 
   // Collect special/control tokens (token_type == 3 CONTROL or 4 USER_DEFINED)
   special_tokens_.clear();
+  auto register_special = [&](int32_t id) {
+    if (id < 0 || static_cast<size_t>(id) >= id_to_token_.size() || id_to_token_[id].empty()) {
+      return;
+    }
+    for (const auto& e : special_tokens_) {
+      if (e.id == id) return;
+    }
+    special_tokens_.push_back({id_to_token_[id], id});
+  };
   for (size_t i = 0; i < id_to_token_.size(); ++i) {
-    if ((token_types_[i] == 3 || token_types_[i] == 4) && !id_to_token_[i].empty()) {
-      special_tokens_.push_back({id_to_token_[i], static_cast<int32_t>(i)});
+    if (token_types_[i] == 3 || token_types_[i] == 4) {
+      register_special(static_cast<int32_t>(i));
     }
   }
-  // Also explicitly register Hy-MT template markers if they have normal token_type
-  static const char* kKnownSpecials[] = {
-      "<｜hy_begin▁of▁sentence｜>",
-      "<｜hy_User｜>",
-      "<｜hy_Assistant｜>",
-      "<｜hy_place▁holder▁no▁2｜>",
-      "<｜hy_place▁holder▁no▁3｜>",
-      "<｜hy_place▁holder▁no▁8｜>",
-  };
-  for (const char* sp : kKnownSpecials) {
-    auto it = token_to_id_.find(sp);
-    if (it != token_to_id_.end()) {
-      int32_t id = it->second;
-      bool found = false;
-      for (const auto& e : special_tokens_) {
-        if (e.id == id) { found = true; break; }
-      }
-      if (!found) {
-        special_tokens_.push_back({it->first, id});
-      }
-    }
+  register_special(bos_id_);
+  register_special(eos_id_);
+  register_special(eot_id_);
+  register_special(pad_id_);
+  // Also register any `<...>` marker literals referenced by tokenizer.chat_template
+  // that exist in the vocabulary, even if a GGUF omits token_type metadata.
+  for (const std::string& marker : chat_template_.ExtractMarkerLiterals()) {
+    auto it = token_to_id_.find(marker);
+    if (it != token_to_id_.end()) register_special(it->second);
   }
   std::sort(special_tokens_.begin(), special_tokens_.end(),
             [](const SpecialEntry& a, const SpecialEntry& b) {
@@ -115,11 +120,12 @@ bool BpeTokenizer::LoadFromGguf(const GgufFile& gguf, std::string* out_error) {
 bool BpeTokenizer::IsSpecialToken(int32_t id) const {
   if (id < 0 || static_cast<size_t>(id) >= token_types_.size()) return false;
   return token_types_[id] == 3 || token_types_[id] == 4 ||
-         id == bos_id_ || id == eos_id_ || id == pad_id_;
+         id == bos_id_ || id == eos_id_ || id == eot_id_ || id == pad_id_;
 }
 
 bool BpeTokenizer::IsStopToken(int32_t id) const {
-  return id == eos_id_ || id == bos_id_;
+  if (id < 0) return false;
+  return id == eos_id_ || id == eot_id_ || id == bos_id_;
 }
 
 namespace {
@@ -456,16 +462,28 @@ std::string BpeTokenizer::Decode(const std::vector<int32_t>& ids, bool skip_spec
 
 std::string BpeTokenizer::FormatChatPrompt(const std::string& user_prompt,
                                            const std::string& system_prompt) const {
+  std::vector<ChatMessage> messages;
+  messages.reserve(system_prompt.empty() ? 1 : 2);
+  if (!system_prompt.empty()) {
+    messages.push_back({"system", system_prompt});
+  }
+  messages.push_back({"user", user_prompt});
+
   std::string prompt;
-  prompt.reserve(user_prompt.size() + system_prompt.size() + 128);
-  prompt.append("<｜hy_begin▁of▁sentence｜>");
+  if (!chat_template_.Empty() && chat_template_.Render(messages, /*add_generation_prompt=*/true, &prompt)) {
+    return prompt;
+  }
+
+  // Fallback when GGUF has no tokenizer.chat_template metadata.
+  prompt.reserve(user_prompt.size() + system_prompt.size() + 32);
+  if (bos_id_ >= 0 && static_cast<size_t>(bos_id_) < id_to_token_.size()) {
+    prompt.append(id_to_token_[bos_id_]);
+  }
   if (!system_prompt.empty()) {
     prompt.append(system_prompt);
-    prompt.append("<｜hy_place▁holder▁no▁3｜>");
+    prompt.push_back('\n');
   }
-  prompt.append("<｜hy_User｜>");
   prompt.append(user_prompt);
-  prompt.append("<｜hy_Assistant｜>");
   return prompt;
 }
 
@@ -479,14 +497,21 @@ std::string BpeTokenizer::FormatTranslatePrompt(const std::string& text,
       lang_lower == "zh-cn" || lang_lower == "zh-hans") {
     user_msg = "将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\n" + text;
   } else {
+    static constexpr struct {
+      const char* alias;
+      const char* display;
+    } kLangAliases[] = {
+        {"en", "English"}, {"ja", "Japanese"}, {"jp", "Japanese"},
+        {"ko", "Korean"},  {"kr", "Korean"},   {"fr", "French"},
+        {"de", "German"},  {"es", "Spanish"},  {"ru", "Russian"},
+    };
     std::string lang_display = target_lang;
-    if (lang_lower == "en") lang_display = "English";
-    else if (lang_lower == "ja" || lang_lower == "jp") lang_display = "Japanese";
-    else if (lang_lower == "ko" || lang_lower == "kr") lang_display = "Korean";
-    else if (lang_lower == "fr") lang_display = "French";
-    else if (lang_lower == "de") lang_display = "German";
-    else if (lang_lower == "es") lang_display = "Spanish";
-    else if (lang_lower == "ru") lang_display = "Russian";
+    for (const auto& entry : kLangAliases) {
+      if (lang_lower == entry.alias) {
+        lang_display = entry.display;
+        break;
+      }
+    }
     user_msg = "Translate the following segment into " + lang_display +
                ", without additional explanation.\n\n" + text;
   }

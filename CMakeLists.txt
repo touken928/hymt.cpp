@@ -63,6 +63,7 @@ target_link_libraries(hymt_gguf PRIVATE hymt_options)
 
 add_library(hymt_tokenizer STATIC
   src/tokenizer/bpe_tokenizer.cpp
+  src/tokenizer/chat_template.cpp
 )
 target_link_libraries(hymt_tokenizer PUBLIC hymt_gguf PRIVATE hymt_options)
 
@@ -140,4 +141,8 @@ if(HYMT_BUILD_TESTS)
     target_link_libraries(hymt_test_${test} PRIVATE hymt_model hymt_options)
     add_test(NAME ${test} COMMAND hymt_test_${test})
   endforeach()
+
+  add_executable(hymt_test_tokenizer tests/tokenizer.cpp)
+  target_link_libraries(hymt_test_tokenizer PRIVATE hymt_tokenizer hymt_options)
+  add_test(NAME tokenizer COMMAND hymt_test_tokenizer)
 endif()

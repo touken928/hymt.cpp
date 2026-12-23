@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gguf/gguf_parser.h"
+#include "tokenizer/chat_template.h"
 
 #include <cstdint>
 #include <string>
@@ -48,9 +49,11 @@ class BpeTokenizer {
   };
   std::vector<SpecialEntry> special_tokens_;
 
-  int32_t bos_id_ = 120000;
-  int32_t eos_id_ = 120020;
-  int32_t pad_id_ = 120002;
+  int32_t bos_id_ = -1;
+  int32_t eos_id_ = -1;
+  int32_t eot_id_ = -1;
+  int32_t pad_id_ = -1;
+  ChatTemplate chat_template_;
 
   // GPT-2 byte-level BPE lookup tables
   std::string byte_to_unicode_[256];
