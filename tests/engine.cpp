@@ -3,6 +3,8 @@
 #include "engine/translation.h"
 #include "tokenizer/bpe_tokenizer.h"
 
+#include <atomic>
+#include <memory>
 #include <thread>
 
 namespace {
@@ -15,30 +17,42 @@ bool CheckStream() {
     req.EmitBytes("A\xe4");
     req.history.push_back(3);
     req.EmitBytes("\xb8\xad");
-    req.Finish({1, 2});
+    req.Finish({1, 2, 0.0, 0.0, RequestFinishReason::Stop});
   });
   std::vector<std::string> chunks;
-  GenerateStats stats;
-  auto ids = req.Wait([&](const std::string& s) {
-    chunks.push_back(s);
+  RequestStats stats;
+  auto cb = [](std::string_view s, void* ud) -> bool {
+    static_cast<std::vector<std::string>*>(ud)->emplace_back(s);
     return true;
-  }, &stats);
+  };
+  auto ids = req.Wait(cb, &chunks, &stats);
   worker.join();
   return chunks == std::vector<std::string>{"A", "中"} &&
-         ids == std::vector<int32_t>{2, 3} && stats.generated_tokens == 2;
+         ids == std::vector<int32_t>{2, 3} && stats.generated_tokens == 2 &&
+         stats.finish_reason == RequestFinishReason::Stop;
 }
 
 bool CheckCancel() {
   Request req({1}, {}, 2, true, {});
   req.EmitBytes("first");
   req.EmitBytes("second");
-  req.Finish({});
+  req.Finish({1, 2, 0.0, 0.0, RequestFinishReason::Stop});
   int calls = 0;
-  req.Wait([&](const std::string&) {
-    ++calls;
+  RequestStats stats;
+  auto cb = [](std::string_view, void* ud) -> bool {
+    ++(*static_cast<int*>(ud));
     return false;
-  }, nullptr);
-  return calls == 1 && req.IsCancelled();
+  };
+  req.Wait(cb, &calls, &stats);
+  return calls == 1 && req.IsCancelled() && stats.finish_reason == RequestFinishReason::Cancelled;
+}
+
+bool CheckExternalCancel() {
+  auto flag = std::make_shared<std::atomic<bool>>(false);
+  Request req({1}, {}, 2, false, {}, flag);
+  if (req.IsCancelled()) return false;
+  flag->store(true, std::memory_order_relaxed);
+  return req.IsCancelled();
 }
 
 bool CheckCache() {
@@ -71,6 +85,7 @@ bool CheckFilter() {
 int main() {
   if (!CheckStream()) return 1;
   if (!CheckCancel()) return 2;
-  if (!CheckCache()) return 3;
-  if (!CheckFilter()) return 4;
+  if (!CheckExternalCancel()) return 3;
+  if (!CheckCache()) return 4;
+  if (!CheckFilter()) return 5;
 }

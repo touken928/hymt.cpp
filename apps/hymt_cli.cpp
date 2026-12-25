@@ -1,9 +1,10 @@
-#include "hymt/engine.h"
+#include "hymt/hymt.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -98,35 +99,41 @@ int main(int argc, char** argv) {
     return 1;
   }
 
-  std::string err;
-  auto engine = hymt::Engine::Load(model_path, eng_opts, &err);
-  if (!engine) {
-    std::cerr << "Failed to load model: " << err << "\n";
+  hymt::Engine engine;
+  if (auto st = hymt::Engine::Load(model_path, eng_opts, engine); !st.ok()) {
+    std::cerr << "Failed to load model: " << st.message() << "\n";
     return 1;
   }
 
-  const auto& info = engine->Info();
+  hymt::ModelInfo info;
+  engine.Info(info);
   std::fprintf(stderr,
-               "[hymt] Loaded %s (%s) | layers=%d dim=%d heads=%d/%d vocab=%d | SIMD=%s\n",
-               info.name.c_str(), info.architecture.c_str(),
+               "[hymt] Loaded %.*s (%.*s) | layers=%d dim=%d heads=%d/%d vocab=%d | SIMD=%s\n",
+               static_cast<int>(info.name.size()), info.name.data(),
+               static_cast<int>(info.architecture.size()), info.architecture.data(),
                info.num_layers, info.hidden_size, info.num_heads, info.num_kv_heads,
-               info.vocab_size, engine->SimdTargetName().c_str());
+               info.vocab_size, engine.SimdTargetName());
 
-  auto stream_cb = [](const std::string& piece) -> bool {
+  auto stream_cb = [](std::string_view piece) -> bool {
     std::cout << piece << std::flush;
     return true;
   };
 
   hymt::GenerateStats stats;
+  hymt::Status st = hymt::Status::Ok();
   if (!raw_prompt.empty()) {
-    engine->Chat(raw_prompt, "", gen_opts, stream_cb, &stats);
+    st = engine.ChatStream(raw_prompt, stream_cb, "", gen_opts, nullptr, &stats);
   } else {
     if (text.empty()) {
       text = "人工智能正在深刻改变软件开发与跨语言交流的方式。";
     }
-    engine->Translate(text, lang, gen_opts, stream_cb, &stats);
+    st = engine.TranslateStream(text, lang, stream_cb, gen_opts, nullptr, &stats);
   }
   std::cout << "\n";
+  if (!st.ok() && st.code() != hymt::ErrorCode::Cancelled) {
+    std::cerr << "Generation failed: " << st.message() << "\n";
+    return 1;
+  }
 
   std::fprintf(stderr,
                "[hymt] prefill: %d tok in %.1f ms (%.1f tok/s) | decode: %d tok in %.1f ms (%.1f tok/s)\n",

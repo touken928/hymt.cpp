@@ -8,7 +8,7 @@
 
 namespace hymt {
 
-Sampler::Sampler(const std::vector<int32_t>& history, const GenerateOptions& options)
+Sampler::Sampler(const std::vector<int32_t>& history, const SamplingParams& options)
     : history_(history), opts_(options), rng_state_(options.seed ? options.seed : 0x9E3779B97F4A7C15ULL) {}
 
 float Sampler::NextFloat01() {

@@ -41,7 +41,7 @@ void Request::EmitBytes(std::string_view bytes) {
   cv.notify_one();
 }
 
-void Request::Finish(const GenerateStats& st) {
+void Request::Finish(const RequestStats& st) {
   {
     std::lock_guard<std::mutex> lk(mu);
     if (!IsCancelled() && !utf8_pending.empty()) chunks.push_back(std::move(utf8_pending));
@@ -51,8 +51,8 @@ void Request::Finish(const GenerateStats& st) {
   cv.notify_one();
 }
 
-std::vector<int32_t> Request::Wait(const std::function<bool(const std::string&)>& stream_cb,
-                                   GenerateStats* out_stats) {
+std::vector<int32_t> Request::Wait(StreamFn stream_cb, void* user_data, RequestStats* out_stats) {
+  bool cancelled_by_cb = false;
   std::unique_lock<std::mutex> lk(mu);
   for (;;) {
     cv.wait(lk, [&] { return done || !chunks.empty(); });
@@ -60,15 +60,20 @@ std::vector<int32_t> Request::Wait(const std::function<bool(const std::string&)>
     std::string chunk = std::move(chunks.front());
     chunks.pop_front();
 
+    if (!stream_cb) continue;
     lk.unlock();
-    const bool keep_going = stream_cb(chunk);
-    if (!keep_going) cancelled.store(true, std::memory_order_relaxed);
+    const bool keep_going = stream_cb(chunk, user_data);
+    if (!keep_going) {
+      cancelled_by_cb = true;
+      cancelled.store(true, std::memory_order_relaxed);
+    }
     lk.lock();
     if (!keep_going) {
       cv.wait(lk, [&] { return done; });
       break;
     }
   }
+  if (cancelled_by_cb) stats.finish_reason = RequestFinishReason::Cancelled;
   if (out_stats) *out_stats = stats;
   return {history.begin() + prompt_len, history.end()};
 }

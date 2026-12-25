@@ -1,15 +1,15 @@
-#include "hymt/engine.h"
+#include "hymt/hymt.hpp"
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
-#include <nanobind/stl/unique_ptr.h>
 #include <nanobind/stl/vector.h>
 
 #include <exception>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -34,9 +34,15 @@ hymt::GenerateOptions MakeGenOptions(int max_new_tokens,
   return opts;
 }
 
+void ThrowIfError(const hymt::Status& st, bool allow_cancelled = false) {
+  if (st.ok()) return;
+  if (allow_cancelled && st.code() == hymt::ErrorCode::Cancelled) return;
+  throw std::runtime_error(st.message().empty() ? st.code_name() : std::string(st.message()));
+}
+
 // Decode raw UTF-8 bytes into Python str using errors='replace' so truncated or
 // single-byte BPE tokens never raise UnicodeDecodeError across the C++/Python boundary.
-nb::str DecodeUtf8Replace(const std::string& s) {
+nb::str DecodeUtf8Replace(std::string_view s) {
   PyObject* obj = PyUnicode_DecodeUTF8(s.data(), static_cast<Py_ssize_t>(s.size()), "replace");
   if (!obj) {
     throw nb::python_error();
@@ -44,44 +50,36 @@ nb::str DecodeUtf8Replace(const std::string& s) {
   return nb::steal<nb::str>(obj);
 }
 
-// Wraps an optional Python stream callback so it safely acquires the GIL per chunk
-// while C++ inference executes with the GIL released.
-std::function<bool(const std::string&)> WrapStreamCallback(
-    const std::optional<nb::callable>& py_cb,
-    std::exception_ptr& cb_err) {
-  if (!py_cb.has_value()) {
-    return nullptr;
-  }
-  const nb::callable* cb_ptr = &(*py_cb);
-  return [cb_ptr, &cb_err](const std::string& piece) -> bool {
-    nb::gil_scoped_acquire gil;
-    try {
-      nb::object ret = (*cb_ptr)(DecodeUtf8Replace(piece));
-      if (ret.is_none()) {
-        return true;
-      }
-      return nb::cast<bool>(ret);
-    } catch (...) {
-      cb_err = std::current_exception();
-      return false;
-    }
-  };
-}
-
-template <typename Fn>
-nb::object RunWithStream(const std::optional<nb::callable>& stream_cb,
+template <typename Result, typename RunNoStream, typename RunStream>
+nb::object RunGeneration(const std::optional<nb::callable>& stream_cb,
                          bool return_stats,
-                         Fn&& fn) {
+                         RunNoStream&& run_no_stream,
+                         RunStream&& run_stream) {
   hymt::GenerateStats stats;
   std::exception_ptr cb_err;
-  auto cb = WrapStreamCallback(stream_cb, cb_err);
-  using Result = decltype(fn(std::move(cb), &stats));
   Result out;
+  hymt::Status st = hymt::Status::Ok();
   {
     nb::gil_scoped_release release;
-    out = fn(std::move(cb), &stats);
+    if (!stream_cb.has_value()) {
+      st = run_no_stream(out, &stats);
+    } else {
+      const nb::callable* cb_ptr = &(*stream_cb);
+      auto cb = [cb_ptr, &cb_err](std::string_view piece) -> bool {
+        nb::gil_scoped_acquire gil;
+        try {
+          nb::object ret = (*cb_ptr)(DecodeUtf8Replace(piece));
+          return ret.is_none() ? true : nb::cast<bool>(ret);
+        } catch (...) {
+          cb_err = std::current_exception();
+          return false;
+        }
+      };
+      st = run_stream(cb, out, &stats);
+    }
   }
   if (cb_err) std::rethrow_exception(cb_err);
+  ThrowIfError(st, /*allow_cancelled=*/true);
 
   nb::object py_out;
   if constexpr (std::is_same_v<Result, std::string>) {
@@ -128,8 +126,9 @@ NB_MODULE(_hymt, m) {
       });
 
   nb::class_<hymt::ModelInfo>(m, "ModelInfo")
-      .def_ro("architecture", &hymt::ModelInfo::architecture)
-      .def_ro("name", &hymt::ModelInfo::name)
+      .def_prop_ro("architecture",
+                   [](const hymt::ModelInfo& info) { return std::string(info.architecture); })
+      .def_prop_ro("name", [](const hymt::ModelInfo& info) { return std::string(info.name); })
       .def_ro("num_layers", &hymt::ModelInfo::num_layers)
       .def_ro("hidden_size", &hymt::ModelInfo::hidden_size)
       .def_ro("intermediate_size", &hymt::ModelInfo::intermediate_size)
@@ -140,8 +139,8 @@ NB_MODULE(_hymt, m) {
       .def_ro("max_position_embeddings", &hymt::ModelInfo::max_position_embeddings)
       .def_ro("rope_freq_base", &hymt::ModelInfo::rope_freq_base)
       .def("__repr__", [](const hymt::ModelInfo& info) {
-        return "ModelInfo(name='" + info.name + "', architecture='" + info.architecture +
-               "', layers=" + std::to_string(info.num_layers) +
+        return "ModelInfo(name='" + std::string(info.name) + "', architecture='" +
+               std::string(info.architecture) + "', layers=" + std::to_string(info.num_layers) +
                ", dim=" + std::to_string(info.hidden_size) + ")";
       });
 
@@ -154,20 +153,18 @@ NB_MODULE(_hymt, m) {
           [](const std::string& gguf_path,
              int num_threads,
              int max_context,
-             int max_batch) -> std::unique_ptr<hymt::Engine> {
+             int max_batch) -> hymt::Engine {
             hymt::EngineOptions opts;
             opts.num_threads = num_threads;
             opts.max_context = max_context;
             opts.max_batch = max_batch;
-            std::string err;
-            std::unique_ptr<hymt::Engine> engine;
+            hymt::Engine engine;
+            hymt::Status st = hymt::Status::Ok();
             {
               nb::gil_scoped_release release;
-              engine = hymt::Engine::Load(gguf_path, opts, &err);
+              st = hymt::Engine::Load(gguf_path, opts, engine);
             }
-            if (!engine) {
-              throw std::runtime_error(err.empty() ? "Failed to load GGUF model" : err);
-            }
+            ThrowIfError(st);
             return engine;
           },
           nb::arg("gguf_path"),
@@ -190,9 +187,14 @@ NB_MODULE(_hymt, m) {
              bool return_stats) -> nb::object {
             const auto opts =
                 MakeGenOptions(max_new_tokens, temperature, top_k, top_p, repetition_penalty, seed);
-            return RunWithStream(stream_cb, return_stats, [&](auto cb, auto* stats) {
-              return self.Translate(text, target_lang, opts, std::move(cb), stats);
-            });
+            return RunGeneration<std::string>(
+                stream_cb, return_stats,
+                [&](std::string& out, hymt::GenerateStats* stats) {
+                  return self.Translate(text, target_lang, out, opts, stats);
+                },
+                [&](auto& cb, std::string& out, hymt::GenerateStats* stats) {
+                  return self.TranslateStream(text, target_lang, cb, opts, &out, stats);
+                });
           },
           nb::arg("text"),
           nb::arg("target_lang") = "English",
@@ -220,9 +222,14 @@ NB_MODULE(_hymt, m) {
              bool return_stats) -> nb::object {
             const auto opts =
                 MakeGenOptions(max_new_tokens, temperature, top_k, top_p, repetition_penalty, seed);
-            return RunWithStream(stream_cb, return_stats, [&](auto cb, auto* stats) {
-              return self.Chat(user_prompt, system_prompt, opts, std::move(cb), stats);
-            });
+            return RunGeneration<std::string>(
+                stream_cb, return_stats,
+                [&](std::string& out, hymt::GenerateStats* stats) {
+                  return self.Chat(user_prompt, out, system_prompt, opts, stats);
+                },
+                [&](auto& cb, std::string& out, hymt::GenerateStats* stats) {
+                  return self.ChatStream(user_prompt, cb, system_prompt, opts, &out, stats);
+                });
           },
           nb::arg("user_prompt"),
           nb::arg("system_prompt") = "",
@@ -249,9 +256,15 @@ NB_MODULE(_hymt, m) {
              bool return_stats) -> nb::object {
             const auto opts =
                 MakeGenOptions(max_new_tokens, temperature, top_k, top_p, repetition_penalty, seed);
-            return RunWithStream(stream_cb, return_stats, [&](auto cb, auto* stats) {
-              return self.GenerateTokens(prompt_tokens, opts, std::move(cb), stats);
-            });
+            return RunGeneration<std::vector<int32_t>>(
+                stream_cb, return_stats,
+                [&](std::vector<int32_t>& out, hymt::GenerateStats* stats) {
+                  return self.GenerateTokens(prompt_tokens, out, opts, stats);
+                },
+                [&](auto& cb, std::vector<int32_t>& out, hymt::GenerateStats* stats) {
+                  return self.GenerateTokensStream(prompt_tokens.data(), prompt_tokens.size(), cb,
+                                                   opts, &out, stats);
+                });
           },
           nb::arg("prompt_tokens"),
           nb::kw_only(),
@@ -263,19 +276,38 @@ NB_MODULE(_hymt, m) {
           nb::arg("seed") = kDefGen.seed,
           nb::arg("stream_cb") = nb::none(),
           nb::arg("return_stats") = false)
-      .def_prop_ro("info", &hymt::Engine::Info, nb::rv_policy::reference_internal)
-      .def_prop_ro("simd_target_name", &hymt::Engine::SimdTargetName)
-      .def("encode", &hymt::Engine::Encode, nb::arg("text"), nb::arg("parse_special") = true)
+      .def_prop_ro(
+          "info",
+          [](const hymt::Engine& self) {
+            hymt::ModelInfo info;
+            ThrowIfError(self.Info(info));
+            return info;
+          },
+          nb::keep_alive<0, 1>())
+      .def_prop_ro("simd_target_name",
+                   [](const hymt::Engine& self) { return std::string(self.SimdTargetName()); })
+      .def(
+          "encode",
+          [](const hymt::Engine& self, const std::string& text, bool parse_special) {
+            std::vector<int32_t> out;
+            ThrowIfError(self.Encode(text, out, parse_special));
+            return out;
+          },
+          nb::arg("text"), nb::arg("parse_special") = true)
       .def(
           "decode",
           [](const hymt::Engine& self, const std::vector<int32_t>& tokens) {
-            return DecodeUtf8Replace(self.Decode(tokens));
+            std::string out;
+            ThrowIfError(self.Decode(tokens, out));
+            return DecodeUtf8Replace(out);
           },
           nb::arg("tokens"))
       .def(
           "decode_token",
           [](const hymt::Engine& self, int32_t token_id) {
-            return DecodeUtf8Replace(self.DecodeToken(token_id));
+            std::string_view piece;
+            ThrowIfError(self.DecodeToken(token_id, piece));
+            return DecodeUtf8Replace(piece);
           },
           nb::arg("token_id"));
 }

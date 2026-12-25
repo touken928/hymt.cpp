@@ -46,7 +46,7 @@ bool Check(GgmlType type, int cols, int batch) {
   head.Init(w, pool);
   std::vector<int32_t> history(128);
   std::iota(history.begin(), history.end(), rows - 128);
-  GenerateOptions opts;
+  SamplingParams opts;
   opts.repetition_penalty = 4.f;
   Sampler sampler(history, opts);
   std::vector<LmHeadInput> req(batch, {sampler});
@@ -128,7 +128,7 @@ bool CheckBuckets() {
   head.Init(w, pool, &buckets);
 
   std::vector<int32_t> history{399};
-  GenerateOptions opts;
+  SamplingParams opts;
   opts.repetition_penalty = 4.f;
   Sampler sampler(history, opts);
   std::fill_n(sp.xb.get(), cols, 1.f);
@@ -207,7 +207,7 @@ bool CheckLargeOnlineTopK() {
 
   std::vector<int32_t> history;
   for (int i = 0; i < 128; ++i) history.push_back((i * 157) % rows);
-  GenerateOptions opts;
+  SamplingParams opts;
   opts.repetition_penalty = 2.5f;
   Sampler sampler(history, opts);
 

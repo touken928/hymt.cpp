@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(hymt_cpu LANGUAGES CXX)
+project(hymt_cpu LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,9 +11,10 @@ endif()
 
 option(HYMT_STATIC_CRT "Statically link MSVC runtime library (/MT)" ON)
 option(HYMT_BUILD_APPS "Build hymt_cli and hymt_server executables" ON)
+option(HYMT_BUILD_SHARED "Build shared C ABI library (libhymt)" OFF)
 option(HYMT_BUILD_PYTHON "Build Python bindings via nanobind" OFF)
 
-if(HYMT_BUILD_PYTHON)
+if(HYMT_BUILD_PYTHON OR HYMT_BUILD_SHARED)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
@@ -33,6 +34,12 @@ endif()
 target_compile_options(hymt_options INTERFACE ${HYMT_NATIVE_FLAGS})
 if(WIN32)
   target_compile_definitions(hymt_options INTERFACE NOMINMAX _CRT_SECURE_NO_WARNINGS)
+endif()
+
+# Hide internal C++ / Highway symbols so shared C ABI exports only hymt_*.
+if(HYMT_BUILD_SHARED AND NOT MSVC)
+  set(CMAKE_CXX_VISIBILITY_PRESET hidden)
+  set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 endif()
 
 # Third-party: Google Highway (core + minimal thread_pool/topology)
@@ -58,7 +65,7 @@ if(MINGW)
   endif()
 endif()
 
-# Core inference library (layered acyclic DAG: gguf -> tokenizer/model -> core)
+# Internal inference libraries (layered acyclic DAG, decoupled from public headers)
 add_library(hymt_gguf STATIC
   src/gguf/mmap_file.cpp
   src/gguf/gguf_parser.cpp
@@ -92,19 +99,57 @@ add_library(hymt_model STATIC
   src/model/lm_head.cpp
   src/model/sampler.cpp
 )
-target_include_directories(hymt_model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(hymt_model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(hymt_model
   PUBLIC  hymt_gguf hymt_kernels hwy_thread_pool
   PRIVATE hymt_options
 )
 
-add_library(hymt_core STATIC
-  src/engine.cpp
+add_library(hymt_engine_internal STATIC
+  src/engine/engine.cpp
   src/engine/request.cpp
   src/engine/translation.cpp
 )
+target_include_directories(hymt_engine_internal PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(hymt_engine_internal PRIVATE hymt_options hymt_model hymt_tokenizer)
+
+# Public C ABI static library (sole binary boundary; C++ headers wrap hymt/hymt.h)
+add_library(hymt_core STATIC
+  src/c_api.cpp
+)
 target_include_directories(hymt_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(hymt_core PRIVATE hymt_options hymt_model hymt_tokenizer)
+target_link_libraries(hymt_core PRIVATE hymt_options hymt_engine_internal)
+
+# Optional shared C ABI library (libhymt.so / libhymt.dylib / hymt.dll)
+if(HYMT_BUILD_SHARED)
+  add_library(hymt SHARED
+    src/c_api.cpp
+  )
+  target_include_directories(hymt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_definitions(hymt
+    PRIVATE HYMT_C_EXPORTS
+    INTERFACE HYMT_C_SHARED
+  )
+  target_link_libraries(hymt PRIVATE hymt_options hymt_engine_internal)
+  set_target_properties(hymt PROPERTIES
+    C_VISIBILITY_PRESET hidden
+    CXX_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+  )
+  if(APPLE)
+    set_target_properties(hymt PROPERTIES INSTALL_NAME_DIR "@rpath")
+    target_link_options(hymt PRIVATE
+      "-Wl,-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/cmake/hymt.exp"
+    )
+  elseif(UNIX)
+    target_link_options(hymt PRIVATE
+      "-Wl,--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cmake/hymt.map"
+      "-Wl,--exclude-libs,ALL"
+    )
+  endif()
+else()
+  add_library(hymt ALIAS hymt_core)
+endif()
 
 # CLI & HTTP server executables
 if(HYMT_BUILD_APPS)
@@ -155,6 +200,24 @@ if(HYMT_BUILD_TESTS)
   add_test(NAME tokenizer COMMAND hymt_test_tokenizer)
 
   add_executable(hymt_test_engine tests/engine.cpp)
-  target_link_libraries(hymt_test_engine PRIVATE hymt_core hymt_model hymt_tokenizer hymt_options)
+  target_link_libraries(hymt_test_engine PRIVATE hymt_engine_internal hymt_model hymt_tokenizer hymt_options)
   add_test(NAME engine COMMAND hymt_test_engine)
+
+  # Strict C99 ABI test compiled with a C compiler against the public C ABI target.
+  add_executable(hymt_test_c_api tests/c_api.c)
+  target_link_libraries(hymt_test_c_api PRIVATE hymt)
+  set_target_properties(hymt_test_c_api PROPERTIES
+    C_STANDARD 99
+    C_STANDARD_REQUIRED ON
+    C_EXTENSIONS OFF
+  )
+  if(NOT MSVC)
+    target_compile_options(hymt_test_c_api PRIVATE -Wall -Wextra -Werror -pedantic)
+  endif()
+  add_test(NAME c_api COMMAND hymt_test_c_api)
+
+  # Header-only C++17 wrapper test compiled under -fno-exceptions -fno-rtti.
+  add_executable(hymt_test_cpp_api tests/cpp_api.cpp)
+  target_link_libraries(hymt_test_cpp_api PRIVATE hymt hymt_options)
+  add_test(NAME cpp_api COMMAND hymt_test_cpp_api)
 endif()

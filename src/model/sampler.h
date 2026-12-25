@@ -1,17 +1,25 @@
 #pragma once
 
-#include "hymt/engine.h"
-
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
 namespace hymt {
 
+struct SamplingParams {
+  int max_new_tokens = -1;
+  float temperature = 0.0f;
+  int top_k = 20;
+  float top_p = 0.8f;
+  float repetition_penalty = 1.05f;
+  uint64_t seed = 42;
+};
+
 // One sampler per request. The history must outlive the sampler.
 class Sampler {
  public:
-  Sampler(const std::vector<int32_t>& history, const GenerateOptions& options);
+  Sampler(const std::vector<int32_t>& history, const SamplingParams& options);
 
   bool IsGreedy() const { return opts_.temperature <= 0.0f || opts_.top_k == 1; }
   float RepetitionPenalty() const { return opts_.repetition_penalty; }
@@ -33,7 +41,7 @@ class Sampler {
  private:
   float NextFloat01();
   const std::vector<int32_t>& history_;
-  const GenerateOptions opts_;
+  const SamplingParams opts_;
   uint64_t rng_state_;
 };
 

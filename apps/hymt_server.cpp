@@ -1,4 +1,4 @@
-#include "hymt/engine.h"
+#include "hymt/hymt.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -15,6 +15,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -288,7 +289,7 @@ inline bool Parse(const std::string& text, Value& out) {
   return p.Parse(out);
 }
 
-inline std::string Escape(const std::string& s) {
+inline std::string Escape(std::string_view s) {
   std::string out;
   out.reserve(s.size() + 8);
   for (unsigned char c : s) {
@@ -314,7 +315,7 @@ inline std::string Escape(const std::string& s) {
   return out;
 }
 
-inline std::string Quote(const std::string& s) {
+inline std::string Quote(std::string_view s) {
   return "\"" + Escape(s) + "\"";
 }
 
@@ -963,13 +964,12 @@ bool ReadHttpRequest(SocketFd fd, HttpRequest& req) {
 }
 
 struct ServerContext {
-  std::unique_ptr<hymt::Engine> engine;
+  hymt::Engine engine;
+  hymt::ModelInfo info;
   std::string model_id;
-  int max_context = 0;
 
-  const char* FinishReason(const hymt::GenerateOptions& opts, const hymt::GenerateStats& stats) const {
-    const bool capped = opts.max_new_tokens != -1 && stats.generated_tokens >= opts.max_new_tokens;
-    return capped || stats.generated_tokens >= max_context - stats.prompt_tokens ? "length" : "stop";
+  const char* FinishReason(const hymt::GenerateStats& stats) const {
+    return stats.finish_reason == hymt::FinishReason::Length ? "length" : "stop";
   }
 
   std::atomic<uint64_t> req_counter{0};
@@ -1043,28 +1043,29 @@ void HandleTranslate(SocketFd fd, ServerContext& ctx, const hymt_json::Value& re
   hymt::GenerateStats stats;
 
   if (!stream) {
-    std::string translation = ctx.engine->Translate(text, target_lang, opts, nullptr, &stats);
+    std::string translation;
+    ctx.engine.Translate(text, target_lang, translation, opts, &stats);
     std::string body = "{\"translation\":" + hymt_json::Quote(translation) +
-                       ",\"finish_reason\":" + hymt_json::Quote(ctx.FinishReason(opts, stats)) +
+                       ",\"finish_reason\":" + hymt_json::Quote(ctx.FinishReason(stats)) +
                        ",\"usage\":" + FormatUsageJson(stats) +
                        ",\"timings\":" + FormatTimingsJson(stats) + "}";
     SendJsonResponse(fd, 200, "OK", body);
   } else {
     if (!SendSseHeaders(fd)) return;
     bool client_ok = true;
-    ctx.engine->Translate(
-        text, target_lang, opts,
-        [&](const std::string& piece) -> bool {
+    ctx.engine.TranslateStream(
+        text, target_lang,
+        [&](std::string_view piece) -> bool {
           if (!piece.empty() && !SendSseData(fd, "{\"delta\":" + hymt_json::Quote(piece) + "}")) {
             client_ok = false;
             return false;
           }
           return true;
         },
-        &stats);
+        opts, nullptr, &stats);
     if (client_ok) {
       SendSseData(fd, "{\"done\":true,\"finish_reason\":" +
-                          hymt_json::Quote(ctx.FinishReason(opts, stats)) +
+                          hymt_json::Quote(ctx.FinishReason(stats)) +
                           ",\"usage\":" + FormatUsageJson(stats) +
                           ",\"timings\":" + FormatTimingsJson(stats) + "}");
       SendSseData(fd, "[DONE]");
@@ -1082,7 +1083,8 @@ void HandleChatCompletions(SocketFd fd, ServerContext& ctx, const hymt_json::Val
   const bool stream = req.GetBool("stream", false);
   const hymt::GenerateOptions opts = ParseGenOptions(req);
   const std::string prompt_str = FormatOpenAiMessages(msgs->arr);
-  const auto prompt_ids = ctx.engine->Encode(prompt_str, true);
+  std::vector<int32_t> prompt_ids;
+  ctx.engine.Encode(prompt_str, prompt_ids, true);
 
   const uint64_t id_num = ++ctx.req_counter;
   const int64_t created = static_cast<int64_t>(std::time(nullptr));
@@ -1091,9 +1093,11 @@ void HandleChatCompletions(SocketFd fd, ServerContext& ctx, const hymt_json::Val
   hymt::GenerateStats stats;
 
   if (!stream) {
-    auto out_ids = ctx.engine->GenerateTokens(prompt_ids, opts, nullptr, &stats);
-    std::string content = ctx.engine->Decode(out_ids);
-    const char* finish_reason = ctx.FinishReason(opts, stats);
+    std::vector<int32_t> out_ids;
+    ctx.engine.GenerateTokens(prompt_ids, out_ids, opts, &stats);
+    std::string content;
+    ctx.engine.Decode(out_ids, content);
+    const char* finish_reason = ctx.FinishReason(stats);
 
     std::ostringstream oss;
     oss << "{\"id\":" << hymt_json::Quote(cmpl_id)
@@ -1123,19 +1127,19 @@ void HandleChatCompletions(SocketFd fd, ServerContext& ctx, const hymt_json::Val
     if (!send_chunk("{\"role\":\"assistant\"}", "null")) return;
 
     bool client_ok = true;
-    ctx.engine->GenerateTokens(
-        prompt_ids, opts,
-        [&](const std::string& piece) -> bool {
+    ctx.engine.GenerateTokensStream(
+        prompt_ids.data(), prompt_ids.size(),
+        [&](std::string_view piece) -> bool {
           if (!piece.empty() && !send_chunk("{\"content\":" + hymt_json::Quote(piece) + "}", "null")) {
             client_ok = false;
             return false;
           }
           return true;
         },
-        &stats);
+        opts, nullptr, &stats);
 
     if (client_ok) {
-      const char* finish_reason = ctx.FinishReason(opts, stats);
+      const char* finish_reason = ctx.FinishReason(stats);
       send_chunk("{}", std::string("\"") + finish_reason + "\"",
                  ",\"usage\":" + FormatUsageJson(stats));
       SendSseData(fd, "[DONE]");
@@ -1169,10 +1173,9 @@ void HandleClient(SocketFd fd, ServerContext* ctx) {
   }
 
   if (req.method == "GET" && req.path == "/health") {
-    const auto& info = ctx->engine->Info();
     std::string body = "{\"status\":\"ok\",\"model\":" + hymt_json::Quote(ctx->model_id) +
-                       ",\"architecture\":" + hymt_json::Quote(info.architecture) +
-                       ",\"simd\":" + hymt_json::Quote(ctx->engine->SimdTargetName()) + "}";
+                       ",\"architecture\":" + hymt_json::Quote(ctx->info.architecture) +
+                       ",\"simd\":" + hymt_json::Quote(ctx->engine.SimdTargetName()) + "}";
     SendJsonResponse(fd, 200, "OK", body);
     CloseSocket(fd);
     return;
@@ -1288,16 +1291,12 @@ int main(int argc, char** argv) {
   }
 
   ServerContext ctx;
-  std::string err;
-  ctx.engine = hymt::Engine::Load(model_path, eng_opts, &err);
-  if (!ctx.engine) {
-    std::cerr << "Failed to load model: " << err << "\n";
+  if (auto st = hymt::Engine::Load(model_path, eng_opts, ctx.engine); !st.ok()) {
+    std::cerr << "Failed to load model: " << st.message() << "\n";
     return 1;
   }
+  ctx.engine.Info(ctx.info);
   ctx.model_id = ExtractModelId(model_path);
-  ctx.max_context = std::clamp(
-      eng_opts.max_context > 0 ? eng_opts.max_context : hymt::EngineOptions{}.max_context,
-      2, std::max(2, ctx.engine->Info().max_position_embeddings));
 
 #ifdef _WIN32
   WSADATA wsa{};
@@ -1341,14 +1340,13 @@ int main(int argc, char** argv) {
   std::signal(SIGINT, HandleSignal);
   std::signal(SIGTERM, HandleSignal);
 
-  const auto& info = ctx.engine->Info();
   std::fprintf(stderr,
-               "[hymt_server] Loaded %s (%s) | SIMD=%s | max_batch=%d\n"
+               "[hymt_server] Loaded %s (%.*s) | SIMD=%s | max_batch=%d\n"
                "[hymt_server] Web UI:    http://%s:%d/\n"
                "[hymt_server] Endpoints: GET /, GET /health, GET /v1/models, POST /v1/translate, POST /v1/chat/completions\n",
-               ctx.model_id.c_str(), info.architecture.c_str(),
-               ctx.engine->SimdTargetName().c_str(), std::max(1, eng_opts.max_batch),
-               host.c_str(), port);
+               ctx.model_id.c_str(), static_cast<int>(ctx.info.architecture.size()),
+               ctx.info.architecture.data(), ctx.engine.SimdTargetName(),
+               std::max(1, eng_opts.max_batch), host.c_str(), port);
   std::fflush(stderr);
 
   while (g_running.load()) {
