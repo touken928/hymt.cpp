@@ -9,46 +9,47 @@
 
 </div>
 
-A lightweight, pure C++17, CPU-only GGUF inference engine for Tencent Hunyuan **HY-MT** translation models (`Hy-MT3-1.8B` / `Hy-MT3-7B`, `hunyuan-dense` architecture), with [Google Highway](https://github.com/google/highway) as its sole third-party dependency. No `llama.cpp` required; portable across x64 (SSE4/AVX2/AVX-512), ARM64 (NEON/SVE), and RISC-V (RVV).
+A lightweight C++17 CPU inference engine for Tencent **HY-MT** translation models (`Hy-MT3-1.8B` / `Hy-MT3-7B`). [Google Highway](https://github.com/google/highway) is its only native dependency.
 
 ## Features
 
-- **Single Dependency**: Only depends on `third_party/highway` for multi-target SIMD dynamic dispatch, 64-byte aligned allocation, and `hwy::ThreadPool`.
-- **Zero-Copy Loading**: Cross-platform read-only `mmap` (Win32 `MapViewOfFile` / POSIX `mmap`) directly maps GGUF v3 vocabularies and weights.
-- **Regex-Free Tokenizer**: Hand-written UTF-8 Unicode pre-tokenizer state machine + GPT-2 byte-level BPE with built-in Hy-MT translation and chat templates.
-- **High-Throughput Portable SIMD Kernels**:
-  - Native `Q2_0C`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `F32` support, with continuous batching + chunked prefill, dynamic on-demand Q8_0 KV cache (4K → 32K with auto-shrink), automatic KV prefix reuse, fused 4-head GQA INT8 attention, and fused `QKV`/`Gate+Up` scheduling.
+- **GGUF v2/v3** — Read-only memory mapping on Windows and POSIX.
+- **Tokenizer** — Regex-free Unicode scanning, byte-level BPE and cached GGUF chat templates.
+- **Continuous batching** — Chunked prefill, dynamic Q8_0 KV caches and prompt prefix reuse.
+- **Portable SIMD** — `Q2_0C`, `Q4_K`, `Q6_K`, `Q8_0`, `F16` and `F32` on x64 (SSE4/AVX2/AVX-512), ARM64 (NEON/SVE), and RISC-V (RVV).
 
   | Kernel Path | Highway Primitive (Instruction) | Highway Targets | Typical CPUs |
   | --- | --- | --- | --- |
   | **`Dot32`** | `SumOfMulQuadAccumulate` (`sdot` / `vpdpbusd`) | `NEON_BF16`, `SVE/SVE2`, `AVX3_DL`, `AVX3_ZEN4`, `AVX3_SPR` | Apple M1–M5, ARMv9 Android, AMD Zen 4/5, Intel Xeon (Ice Lake+) |
   | **`Pairwise16`** | `SatWidenMulPairwiseAdd` (`vpmaddubsw`) | `SSE4`, `AVX2`, `AVX3` | Intel Core 6th–14th Gen (AVX2), AMD Zen 1–3 |
 
-## Project Layout
+## Architecture
+
+Prompt → [Tokenizer](src/tokenizer/) → [Batch scheduler](src/engine.cpp) → [Forward pass](src/model/forward.cpp) → [LM head](src/model/lm_head.cpp) → [Sampler](src/model/sampler.cpp)
 
 ```text
 hymt.cpp/
-├── CMakeLists.txt
-├── third_party/highway/       # Google Highway (sole third-party dependency)
-├── include/hymt/engine.h      # Public C++17 API
+├── include/hymt/engine.h   # Public C++ API
 ├── src/
-│   ├── gguf/                  # Cross-platform mmap + read-only GGUF v3 parser
-│   ├── tokenizer/             # Regex-free Unicode pre-tokenizer + BPE + Hy-MT templates
-│   ├── kernels/               # Isolated Highway SIMD kernel translation units
-│   ├── model/                 # Weight views, dynamic Q8_0 KV cache, scratchpad, forward pass, sampler
-│   └── engine.cpp             # Thread-safe Engine + Continuous Batching scheduler
-└── apps/
-    ├── hymt_cli.cpp           # CLI translator and benchmark tool
-    └── hymt_server.cpp        # Zero-dependency HTTP/1.1 + JSON + SSE server & built-in Web UI
+│   ├── engine.cpp          # Model loading and batch scheduling
+│   ├── engine/             # Requests, streaming, KV pool and translation filters
+│   ├── gguf/               # Memory mapping and tensor views
+│   ├── tokenizer/          # BPE and chat templates
+│   ├── model/              # Weights, KV cache, forward pass and sampling
+│   └── kernels/            # SIMD kernels and shared helpers in common/
+├── apps/                   # CLI, HTTP server and Web UI
+├── python/                 # nanobind bindings
+├── tests/                  # Regression tests
+└── third_party/highway/    # SIMD and thread pool
 ```
 
 ## Build
 
 ```bash
-# Fetch Highway if not already present
-git clone --depth 1 https://github.com/google/highway.git third_party/highway
+# From a Git checkout, fetch the pinned Highway revision
+git submodule update --init --recursive
 
-# Configure & build both CLI and Server (Clang + Ninja example; omit compiler flags on Linux/macOS if desired)
+# Build the CLI and server with Clang and Ninja
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_C_COMPILER=clang
 cmake --build build --target hymt_cli hymt_server -j
 ```
@@ -81,6 +82,8 @@ Then open `http://localhost:8080/` for the Web UI or call `/v1/translate` and `/
 
 ## C++ API Example
 
+Native builds disable exceptions and RTTI. Stream callbacks run on the caller thread and must not throw. Return `false` to cancel.
+
 ```cpp
 #include "hymt/engine.h"
 #include <iostream>
@@ -100,6 +103,8 @@ int main() {
 ```
 
 ## Python
+
+Callback exceptions cancel the request and propagate to Python.
 
 Prebuilt `abi3` wheels (Python 3.12+, zero runtime dependencies) are available for Linux (`x86_64` / `aarch64`), Windows (`AMD64` / `ARM64`), and macOS (`arm64`):
 
