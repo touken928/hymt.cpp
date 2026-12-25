@@ -10,7 +10,19 @@ RUN apk add --no-cache curl ca-certificates \
     && chmod 0644 /models/Hy-MT3-1.8B-2bit.gguf \
     && touch -t 197001010000.00 /models/Hy-MT3-1.8B-2bit.gguf /models
 
-# Stage 2: Native cross-compile static musl hymt_server with Zig (Clang) on Alpine (no QEMU needed)
+# Stage 2: Shared minimal Alpine runtime base (deterministic model layer first)
+FROM alpine:latest AS runtime-base
+COPY --from=model /models /models
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/hymt_server"]
+CMD ["-m", "/models/Hy-MT3-1.8B-2bit.gguf", "--host", "0.0.0.0", "--port", "8080"]
+
+# Stage 3 (CI fast-path): Reuse prebuilt static musl hymt_server via `--build-context prebuilt=<dir>`
+FROM runtime-base AS runtime-prebuilt
+ARG TARGETARCH
+COPY --chmod=0755 --from=prebuilt ${TARGETARCH}/hymt_server /usr/local/bin/hymt_server
+
+# Stage 4: Native cross-compile static musl hymt_server with Zig (Clang) on Alpine (no QEMU needed)
 FROM --platform=$BUILDPLATFORM alpine:latest AS builder
 ARG TARGETARCH
 
@@ -33,11 +45,6 @@ RUN set -eu; \
     cmake -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/zig.cmake -DZIG_TARGET="${ZIG_TARGET}"; \
     cmake --build build --target hymt_server -j"$(nproc)"
 
-# Stage 3: Minimal Alpine runtime image (deterministic model layer first so upgrades only pull the ~0.7 MB binary)
-FROM alpine:latest AS runtime
-COPY --from=model /models /models
+# Stage 5 (default): Minimal Alpine runtime image from source build
+FROM runtime-base AS runtime
 COPY --from=builder /src/build/hymt_server /usr/local/bin/hymt_server
-
-EXPOSE 8080
-ENTRYPOINT ["/usr/local/bin/hymt_server"]
-CMD ["-m", "/models/Hy-MT3-1.8B-2bit.gguf", "--host", "0.0.0.0", "--port", "8080"]
