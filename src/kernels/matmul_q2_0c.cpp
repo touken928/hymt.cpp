@@ -6,6 +6,7 @@
 
 #include "kernels/kernels.h"
 
+#include <algorithm>
 #include <cstdint>
 
 HWY_BEFORE_NAMESPACE();
@@ -16,6 +17,7 @@ namespace HWY_NAMESPACE {
 namespace hn = hwy::HWY_NAMESPACE;
 
 #include "kernels/common/simd_helpers-inl.h"
+#include "kernels/common/matmul-inl.h"
 
 #if HWY_TARGET != HWY_SCALAR && !HYMT_USE_DOT32
 template <class D16, class V16>
@@ -29,7 +31,8 @@ HWY_INLINE int32_t ReduceQ2Dot(D16, V16 acc) {
 // - Dot32 branch (ARM DotProd/SVE, x86 VNNI): single-instruction 8b x 8b -> i32 (sdot / vpdpbusd)
 // - Pairwise16 branch (x86 SSE4/AVX2 without VNNI): u8 x i8 -> i16 (vpmaddubsw)
 // Algebraic identity: sum((2*q - 3) * x) = 2 * sum(q * x) - 3 * sum(x), with q in {0, 1, 2, 3}.
-HWY_INLINE float DotRow1Q2_0C(const BlockQ2_0C* w_blocks, const ActQ2_0C* x_blocks, int nb) {
+HWY_INLINE float DotRow1Q2_0C(const BlockQ2_0C* w_blocks, const ActQ2_0C* x_blocks, int nb,
+                              size_t stride = 1) {
 #if HWY_TARGET != HWY_SCALAR
 #if HYMT_USE_DOT32
   const hn::CappedTag<int32_t, 16> d32;
@@ -43,7 +46,7 @@ HWY_INLINE float DotRow1Q2_0C(const BlockQ2_0C* w_blocks, const ActQ2_0C* x_bloc
   for (int b = 0; b < nb; ++b) {
     const float dw = Fp16ToFp32(w_blocks[b].d);
     const uint8_t* qs = w_blocks[b].qs;
-    const ActQ2_0C* xb = x_blocks + b * (kQk2_0C / kActQ2_0CBlock);
+    const ActQ2_0C* xb = x_blocks + b * (kQk2_0C / kActQ2_0CBlock) * stride;
 
     float bsum = 0.0f;
     for (int sb = 0; sb < 2; ++sb) {
@@ -57,13 +60,13 @@ HWY_INLINE float DotRow1Q2_0C(const BlockQ2_0C* w_blocks, const ActQ2_0C* x_bloc
         const auto q2 = hn::And(hn::BitCast(du8, hn::ShiftRight<4>(vq16)), v03);
         const auto q3 = hn::And(hn::BitCast(du8, hn::ShiftRight<6>(vq16)), v03);
 
-        acc = DotPos8xI8Acc(d32, q0, hn::LoadU(di8, xb[sb].qs0 + i), acc);
-        acc = DotPos8xI8Acc(d32, q1, hn::LoadU(di8, xb[sb].qs1 + i), acc);
-        acc = DotPos8xI8Acc(d32, q2, hn::LoadU(di8, xb[sb].qs2 + i), acc);
-        acc = DotPos8xI8Acc(d32, q3, hn::LoadU(di8, xb[sb].qs3 + i), acc);
+        acc = DotPos8xI8Acc(d32, q0, hn::LoadU(di8, xb[sb * stride].qs0 + i), acc);
+        acc = DotPos8xI8Acc(d32, q1, hn::LoadU(di8, xb[sb * stride].qs1 + i), acc);
+        acc = DotPos8xI8Acc(d32, q2, hn::LoadU(di8, xb[sb * stride].qs2 + i), acc);
+        acc = DotPos8xI8Acc(d32, q3, hn::LoadU(di8, xb[sb * stride].qs3 + i), acc);
       }
-      const int32_t isum = 2 * hn::ReduceSum(d32, acc) - 3 * xb[sb].sum;
-      bsum += xb[sb].d * static_cast<float>(isum);
+      const int32_t isum = 2 * hn::ReduceSum(d32, acc) - 3 * xb[sb * stride].sum;
+      bsum += xb[sb * stride].d * static_cast<float>(isum);
     }
     total += dw * bsum;
   }
@@ -80,7 +83,7 @@ HWY_INLINE float DotRow1Q2_0C(const BlockQ2_0C* w_blocks, const ActQ2_0C* x_bloc
   for (int b = 0; b < nb; ++b) {
     const float dw = Fp16ToFp32(w_blocks[b].d);
     const uint8_t* qs = w_blocks[b].qs;
-    const ActQ2_0C* xb = x_blocks + b * (kQk2_0C / kActQ2_0CBlock);
+    const ActQ2_0C* xb = x_blocks + b * (kQk2_0C / kActQ2_0CBlock) * stride;
 
     float bsum = 0.0f;
     for (int sb = 0; sb < 2; ++sb) {
@@ -94,14 +97,14 @@ HWY_INLINE float DotRow1Q2_0C(const BlockQ2_0C* w_blocks, const ActQ2_0C* x_bloc
         const auto q2 = hn::And(hn::BitCast(du8, hn::ShiftRight<4>(vq16)), v03);
         const auto q3 = hn::And(hn::BitCast(du8, hn::ShiftRight<6>(vq16)), v03);
 
-        const auto p0 = hn::SatWidenMulPairwiseAdd(d16, q0, hn::LoadU(di8, xb[sb].qs0 + i));
-        const auto p1 = hn::SatWidenMulPairwiseAdd(d16, q1, hn::LoadU(di8, xb[sb].qs1 + i));
-        const auto p2 = hn::SatWidenMulPairwiseAdd(d16, q2, hn::LoadU(di8, xb[sb].qs2 + i));
-        const auto p3 = hn::SatWidenMulPairwiseAdd(d16, q3, hn::LoadU(di8, xb[sb].qs3 + i));
+        const auto p0 = hn::SatWidenMulPairwiseAdd(d16, q0, hn::LoadU(di8, xb[sb * stride].qs0 + i));
+        const auto p1 = hn::SatWidenMulPairwiseAdd(d16, q1, hn::LoadU(di8, xb[sb * stride].qs1 + i));
+        const auto p2 = hn::SatWidenMulPairwiseAdd(d16, q2, hn::LoadU(di8, xb[sb * stride].qs2 + i));
+        const auto p3 = hn::SatWidenMulPairwiseAdd(d16, q3, hn::LoadU(di8, xb[sb * stride].qs3 + i));
         acc = hn::Add(acc, hn::Add(hn::Add(p0, p1), hn::Add(p2, p3)));
       }
-      const int32_t isum = 2 * ReduceQ2Dot(d16, acc) - 3 * xb[sb].sum;
-      bsum += xb[sb].d * static_cast<float>(isum);
+      const int32_t isum = 2 * ReduceQ2Dot(d16, acc) - 3 * xb[sb * stride].sum;
+      bsum += xb[sb * stride].d * static_cast<float>(isum);
     }
     total += dw * bsum;
   }
@@ -112,19 +115,19 @@ HWY_INLINE float DotRow1Q2_0C(const BlockQ2_0C* w_blocks, const ActQ2_0C* x_bloc
   for (int b = 0; b < nb; ++b) {
     const float dw = Fp16ToFp32(w_blocks[b].d);
     const uint8_t* qs = w_blocks[b].qs;
-    const ActQ2_0C* xb = x_blocks + b * (kQk2_0C / kActQ2_0CBlock);
+    const ActQ2_0C* xb = x_blocks + b * (kQk2_0C / kActQ2_0CBlock) * stride;
     float bsum = 0.0f;
     for (int sb = 0; sb < 2; ++sb) {
       const uint8_t* qptr = qs + sb * 64;
       int32_t s = 0;
       for (int i = 0; i < 64; ++i) {
         const uint8_t q = qptr[i];
-        s += static_cast<int32_t>((q >> 0) & 3) * xb[sb].qs0[i] +
-             static_cast<int32_t>((q >> 2) & 3) * xb[sb].qs1[i] +
-             static_cast<int32_t>((q >> 4) & 3) * xb[sb].qs2[i] +
-             static_cast<int32_t>((q >> 6) & 3) * xb[sb].qs3[i];
+        s += static_cast<int32_t>((q >> 0) & 3) * xb[sb * stride].qs0[i] +
+             static_cast<int32_t>((q >> 2) & 3) * xb[sb * stride].qs1[i] +
+             static_cast<int32_t>((q >> 4) & 3) * xb[sb * stride].qs2[i] +
+             static_cast<int32_t>((q >> 6) & 3) * xb[sb * stride].qs3[i];
       }
-      bsum += xb[sb].d * static_cast<float>(2 * s - 3 * xb[sb].sum);
+      bsum += xb[sb * stride].d * static_cast<float>(2 * s - 3 * xb[sb * stride].sum);
     }
     total += dw * bsum;
   }
@@ -321,20 +324,8 @@ HWY_INLINE void DotRow4Q2_0C(const BlockQ2_0C* w0,
 
 void MatVecRowsQ2_0CImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
                          const void* q_input, int cols, float* y_out) {
-  const int nb = cols / kQk2_0C;
-  const auto* x_blocks = static_cast<const ActQ2_0C*>(q_input);
-  size_t r = 0;
-  for (; r + 4 <= num_rows; r += 4) {
-    DotRow4Q2_0C(reinterpret_cast<const BlockQ2_0C*>(rows_ptr + (r + 0) * row_bytes),
-                 reinterpret_cast<const BlockQ2_0C*>(rows_ptr + (r + 1) * row_bytes),
-                 reinterpret_cast<const BlockQ2_0C*>(rows_ptr + (r + 2) * row_bytes),
-                 reinterpret_cast<const BlockQ2_0C*>(rows_ptr + (r + 3) * row_bytes),
-                 x_blocks, nb, y_out + r);
-  }
-  for (; r < num_rows; ++r) {
-    y_out[r] = DotRow1Q2_0C(reinterpret_cast<const BlockQ2_0C*>(rows_ptr + r * row_bytes),
-                            x_blocks, nb);
-  }
+  MatVecRows<BlockQ2_0C, DotRow1Q2_0C, DotRow4Q2_0C>(
+      rows_ptr, row_bytes, num_rows, static_cast<const ActQ2_0C*>(q_input), cols / kQk2_0C, y_out);
 }
 
 #if HWY_TARGET != HWY_SCALAR
@@ -489,11 +480,10 @@ void MatMulBatchQ2_0CImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_
                           int cols, float* y_out, size_t y_stride) {
   const int nb = cols / kQk2_0C;
   const auto* acts = reinterpret_cast<const ActQ2_0C*>(q_inputs);
+#if HWY_TARGET != HWY_SCALAR
   constexpr size_t kMTile = 32;
   constexpr int kNTile = 256;
   constexpr int kNSub = 32;
-
-#if HWY_TARGET != HWY_SCALAR
   const hn::CappedTag<int16_t, 32> d16;
   const hn::Repartition<uint8_t, decltype(d16)> du8;
   const hn::Repartition<int8_t, decltype(d16)> di8;
@@ -590,31 +580,8 @@ void MatMulBatchQ2_0CImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_
     }
   }
 #else
-  for (size_t r = 0; r < num_rows; ++r) {
-    const auto* wb = reinterpret_cast<const BlockQ2_0C*>(rows_ptr + r * row_bytes);
-    for (int t = 0; t < batch; ++t) {
-      float total = 0.0f;
-      for (int b = 0; b < nb; ++b) {
-        const float dw = Fp16ToFp32(wb[b].d);
-        float bsum = 0.0f;
-        for (int sb = 0; sb < 2; ++sb) {
-          const uint8_t* qptr = wb[b].qs + sb * 64;
-          const ActQ2_0C& tk = acts[static_cast<size_t>(b * 2 + sb) * batch + t];
-          int32_t s = 0;
-          for (int i = 0; i < 64; ++i) {
-            const uint8_t q = qptr[i];
-            s += static_cast<int32_t>((q >> 0) & 3) * tk.qs0[i] +
-                 static_cast<int32_t>((q >> 2) & 3) * tk.qs1[i] +
-                 static_cast<int32_t>((q >> 4) & 3) * tk.qs2[i] +
-                 static_cast<int32_t>((q >> 6) & 3) * tk.qs3[i];
-          }
-          bsum += tk.d * static_cast<float>(2 * s - 3 * tk.sum);
-        }
-        total += dw * bsum;
-      }
-      y_out[static_cast<size_t>(t) * y_stride + r] = total;
-    }
-  }
+  PackedRows<BlockQ2_0C, DotRow1Q2_0C>(rows_ptr, row_bytes, num_rows, acts, batch, nb,
+                                        y_out, y_stride);
 #endif
 }
 

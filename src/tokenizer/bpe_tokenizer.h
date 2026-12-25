@@ -3,6 +3,7 @@
 #include "gguf/gguf_parser.h"
 #include "tokenizer/chat_template.h"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -23,7 +24,8 @@ class BpeTokenizer {
 
   // Decode token IDs back to UTF-8 string
   std::string Decode(const std::vector<int32_t>& ids, bool skip_special = true) const;
-  std::string DecodeToken(int32_t id, bool skip_special = true) const;
+  // Borrowed until the tokenizer is reloaded or destroyed.
+  std::string_view DecodeToken(int32_t id, bool skip_special = true) const;
 
   // Format Hy-MT chat / translation prompts matching tokenizer.chat_template
   std::string FormatChatPrompt(const std::string& user_prompt,
@@ -33,21 +35,29 @@ class BpeTokenizer {
 
  private:
   void InitByteTables();
-  void PreTokenize(std::string_view text, std::vector<std::string_view>& out_pieces) const;
+  void BuildMerges(const std::vector<std::string_view>& rules);
+  std::string DecodeSpelling(const std::string& token) const;
   void EncodePiece(std::string_view piece, std::vector<int32_t>& out_ids) const;
 
   std::vector<std::string> id_to_token_;
   std::vector<int32_t> token_types_;
-  std::unordered_map<std::string, int32_t> token_to_id_;
-  // Key = (left_token_str + '\0' + right_token_str) -> merge rank (lower = higher priority)
-  std::unordered_map<std::string, uint32_t> merge_ranks_;
+  // Slots store symbol IDs only. Spellings also include intermediate BPE symbols.
+  std::vector<std::string> spellings_;
+  std::vector<int32_t> slots_;
+  size_t max_spelling_ = 0;
+  size_t Slot(std::string_view spelling) const;
+  int32_t FindToken(std::string_view spelling) const;
+  int32_t Intern(std::string_view spelling);
+  void Reindex(size_t capacity);
 
-  // Special tokens sorted by descending length for greedy longest-match splitting
-  struct SpecialEntry {
-    std::string text;
-    int32_t id;
+  struct Merge {
+    uint32_t rank;
+    int32_t result;
   };
-  std::vector<SpecialEntry> special_tokens_;
+  std::unordered_map<uint64_t, Merge> merges_;
+  int32_t byte_ids_[256] = {};
+  // Longest match first within each initial byte.
+  std::array<std::vector<int32_t>, 256> special_tokens_;
 
   int32_t bos_id_ = -1;
   int32_t eos_id_ = -1;
@@ -57,7 +67,8 @@ class BpeTokenizer {
 
   // GPT-2 byte-level BPE lookup tables
   std::string byte_to_unicode_[256];
-  std::unordered_map<uint32_t, uint8_t> unicode_to_byte_;
+  // GPT-2 maps 68 non-printable bytes to code points 256..323.
+  std::array<int16_t, 256 + 68> unicode_to_byte_{};
 };
 
 }  // namespace hymt

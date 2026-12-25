@@ -6,6 +6,7 @@
 
 #include "kernels/kernels.h"
 
+#include <algorithm>
 #include <cstdint>
 
 HWY_BEFORE_NAMESPACE();
@@ -16,6 +17,7 @@ namespace HWY_NAMESPACE {
 namespace hn = hwy::HWY_NAMESPACE;
 
 #include "kernels/common/simd_helpers-inl.h"
+#include "kernels/common/matmul-inl.h"
 
 #if HWY_TARGET != HWY_SCALAR
 
@@ -34,7 +36,7 @@ HWY_INLINE auto ScBsumLanes(D32 d32, D16 d16, const int8_t* sc, const int16_t* b
 
 #endif  // HWY_TARGET != HWY_SCALAR
 
-HWY_INLINE float DotRow1Q6K(const BlockQ6K* x, const BlockQ8K* y, int nb) {
+HWY_INLINE float DotRow1Q6K(const BlockQ6K* x, const BlockQ8K* y, int nb, size_t stride = 1) {
 #if HWY_TARGET != HWY_SCALAR
   const hn::CappedTag<int32_t, 8> d32;
   const hn::Repartition<int16_t, decltype(d32)> d16;
@@ -47,7 +49,7 @@ HWY_INLINE float DotRow1Q6K(const BlockQ6K* x, const BlockQ8K* y, int nb) {
 
   float sumf = 0.0f;
   for (int b = 0; b < nb; ++b) {
-    const int32_t c_bsum = hn::ReduceSum(d32, ScBsumLanes(d32, d16, x[b].scales, y[b].bsums));
+    const int32_t c_bsum = hn::ReduceSum(d32, ScBsumLanes(d32, d16, x[b].scales, y[b * stride].bsums));
     auto acc = hn::Zero(d32);
 #if HYMT_USE_DOT32
     const auto zero32 = hn::Zero(d32);
@@ -56,7 +58,7 @@ HWY_INLINE float DotRow1Q6K(const BlockQ6K* x, const BlockQ8K* y, int nb) {
       const uint8_t* ql = x[b].ql + half * 64;
       const uint8_t* qh = x[b].qh + half * 32;
       const int8_t* sc = x[b].scales + half * 8;
-      const int8_t* q8 = y[b].qs + half * 128;
+      const int8_t* q8 = y[b * stride].qs + half * 128;
 
       if (N8 == 32) {
         const auto ql0 = hn::LoadU(du8, ql);
@@ -135,17 +137,17 @@ HWY_INLINE float DotRow1Q6K(const BlockQ6K* x, const BlockQ8K* y, int nb) {
       }
     }
     const int32_t isum = hn::ReduceSum(d32, acc) - 32 * c_bsum;
-    sumf += y[b].d * Fp16ToFp32(x[b].d) * static_cast<float>(isum);
+    sumf += y[b * stride].d * Fp16ToFp32(x[b].d) * static_cast<float>(isum);
   }
   return sumf;
 #else
   float sumf = 0.0f;
   for (int b = 0; b < nb; ++b) {
-    const float d = y[b].d * Fp16ToFp32(x[b].d);
+    const float d = y[b * stride].d * Fp16ToFp32(x[b].d);
     const uint8_t* ql = x[b].ql;
     const uint8_t* qh = x[b].qh;
     const int8_t* sc = x[b].scales;
-    const int8_t* q8 = y[b].qs;
+    const int8_t* q8 = y[b * stride].qs;
     int32_t block_isum = 0;
     for (int half = 0; half < 2; ++half) {
       for (int grp = 0; grp < 2; ++grp) {
@@ -389,25 +391,14 @@ HWY_INLINE void DotRow4Q6K(const BlockQ6K* r0,
   }
 #endif
 }
+#else
+constexpr auto DotRow4Q6K = nullptr;
 #endif
 
 void MatVecRowsQ6KImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
                        const void* q_input, int cols, float* y_out) {
-  const int nb = cols / kQkK;
-  const auto* y = static_cast<const BlockQ8K*>(q_input);
-  size_t r = 0;
-#if HWY_TARGET != HWY_SCALAR
-  for (; r + 4 <= num_rows; r += 4) {
-    DotRow4Q6K(reinterpret_cast<const BlockQ6K*>(rows_ptr + (r + 0) * row_bytes),
-               reinterpret_cast<const BlockQ6K*>(rows_ptr + (r + 1) * row_bytes),
-               reinterpret_cast<const BlockQ6K*>(rows_ptr + (r + 2) * row_bytes),
-               reinterpret_cast<const BlockQ6K*>(rows_ptr + (r + 3) * row_bytes),
-               y, nb, y_out + r);
-  }
-#endif
-  for (; r < num_rows; ++r) {
-    y_out[r] = DotRow1Q6K(reinterpret_cast<const BlockQ6K*>(rows_ptr + r * row_bytes), y, nb);
-  }
+  MatVecRows<BlockQ6K, DotRow1Q6K, DotRow4Q6K>(
+      rows_ptr, row_bytes, num_rows, static_cast<const BlockQ8K*>(q_input), cols / kQkK, y_out);
 }
 
 #if HWY_TARGET != HWY_SCALAR
@@ -618,17 +609,12 @@ void MatMulBatchQ6KImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_ro
                         int cols, float* y_out, size_t y_stride) {
   const int nb = cols / kQkK;
   const auto* acts = reinterpret_cast<const BlockQ8K*>(q_inputs);
-  constexpr size_t kMTile = 16;
-  constexpr int kNTile = 256;
-  constexpr int kNSub = 32;
-
 #if HWY_TARGET != HWY_SCALAR
   const hn::CappedTag<int32_t, 8> d32;
   const hn::Repartition<int16_t, decltype(d32)> d16;
   const hn::Repartition<uint8_t, decltype(d16)> du8;
   const hn::Repartition<uint16_t, decltype(d16)> du16;
   const size_t N8 = hn::Lanes(du8);
-  const size_t N16 = hn::Lanes(d16);
   const auto v0f = hn::Set(du8, static_cast<uint8_t>(0x0F));
   const auto v30 = hn::Set(du8, static_cast<uint8_t>(0x30));
 
@@ -657,114 +643,31 @@ void MatMulBatchQ6KImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_ro
     }
   };
 
-  auto dot_sc_bsums = [&](const int16_t* usc, const int16_t* bsums) -> int32_t {
-    auto c = hn::Zero(d32);
-    for (size_t i = 0; i < 16; i += N16) {
-      c = hn::Add(c, hn::WidenMulPairwiseAdd(d32, hn::LoadU(d16, usc + i),
-                                             hn::LoadU(d16, bsums + i)));
+  HWY_ALIGN uint8_t uq[kRowTile][256];
+  HWY_ALIGN int16_t usc[kRowTile][16];
+  HWY_ALIGN float dx[kRowTile];
+
+  auto tile = [&](auto weight, const BlockQ8K* input, size_t m, int n, auto& acc) {
+    for (size_t r = 0; r < m; ++r) {
+      const auto& blk = weight(r);
+      dx[r] = Fp16ToFp32(blk.d);
+      unpack_q6k(blk, uq[r], usc[r]);
     }
-    return hn::ReduceSum(d32, c);
+    // Reuse each unpacked block across the full token tile.
+    constexpr int kSub = 32;
+    for (int t = 0; t < n; t += kSub) {
+      const int len = std::min(kSub, n - t);
+      for (size_t r = 0; r < m; r += 2) {
+        KernelQ6K_2xN(uq[r], uq[r + 1], usc[r], usc[r + 1], input + t,
+                      dx[r], dx[r + 1], len, acc[r] + t, acc[r + 1] + t);
+      }
+    }
   };
-
-  HWY_ALIGN float acc[kMTile][kNTile];
-  HWY_ALIGN uint8_t uq[kMTile][256];
-  HWY_ALIGN int16_t usc[kMTile][16];
-  HWY_ALIGN float dx[kMTile];
-
-  for (size_t r0 = 0; r0 < num_rows; r0 += kMTile) {
-    const size_t m_len = (num_rows - r0 < kMTile) ? (num_rows - r0) : kMTile;
-
-    for (int t0 = 0; t0 < batch; t0 += kNTile) {
-      const int n_len = (batch - t0 < kNTile) ? (batch - t0) : kNTile;
-
-      for (size_t mr = 0; mr < m_len; ++mr) {
-        for (int t = 0; t < n_len; ++t) acc[mr][t] = 0.0f;
-      }
-
-      for (int b = 0; b < nb; ++b) {
-        const BlockQ8K* b_acts_base =
-            acts + static_cast<size_t>(b) * static_cast<size_t>(batch) + t0;
-
-        for (size_t mr = 0; mr < m_len; ++mr) {
-          const auto& blk =
-              reinterpret_cast<const BlockQ6K*>(rows_ptr + (r0 + mr) * row_bytes)[b];
-          dx[mr] = Fp16ToFp32(blk.d);
-          unpack_q6k(blk, uq[mr], usc[mr]);
-        }
-
-        for (int ts = 0; ts < n_len; ts += kNSub) {
-          const int sub_len = (n_len - ts < kNSub) ? (n_len - ts) : kNSub;
-          const BlockQ8K* b_acts = b_acts_base + ts;
-
-          size_t mr = 0;
-          for (; mr + 2 <= m_len; mr += 2) {
-            KernelQ6K_2xN(uq[mr + 0], uq[mr + 1], usc[mr + 0], usc[mr + 1], b_acts,
-                          dx[mr + 0], dx[mr + 1], sub_len,
-                          acc[mr + 0] + ts, acc[mr + 1] + ts);
-          }
-
-          for (; mr < m_len; ++mr) {
-            for (int t = 0; t < sub_len; ++t) {
-              const BlockQ8K& yt = b_acts[t];
-              int32_t isum = -32 * dot_sc_bsums(usc[mr], yt.bsums);
-              for (int g = 0; g < 16; ++g) {
-                int32_t s = 0;
-                const int off = g * 16;
-                for (int l = 0; l < 16; ++l) {
-                  s += static_cast<int32_t>(uq[mr][off + l]) * static_cast<int32_t>(yt.qs[off + l]);
-                }
-                isum += usc[mr][g] * s;
-              }
-              acc[mr][ts + t] += dx[mr] * yt.d * static_cast<float>(isum);
-            }
-          }
-        }
-      }
-
-      for (int t = 0; t < n_len; ++t) {
-        float* yt = y_out + static_cast<size_t>(t0 + t) * y_stride + r0;
-        for (size_t mr = 0; mr < m_len; ++mr) {
-          yt[mr] = acc[mr][t];
-        }
-      }
-    }
-  }
 #else
-  for (size_t r = 0; r < num_rows; ++r) {
-    const auto* x = reinterpret_cast<const BlockQ6K*>(rows_ptr + r * row_bytes);
-    for (int t = 0; t < batch; ++t) {
-      float sumf = 0.0f;
-      for (int b = 0; b < nb; ++b) {
-        const BlockQ8K& y = acts[static_cast<size_t>(b) * batch + t];
-        const float d = y.d * Fp16ToFp32(x[b].d);
-        const uint8_t* ql = x[b].ql;
-        const uint8_t* qh = x[b].qh;
-        const int8_t* sc = x[b].scales;
-        const int8_t* q8 = y.qs;
-        int32_t block_isum = 0;
-        for (int half = 0; half < 2; ++half) {
-          for (int grp = 0; grp < 2; ++grp) {
-            int32_t s1 = 0, s2 = 0, s3 = 0, s4 = 0;
-            for (int l = 0; l < 16; ++l) {
-              const int idx = grp * 16 + l;
-              s1 += (static_cast<int32_t>((ql[idx] & 0xF) | (((qh[idx] >> 0) & 3) << 4)) - 32) * q8[idx];
-              s2 += (static_cast<int32_t>((ql[idx + 32] & 0xF) | (((qh[idx] >> 2) & 3) << 4)) - 32) * q8[idx + 32];
-              s3 += (static_cast<int32_t>((ql[idx] >> 4) | (((qh[idx] >> 4) & 3) << 4)) - 32) * q8[idx + 64];
-              s4 += (static_cast<int32_t>((ql[idx + 32] >> 4) | (((qh[idx] >> 6) & 3) << 4)) - 32) * q8[idx + 96];
-            }
-            block_isum += sc[grp + 0] * s1 + sc[grp + 2] * s2 + sc[grp + 4] * s3 + sc[grp + 6] * s4;
-          }
-          q8 += 128;
-          ql += 64;
-          qh += 32;
-          sc += 8;
-        }
-        sumf += d * static_cast<float>(block_isum);
-      }
-      y_out[static_cast<size_t>(t) * y_stride + r] = sumf;
-    }
-  }
+  constexpr auto tile = nullptr;
 #endif
+  PackedMatMul<BlockQ6K, DotRow1Q6K>(rows_ptr, row_bytes, num_rows, acts, batch, nb,
+                                      y_out, y_stride, tile);
 }
 
 #undef HYMT_USE_DOT32

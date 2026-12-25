@@ -20,22 +20,28 @@ bool RequireTensor(const GgufFile& gguf, const std::string& name, TensorView& ou
 }  // namespace
 
 bool ModelWeights::LoadFromGguf(const GgufFile& gguf, std::string* out_error) {
-  const std::string arch = gguf.GetString("general.architecture", "hunyuan-dense");
-  config.architecture = arch;
+  config = ModelConfig{};
+  config.architecture = gguf.GetString("general.architecture", config.architecture);
   config.name = gguf.GetString("general.name", "Hy-MT");
 
-  const std::string p = arch + ".";
-  config.num_layers = static_cast<int>(gguf.GetUInt(p + "block_count", 32));
-  config.hidden_size = static_cast<int>(gguf.GetUInt(p + "embedding_length", 2048));
-  config.intermediate_size = static_cast<int>(gguf.GetUInt(p + "feed_forward_length", 6144));
-  config.num_heads = static_cast<int>(gguf.GetUInt(p + "attention.head_count", 16));
-  config.num_kv_heads = static_cast<int>(gguf.GetUInt(p + "attention.head_count_kv", 4));
-  config.head_dim = static_cast<int>(
-      gguf.GetUInt(p + "attention.key_length", config.hidden_size / config.num_heads));
-  config.max_position_embeddings =
-      static_cast<int>(gguf.GetUInt(p + "context_length", 262144));
-  config.rope_freq_base = gguf.GetFloat(p + "rope.freq_base", 11158840.0f);
-  config.rms_norm_eps = gguf.GetFloat(p + "attention.layer_norm_rms_epsilon", 1e-5f);
+  const std::string p = config.architecture + ".";
+  auto dimension = [&](const char* key, int fallback) {
+    return static_cast<int>(gguf.GetUInt(p + key, fallback));
+  };
+  config.num_layers = dimension("block_count", config.num_layers);
+  config.hidden_size = dimension("embedding_length", config.hidden_size);
+  config.intermediate_size = dimension("feed_forward_length", config.intermediate_size);
+  config.num_heads = dimension("attention.head_count", config.num_heads);
+  config.num_kv_heads = dimension("attention.head_count_kv", config.num_kv_heads);
+  if (config.num_heads <= 0 || config.num_kv_heads <= 0 ||
+      config.num_heads % config.num_kv_heads != 0) {
+    if (out_error) *out_error = "Invalid attention head counts in GGUF";
+    return false;
+  }
+  config.head_dim = dimension("attention.key_length", config.hidden_size / config.num_heads);
+  config.max_position_embeddings = dimension("context_length", config.max_position_embeddings);
+  config.rope_freq_base = gguf.GetFloat(p + "rope.freq_base", config.rope_freq_base);
+  config.rms_norm_eps = gguf.GetFloat(p + "attention.layer_norm_rms_epsilon", config.rms_norm_eps);
 
   if (!RequireTensor(gguf, "token_embd.weight", token_embd, out_error)) return false;
   if (!RequireTensor(gguf, "output_norm.weight", output_norm, out_error)) return false;

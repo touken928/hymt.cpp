@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -33,7 +34,9 @@ class ChatTemplate {
   std::vector<std::string> ExtractMarkerLiterals() const;
 
  private:
+  struct Program;
   std::string source_;
+  std::shared_ptr<const Program> program_;
 };
 
 }  // namespace hymt

@@ -49,7 +49,7 @@ bool Check(GgmlType type, int cols, int batch) {
   GenerateOptions opts;
   opts.repetition_penalty = 4.f;
   Sampler sampler(history, opts);
-  std::vector<const Sampler*> req(batch, &sampler);
+  std::vector<LmHeadInput> req(batch, {sampler});
   for (int t = 0; t < batch; ++t) std::fill_n(sp.xb.get() + t * cols, cols, t % 2 ? -1.f : 1.f);
 
   ProjectLogits(w, sp.xb.get(), sp, pool, batch);
@@ -67,7 +67,8 @@ bool Check(GgmlType type, int cols, int batch) {
   }
   opts.temperature = 0.8f;
   Sampler stochastic(history, opts);
-  req.back() = &stochastic;
+  req.pop_back();
+  req.push_back({stochastic});
   if (head.Run(pool, sp, req)) return false;
   return std::equal(ref.begin(), ref.end(), sp.logits.get());
 }
@@ -90,7 +91,7 @@ bool CheckTies() {
   Sampler sampler(history, {});
   std::fill_n(sp.xb.get(), 2 * cols, 1.f);
   for (int batch : {1, 2}) {
-    auto* result = head.Run(pool, sp, std::vector<const Sampler*>(batch, &sampler));
+    auto* result = head.Run(pool, sp, std::vector<LmHeadInput>(batch, {sampler}));
     if (!result) return false;
     for (int t = 0; t < batch; ++t) {
       auto ids = result[t];
@@ -133,32 +134,36 @@ bool CheckBuckets() {
   std::fill_n(sp.xb.get(), cols, 1.f);
 
   // 1. Active = buckets 0|1 -> rows [0..399]; 399 is penalized so winner must be 398.
-  std::vector<const Sampler*> req{&sampler};
-  std::vector<VocabFilter> filters{{(1u << 0) | (1u << 1), nullptr}};
-  const auto* cands = head.Run(pool, sp, req, &filters);
+  VocabFilter filter{(1u << 0) | (1u << 1), {}};
+  std::vector<LmHeadInput> req{{sampler, &filter}};
+  const auto* cands = head.Run(pool, sp, req);
   if (!cands || sampler.Sample(sp.logits.get(), rows, cands) != 398) return false;
 
   // 2. Same active buckets, plus extra_tokens = {599, 599} (duplicate outside active buckets).
   // Row 599 has the highest score and must win.
-  std::vector<int32_t> extras{599, 599};
-  filters[0].extra_tokens = &extras;
-  cands = head.Run(pool, sp, req, &filters);
+  filter.extra_tokens = {599, 599};
+  cands = head.Run(pool, sp, req);
   if (!cands || sampler.Sample(sp.logits.get(), rows, cands) != 599) return false;
 
   // 3. Disjoint buckets (0|2, skipping bucket 1) -> row 599 wins.
-  filters[0] = {(1u << 0) | (1u << 2), nullptr};
-  cands = head.Run(pool, sp, req, &filters);
+  filter = {(1u << 0) | (1u << 2), {}};
+  cands = head.Run(pool, sp, req);
   if (!cands || sampler.Sample(sp.logits.get(), rows, cands) != 599) return false;
 
   // 4. Penalized extra_token outside active buckets: 599 is penalized (score / 4),
   // so unpenalized extra_token 598 must win.
   std::vector<int32_t> history_extra{399, 599};
   Sampler sampler_extra(history_extra, opts);
-  std::vector<const Sampler*> req_extra{&sampler_extra};
-  std::vector<int32_t> extras2{599, 598};
-  filters[0] = {(1u << 0) | (1u << 1), &extras2};
-  cands = head.Run(pool, sp, req_extra, &filters);
+  filter = {(1u << 0) | (1u << 1), {599, 598}};
+  cands = head.Run(pool, sp, {{sampler_extra, &filter}});
   if (!cands || sampler_extra.Sample(sp.logits.get(), rows, cands) != 598) return false;
+
+  // Extra tokens and repetition penalties must stay paired with their own batch row.
+  std::fill_n(sp.xb.get() + cols, cols, 1.f);
+  const VocabFilter other{filter.bucket_mask, {597}};
+  cands = head.Run(pool, sp, {{sampler_extra, &filter}, {sampler, &other}});
+  if (!cands || sampler_extra.Sample(sp.logits.get(), rows, cands) != 598 ||
+      sampler.Sample(sp.logits.get() + rows, rows, cands + 1) != 597) return false;
 
   // 5. Bucketed tie-breaking: smaller vocab_id must win even when placed in a later bucket.
   std::fill(weights.begin(), weights.end(), 1.f);
@@ -166,8 +171,9 @@ bool CheckBuckets() {
   for (int r = 0; r < rows; ++r) rev_buckets[r] = (r < 300) ? 1 : 0;
   LmHead rev_head;
   rev_head.Init(w, pool, &rev_buckets);
-  Sampler no_pen({}, {});
-  std::vector<const Sampler*> req_tie{&no_pen};
+  const std::vector<int32_t> empty;
+  Sampler no_pen(empty, {});
+  std::vector<LmHeadInput> req_tie{{no_pen}};
   cands = rev_head.Run(pool, sp, req_tie);
   if (!cands) return false;
   auto ids = cands[0];
@@ -207,13 +213,13 @@ bool CheckLargeOnlineTopK() {
 
   for (int sign : {1, -1}) {
     std::fill_n(sp.xb.get(), 2 * cols, static_cast<float>(sign));
-    const auto* c2 = head.Run(pool, sp, {&sampler, &sampler});
+    const auto* c2 = head.Run(pool, sp, {{sampler}, {sampler}});
     if (!c2) return false;
     auto ids2 = c2[0];
     std::sort(ids2.begin(), ids2.end());
     const int32_t win2 = sampler.Sample(sp.logits.get(), rows, &c2[0]);
 
-    const auto* c1 = head.Run(pool, sp, {&sampler});
+    const auto* c1 = head.Run(pool, sp, {{sampler}});
     if (!c1) return false;
     auto ids1 = c1[0];
     std::sort(ids1.begin(), ids1.end());

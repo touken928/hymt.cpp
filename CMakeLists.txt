@@ -64,6 +64,7 @@ target_link_libraries(hymt_gguf PRIVATE hymt_options)
 add_library(hymt_tokenizer STATIC
   src/tokenizer/bpe_tokenizer.cpp
   src/tokenizer/chat_template.cpp
+  src/tokenizer/template_expr.cpp
 )
 target_link_libraries(hymt_tokenizer PUBLIC hymt_gguf PRIVATE hymt_options)
 
@@ -94,6 +95,8 @@ target_link_libraries(hymt_model
 
 add_library(hymt_core STATIC
   src/engine.cpp
+  src/engine/request.cpp
+  src/engine/translation.cpp
 )
 target_include_directories(hymt_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(hymt_core PRIVATE hymt_options hymt_model hymt_tokenizer)
@@ -145,4 +148,8 @@ if(HYMT_BUILD_TESTS)
   add_executable(hymt_test_tokenizer tests/tokenizer.cpp)
   target_link_libraries(hymt_test_tokenizer PRIVATE hymt_tokenizer hymt_options)
   add_test(NAME tokenizer COMMAND hymt_test_tokenizer)
+
+  add_executable(hymt_test_engine tests/engine.cpp)
+  target_link_libraries(hymt_test_engine PRIVATE hymt_core hymt_model hymt_tokenizer hymt_options)
+  add_test(NAME engine COMMAND hymt_test_engine)
 endif()

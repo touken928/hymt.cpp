@@ -6,15 +6,14 @@
 #include "hwy/contrib/thread_pool/thread_pool.h"
 #include "model/sampler.h"
 #include "model/scratchpad.h"
+#include "model/vocab_filter.h"
 
 namespace hymt {
 
-// Optional per-request coarse vocabulary filter.
-// `bucket_mask` selects active row buckets (0 or ~0u = all); `extra_tokens` lists
-// additional vocab IDs to score even when their bucket is masked out.
-struct VocabFilter {
-  uint32_t bucket_mask = ~0u;
-  const std::vector<int32_t>* extra_tokens = nullptr;
+// Borrowed for one batch. Each normalized output row has one sampling policy.
+struct LmHeadInput {
+  const Sampler& sampler;
+  const VocabFilter* filter = nullptr;
 };
 
 // Owned by the inference worker. The original tensor stays mapped and immutable.
@@ -27,8 +26,7 @@ class LmHead {
   // A null result means full logits. Otherwise only the returned token IDs
   // have exact scores in sp.logits. The lists are valid until the next call.
   const Sampler::Candidates* Run(hwy::ThreadPool& pool, Scratchpad& sp,
-                                 const std::vector<const Sampler*>& samplers,
-                                 const std::vector<VocabFilter>* filters = nullptr);
+                                 const std::vector<LmHeadInput>& inputs);
 
  private:
   struct ScoredCand {

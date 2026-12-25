@@ -6,6 +6,7 @@
 
 #include "kernels/kernels.h"
 
+#include <algorithm>
 #include <cstdint>
 
 HWY_BEFORE_NAMESPACE();
@@ -16,6 +17,7 @@ namespace HWY_NAMESPACE {
 namespace hn = hwy::HWY_NAMESPACE;
 
 #include "kernels/common/simd_helpers-inl.h"
+#include "kernels/common/matmul-inl.h"
 
 #if HWY_TARGET != HWY_SCALAR
 // Signed i8 x i8 -> i32 dot product: native single-instruction sdot on ARM/SVE;
@@ -27,7 +29,7 @@ namespace hn = hwy::HWY_NAMESPACE;
 #endif
 #endif  // HWY_TARGET != HWY_SCALAR
 
-HWY_INLINE float DotRow1Q8_0(const BlockQ8_0* x, const ActQ8_0* y, int nb) {
+HWY_INLINE float DotRow1Q8_0(const BlockQ8_0* x, const ActQ8_0* y, int nb, size_t stride = 1) {
 #if HWY_TARGET != HWY_SCALAR
   const hn::CappedTag<int32_t, 8> d32;
 #if HYMT_Q8_USE_DOT32
@@ -39,9 +41,9 @@ HWY_INLINE float DotRow1Q8_0(const BlockQ8_0* x, const ActQ8_0* y, int nb) {
     auto acc = hn::Zero(d32);
     for (size_t i = 0; i < kQk8_0; i += N8) {
       acc = hn::SumOfMulQuadAccumulate(d32, hn::LoadU(di8, x[b].qs + i),
-                                       hn::LoadU(di8, y[b].qs + i), acc);
+                                       hn::LoadU(di8, y[b * stride].qs + i), acc);
     }
-    sumf += Fp16ToFp32(x[b].d) * y[b].d * static_cast<float>(hn::ReduceSum(d32, acc));
+    sumf += Fp16ToFp32(x[b].d) * y[b * stride].d * static_cast<float>(hn::ReduceSum(d32, acc));
   }
   return sumf;
 #else
@@ -54,10 +56,10 @@ HWY_INLINE float DotRow1Q8_0(const BlockQ8_0* x, const ActQ8_0* y, int nb) {
     auto acc = hn::Zero(d32);
     for (size_t i = 0; i < kQk8_0; i += N16) {
       const auto vx = hn::PromoteTo(d16, hn::LoadU(di8, x[b].qs + i));
-      const auto vy = hn::PromoteTo(d16, hn::LoadU(di8, y[b].qs + i));
+      const auto vy = hn::PromoteTo(d16, hn::LoadU(di8, y[b * stride].qs + i));
       acc = hn::Add(acc, hn::WidenMulPairwiseAdd(d32, vx, vy));
     }
-    sumf += Fp16ToFp32(x[b].d) * y[b].d * static_cast<float>(hn::ReduceSum(d32, acc));
+    sumf += Fp16ToFp32(x[b].d) * y[b * stride].d * static_cast<float>(hn::ReduceSum(d32, acc));
   }
   return sumf;
 #endif
@@ -66,9 +68,9 @@ HWY_INLINE float DotRow1Q8_0(const BlockQ8_0* x, const ActQ8_0* y, int nb) {
   for (int b = 0; b < nb; ++b) {
     int32_t isum = 0;
     for (int i = 0; i < kQk8_0; ++i) {
-      isum += static_cast<int32_t>(x[b].qs[i]) * static_cast<int32_t>(y[b].qs[i]);
+      isum += static_cast<int32_t>(x[b].qs[i]) * static_cast<int32_t>(y[b * stride].qs[i]);
     }
-    sumf += Fp16ToFp32(x[b].d) * y[b].d * static_cast<float>(isum);
+    sumf += Fp16ToFp32(x[b].d) * y[b * stride].d * static_cast<float>(isum);
   }
   return sumf;
 #endif
@@ -131,19 +133,8 @@ HWY_INLINE void DotRow4Q8_0(const BlockQ8_0* r0,
 
 void MatVecRowsQ8_0Impl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
                         const void* q_input, int cols, float* y_out) {
-  const int nb = cols / kQk8_0;
-  const auto* y = static_cast<const ActQ8_0*>(q_input);
-  size_t r = 0;
-  for (; r + 4 <= num_rows; r += 4) {
-    DotRow4Q8_0(reinterpret_cast<const BlockQ8_0*>(rows_ptr + (r + 0) * row_bytes),
-                reinterpret_cast<const BlockQ8_0*>(rows_ptr + (r + 1) * row_bytes),
-                reinterpret_cast<const BlockQ8_0*>(rows_ptr + (r + 2) * row_bytes),
-                reinterpret_cast<const BlockQ8_0*>(rows_ptr + (r + 3) * row_bytes),
-                y, nb, y_out + r);
-  }
-  for (; r < num_rows; ++r) {
-    y_out[r] = DotRow1Q8_0(reinterpret_cast<const BlockQ8_0*>(rows_ptr + r * row_bytes), y, nb);
-  }
+  MatVecRows<BlockQ8_0, DotRow1Q8_0, DotRow4Q8_0>(
+      rows_ptr, row_bytes, num_rows, static_cast<const ActQ8_0*>(q_input), cols / kQk8_0, y_out);
 }
 
 #if HWY_TARGET != HWY_SCALAR
@@ -307,76 +298,20 @@ void MatMulBatchQ8_0Impl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_r
                          int cols, float* y_out, size_t y_stride) {
   const int nb = cols / kQk8_0;
   const auto* acts = reinterpret_cast<const ActQ8_0*>(q_inputs);
-  constexpr size_t kMTile = 16;
-  constexpr int kNTile = 256;
-
 #if HWY_TARGET != HWY_SCALAR
-  HWY_ALIGN float acc[kMTile][kNTile];
-
-  for (size_t r0 = 0; r0 < num_rows; r0 += kMTile) {
-    const size_t m_len = (num_rows - r0 < kMTile) ? (num_rows - r0) : kMTile;
-
-    for (int t0 = 0; t0 < batch; t0 += kNTile) {
-      const int n_len = (batch - t0 < kNTile) ? (batch - t0) : kNTile;
-
-      for (size_t mr = 0; mr < m_len; ++mr) {
-        for (int t = 0; t < n_len; ++t) acc[mr][t] = 0.0f;
-      }
-
-      for (int b = 0; b < nb; ++b) {
-        const ActQ8_0* b_acts = acts + static_cast<size_t>(b) * static_cast<size_t>(batch) + t0;
-
-        size_t mr = 0;
-        for (; mr + 2 <= m_len; mr += 2) {
-          const auto& blk0 =
-              reinterpret_cast<const BlockQ8_0*>(rows_ptr + (r0 + mr + 0) * row_bytes)[b];
-          const auto& blk1 =
-              reinterpret_cast<const BlockQ8_0*>(rows_ptr + (r0 + mr + 1) * row_bytes)[b];
-          KernelQ8_0_2xN(blk0.qs, blk1.qs, b_acts,
-                         Fp16ToFp32(blk0.d), Fp16ToFp32(blk1.d),
-                         n_len, acc[mr + 0], acc[mr + 1]);
-        }
-
-        for (; mr < m_len; ++mr) {
-          const auto& blk0 =
-              reinterpret_cast<const BlockQ8_0*>(rows_ptr + (r0 + mr) * row_bytes)[b];
-          const float dx0 = Fp16ToFp32(blk0.d);
-          for (int t = 0; t < n_len; ++t) {
-            const ActQ8_0& y = b_acts[t];
-            int32_t isum = 0;
-            for (int i = 0; i < kQk8_0; ++i) {
-              isum += static_cast<int32_t>(blk0.qs[i]) * static_cast<int32_t>(y.qs[i]);
-            }
-            acc[mr][t] += dx0 * y.d * static_cast<float>(isum);
-          }
-        }
-      }
-
-      for (int t = 0; t < n_len; ++t) {
-        float* yt = y_out + static_cast<size_t>(t0 + t) * y_stride + r0;
-        for (size_t mr = 0; mr < m_len; ++mr) {
-          yt[mr] = acc[mr][t];
-        }
-      }
+  auto tile = [](auto weight, const ActQ8_0* acts, size_t m, int n, auto& acc) {
+    for (size_t r = 0; r < m; r += 2) {
+      const auto& a = weight(r);
+      const auto& b = weight(r + 1);
+      KernelQ8_0_2xN(a.qs, b.qs, acts, Fp16ToFp32(a.d), Fp16ToFp32(b.d),
+                     n, acc[r], acc[r + 1]);
     }
-  }
+  };
 #else
-  for (size_t r = 0; r < num_rows; ++r) {
-    const auto* x = reinterpret_cast<const BlockQ8_0*>(rows_ptr + r * row_bytes);
-    for (int t = 0; t < batch; ++t) {
-      float sumf = 0.0f;
-      for (int b = 0; b < nb; ++b) {
-        const ActQ8_0& y = acts[static_cast<size_t>(b) * batch + t];
-        int32_t isum = 0;
-        for (int i = 0; i < kQk8_0; ++i) {
-          isum += static_cast<int32_t>(x[b].qs[i]) * static_cast<int32_t>(y.qs[i]);
-        }
-        sumf += Fp16ToFp32(x[b].d) * y.d * static_cast<float>(isum);
-      }
-      y_out[static_cast<size_t>(t) * y_stride + r] = sumf;
-    }
-  }
+  constexpr auto tile = nullptr;
 #endif
+  PackedMatMul<BlockQ8_0, DotRow1Q8_0>(rows_ptr, row_bytes, num_rows, acts, batch, nb,
+                                      y_out, y_stride, tile);
 }
 
 #undef HYMT_Q8_USE_DOT32

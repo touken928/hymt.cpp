@@ -20,7 +20,7 @@ struct BatchToken {
 
 // Execute a heterogeneous batch (1 <= batch <= Scratchpad::kPrefillBatch) of tokens across
 // one or more concurrent requests, reading each layer weight matrix ONCE for the entire batch.
-// When `batch == 1`, dispatches directly to the zero-overhead single-token fast path.
+// Single-token decode enables split attention and fused FFN kernels when applicable.
 // Writes normalized rows to sp.xb in logit_slot order.
 void ForwardBatch(const ModelWeights& model,
                   Scratchpad& sp,

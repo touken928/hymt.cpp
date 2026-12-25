@@ -57,7 +57,7 @@ bool Check(int batch, int outputs) {
 }  // namespace
 
 int main() {
-  for (int batch : {2, 3, 4, 5, 13})
+  for (int batch : {1, 2, 3, 4, 5, 13})
     for (int outputs = 0; outputs <= batch; ++outputs)
       if (!Check(batch, outputs)) return 1;
 }

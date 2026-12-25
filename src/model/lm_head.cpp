@@ -27,7 +27,9 @@ void Pack(const float* x, int valid, BlockQ2_0C& dst) {
       xy += a * q;
       yy += q * q;
     }
-    d = xy / yy;
+    const float next = xy / yy;
+    if (next == d) break;  // A fixed scale produces identical assignments on every later pass.
+    d = next;
   }
   dst.d = Fp32ToFp16(d);
   for (int i = 0; i < kQk2_0C / 4; ++i) {
@@ -98,11 +100,11 @@ void Select(const float* scores, const int32_t* r2v, int begin, int end, int32_t
   }
 }
 
-void AppendUniqueExtraRows(const VocabFilter& filter, const int32_t* v2r, size_t total_rows,
+void AppendUniqueExtraRows(const VocabFilter* filter, const int32_t* v2r, size_t total_rows,
                            size_t row_begin, size_t row_end, std::vector<int32_t>& out) {
   const size_t start = out.size();
-  if (const auto* extras = filter.extra_tokens) {
-    for (int32_t vid : *extras) {
+  if (filter) {
+    for (int32_t vid : filter->extra_tokens) {
       if (vid < 0 || static_cast<size_t>(vid) >= total_rows) continue;
       const size_t row = static_cast<size_t>(v2r[vid]);
       if (row < row_begin || row >= row_end) out.push_back(static_cast<int32_t>(row));
@@ -192,13 +194,12 @@ void LmHead::Init(const TensorView& output, hwy::ThreadPool& pool,
 }
 
 const Sampler::Candidates* LmHead::Run(hwy::ThreadPool& pool, Scratchpad& sp,
-                                       const std::vector<const Sampler*>& samplers,
-                                       const std::vector<VocabFilter>* filters) {
-  const int count = static_cast<int>(samplers.size());
+                                       const std::vector<LmHeadInput>& inputs) {
+  const int count = static_cast<int>(inputs.size());
   if (!count) return nullptr;
   // Share one full weight pass if any request needs the sampling distribution.
-  if (!coarse_.Valid() ||
-      std::any_of(samplers.begin(), samplers.end(), [](const Sampler* s) { return !s->IsGreedy(); })) {
+  const auto needs_full = [](const LmHeadInput& in) { return !in.sampler.IsGreedy(); };
+  if (!coarse_.Valid() || std::any_of(inputs.begin(), inputs.end(), needs_full)) {
     ProjectLogits(full_, sp.xb.get(), sp, pool, count);
     return nullptr;
   }
@@ -216,9 +217,10 @@ const Sampler::Candidates* LmHead::Run(hwy::ThreadPool& pool, Scratchpad& sp,
   const int32_t* r2v = row_to_vocab_.empty() ? nullptr : row_to_vocab_.data();
   const int32_t* v2r = vocab_to_row_.empty() ? nullptr : vocab_to_row_.data();
   size_t row_begin = 0, row_end = full_.rows;
-  if (filters && r2v && static_cast<int>(filters->size()) == count) {
+  if (r2v) {
     uint32_t mask = 0;
-    for (const auto& f : *filters) mask |= (f.bucket_mask ? f.bucket_mask : ~0u);
+    for (const auto& in : inputs)
+      mask |= in.filter && in.filter->bucket_mask ? in.filter->bucket_mask : ~0u;
     ResolveSpan(mask, num_buckets_, bucket_begin_, full_.rows, row_begin, row_end);
   }
   const size_t active_rows = row_end - row_begin;
@@ -239,8 +241,8 @@ const Sampler::Candidates* LmHead::Run(hwy::ThreadPool& pool, Scratchpad& sp,
 
     int32_t pen_rows[128];
     const size_t pen_count =
-        samplers[0]->CollectPenalizedRows(static_cast<int>(full_.rows), v2r, pen_rows);
-    const float pen = samplers[0]->RepetitionPenalty();
+        inputs[0].sampler.CollectPenalizedRows(static_cast<int>(full_.rows), v2r, pen_rows);
+    const float pen = inputs[0].sampler.RepetitionPenalty();
 
     constexpr size_t kChunk = 256;
     const uint64_t total_b = (active_rows + 15) / 16;
@@ -301,9 +303,9 @@ const Sampler::Candidates* LmHead::Run(hwy::ThreadPool& pool, Scratchpad& sp,
       for (int k = 0; k < worker_heaps_[w].count; ++k) PushTopK(top, top_count, worker_heaps_[w].heap[k]);
     }
 
-    if (filters && v2r && active_rows < full_.rows) {
+    if (v2r && active_rows < full_.rows) {
       extra_rows_.clear();
-      AppendUniqueExtraRows((*filters)[0], v2r, full_.rows, row_begin, row_end, extra_rows_);
+      AppendUniqueExtraRows(inputs[0].filter, v2r, full_.rows, row_begin, row_end, extra_rows_);
       for (int32_t row : extra_rows_) {
         float score = 0.0f;
         kernels::MatVecRowsQ2_0C(coarse_.RowPtr(row), coarse_.row_bytes, 1, q_coarse,
@@ -321,12 +323,12 @@ const Sampler::Candidates* LmHead::Run(hwy::ThreadPool& pool, Scratchpad& sp,
 
     extra_rows_.clear();
     size_t extra_off[Scratchpad::kPrefillBatch + 1] = {};
-    if (filters && v2r && active_rows < full_.rows) {
+    if (v2r && active_rows < full_.rows) {
       const size_t q_blocks = coarse_.cols / kActQ2_0CBlock;
       if (q_extra_.size() < q_blocks) q_extra_.resize(q_blocks);
       for (int t = 0; t < count; ++t) {
         const size_t start = extra_rows_.size();
-        AppendUniqueExtraRows((*filters)[t], v2r, full_.rows, row_begin, row_end, extra_rows_);
+        AppendUniqueExtraRows(inputs[t].filter, v2r, full_.rows, row_begin, row_end, extra_rows_);
         if (extra_rows_.size() > start) {
           kernels::QuantizeInputFor(GgmlType::Q2_0C, input + t * coarse_.cols,
                                     static_cast<int>(coarse_.cols), q_extra_.data());
@@ -362,7 +364,7 @@ const Sampler::Candidates* LmHead::Run(hwy::ThreadPool& pool, Scratchpad& sp,
 
     pool.Run(0, count, [&](uint64_t t, size_t) {
       float* scores = sp.logits.get() + t * full_.rows;
-      samplers[t]->Penalize(scores, static_cast<int>(full_.rows), v2r);
+      inputs[t].sampler.Penalize(scores, static_cast<int>(full_.rows), v2r);
       if (shards == 1) {
         Select(scores, r2v, static_cast<int>(row_begin), static_cast<int>(row_end),
                candidates_[t].data());
