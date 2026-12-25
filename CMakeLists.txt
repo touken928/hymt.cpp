@@ -21,13 +21,16 @@ if(MSVC AND HYMT_STATIC_CRT)
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
-# Shared compiler flags & platform definitions for all HY-MT targets
+# Native targets only. Python callbacks translate exceptions inside the binding.
 add_library(hymt_options INTERFACE)
 if(MSVC)
+  set(HYMT_NATIVE_FLAGS /GR- /EHs-c- /D_HAS_EXCEPTIONS=0)
   target_compile_options(hymt_options INTERFACE /W3 /utf-8)
 else()
+  set(HYMT_NATIVE_FLAGS -fno-exceptions -fno-rtti)
   target_compile_options(hymt_options INTERFACE -Wall -Wextra -Wno-unused-parameter)
 endif()
+target_compile_options(hymt_options INTERFACE ${HYMT_NATIVE_FLAGS})
 if(WIN32)
   target_compile_definitions(hymt_options INTERFACE NOMINMAX _CRT_SECURE_NO_WARNINGS)
 endif()
@@ -45,6 +48,8 @@ add_library(hwy_thread_pool STATIC
   third_party/highway/hwy/contrib/thread_pool/topology.cc
 )
 target_link_libraries(hwy_thread_pool PUBLIC hwy Threads::Threads)
+target_compile_options(hwy PRIVATE ${HYMT_NATIVE_FLAGS})
+target_compile_options(hwy_thread_pool PRIVATE ${HYMT_NATIVE_FLAGS})
 if(MINGW)
   if(HWY_HAVE_WIN32_SYNCHRONIZATION_LIB)
     target_link_libraries(hwy_thread_pool PUBLIC synchronization)
@@ -126,7 +131,7 @@ if(HYMT_BUILD_PYTHON)
   find_package(nanobind CONFIG REQUIRED)
 
   nanobind_add_module(_hymt STABLE_ABI NB_STATIC python/bindings.cpp)
-  target_link_libraries(_hymt PRIVATE hymt_core hymt_options)
+  target_link_libraries(_hymt PRIVATE hymt_core)
   install(TARGETS _hymt LIBRARY DESTINATION hymt)
 endif()
 

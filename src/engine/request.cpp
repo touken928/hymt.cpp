@@ -59,18 +59,15 @@ std::vector<int32_t> Request::Wait(const std::function<bool(const std::string&)>
     if (chunks.empty()) break;
     std::string chunk = std::move(chunks.front());
     chunks.pop_front();
-    if (IsCancelled()) continue;
 
     lk.unlock();
-    try {
-      if (!stream_cb(chunk)) cancelled.store(true, std::memory_order_relaxed);
-    } catch (...) {
-      cancelled.store(true, std::memory_order_relaxed);
-      lk.lock();
-      cv.wait(lk, [&] { return done; });
-      throw;
-    }
+    const bool keep_going = stream_cb(chunk);
+    if (!keep_going) cancelled.store(true, std::memory_order_relaxed);
     lk.lock();
+    if (!keep_going) {
+      cv.wait(lk, [&] { return done; });
+      break;
+    }
   }
   if (out_stats) *out_stats = stats;
   return {history.begin() + prompt_len, history.end()};

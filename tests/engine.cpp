@@ -3,7 +3,6 @@
 #include "engine/translation.h"
 #include "tokenizer/bpe_tokenizer.h"
 
-#include <stdexcept>
 #include <thread>
 
 namespace {
@@ -29,23 +28,17 @@ bool CheckStream() {
          ids == std::vector<int32_t>{2, 3} && stats.generated_tokens == 2;
 }
 
-bool CheckCancel(bool throws) {
+bool CheckCancel() {
   Request req({1}, {}, 2, true, {});
   req.EmitBytes("first");
   req.EmitBytes("second");
   req.Finish({});
   int calls = 0;
-  bool caught = false;
-  try {
-    req.Wait([&](const std::string&) {
-      ++calls;
-      if (throws) throw std::runtime_error("cancel");
-      return false;
-    }, nullptr);
-  } catch (const std::runtime_error&) {
-    caught = true;
-  }
-  return calls == 1 && req.IsCancelled() && caught == throws;
+  req.Wait([&](const std::string&) {
+    ++calls;
+    return false;
+  }, nullptr);
+  return calls == 1 && req.IsCancelled();
 }
 
 bool CheckCache() {
@@ -77,7 +70,7 @@ bool CheckFilter() {
 
 int main() {
   if (!CheckStream()) return 1;
-  if (!CheckCancel(false) || !CheckCancel(true)) return 2;
+  if (!CheckCancel()) return 2;
   if (!CheckCache()) return 3;
   if (!CheckFilter()) return 4;
 }

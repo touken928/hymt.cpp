@@ -56,6 +56,7 @@ struct ModelInfo {
 // Multiple threads may call Translate / Chat / GenerateTokens concurrently; requests
 // are automatically batched to share weight reads while keeping per-request Q8_0 KV caches
 // lazily allocated and auto-shrunk when idle.
+// Stream callbacks run on the caller thread and must not throw. Return false to cancel.
 class Engine {
  public:
   ~Engine();
