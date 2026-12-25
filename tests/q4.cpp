@@ -1,14 +1,15 @@
-#include "kernels/kernels.h"
-#include "hwy/highway.h"
+#include "doctest.h"
 
-#include <cstdio>
+#include "hwy/highway.h"
+#include "kernels/kernels.h"
+
 #include <random>
 #include <vector>
 
 namespace {
 using namespace hymt;
 
-bool CheckBatch(int batch) {
+void CheckBatch(int batch) {
   constexpr int rows = 37, stride = rows + 3, blocks = 4, cols = blocks * kQkK;
   std::mt19937 rng(100 + batch);
   std::vector<BlockQ4K> w(rows * blocks);
@@ -35,6 +36,7 @@ bool CheckBatch(int batch) {
   kernels::MatMulBatchQ4K(weights, row_bytes, rows, reinterpret_cast<const uint8_t*>(x.data()),
                           blocks * sizeof(BlockQ8K), batch, cols, out.data(), stride);
 
+  CAPTURE(batch);
   for (int t = 0; t < batch; ++t) {
     if (batch > 16 && t >= 5 && t < batch - 5 && (t % 31) != 0) continue;
     BlockQ8K token[blocks];
@@ -65,25 +67,28 @@ bool CheckBatch(int batch) {
         ref += token[b].d * (dx * static_cast<float>(sum_val) - dmin * static_cast<float>(sum_min));
       }
       if (vec[r] != ref || out[t * stride + r] != ref) {
-        std::fprintf(stderr, "Q4_K batch=%d token=%d row=%d ref=%g vec=%g batch_out=%g\n",
-                     batch, t, r, ref, vec[r], out[t * stride + r]);
-        return false;
+        CAPTURE(t);
+        CAPTURE(r);
+        CHECK(vec[r] == ref);
+        CHECK(out[t * stride + r] == ref);
+        return;
       }
     }
     for (int r = rows; r < stride; ++r) {
-      if (out[t * stride + r] != -1.0f) return false;
+      REQUIRE(out[t * stride + r] == -1.0f);
     }
   }
-  return true;
 }
+
 }  // namespace
 
-int main() {
+TEST_CASE("Q4_K matvec and batched matmul across SIMD targets") {
   for (auto target : hwy::SupportedAndGeneratedTargets()) {
     hwy::SetSupportedTargetsForTest(target);
-    std::printf("Testing %s\n", hwy::TargetName(target));
+    const char* target_name = hwy::TargetName(target);
+    CAPTURE(target_name);
     for (int batch : {1, 2, 3, 4, 7, 33, 64, 67, 130, 256, 260}) {
-      if (!CheckBatch(batch)) return 1;
+      CheckBatch(batch);
     }
   }
   hwy::SetSupportedTargetsForTest(0);

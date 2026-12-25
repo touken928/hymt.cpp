@@ -1,89 +1,113 @@
+#include "doctest.h"
+
 #include "hymt/hymt.hpp"
 
 #include <cstdlib>
-#include <iostream>
 #include <string>
 #include <vector>
 
-namespace {
-
-bool TestBasicContracts() {
-  if (hymt_abi_version() != HYMT_ABI_VERSION) return false;
+TEST_CASE("C++17 header-only wrapper Result<T> and RAII contracts") {
+  CHECK(hymt_abi_version() == HYMT_ABI_VERSION);
 
   hymt::Status ok = hymt::Status::Ok();
-  if (!ok.ok() || ok.code() != hymt::ErrorCode::Ok || !ok.message().empty()) return false;
+  CHECK(ok.ok());
+  CHECK(ok.code() == hymt::ErrorCode::Ok);
+  CHECK(ok.message().empty());
 
-  hymt::CancelToken tok;
-  auto st = hymt::CancelToken::Create(tok);
-  if (!st.ok() || !tok || tok.IsCancelled()) return false;
-  tok.Cancel();
-  if (!tok.IsCancelled()) return false;
-  tok.Reset();
-  if (tok.IsCancelled()) return false;
+  auto tok = hymt::CancelToken::Create();
+  REQUIRE(static_cast<bool>(tok));
+  CHECK_FALSE(tok->IsCancelled());
+  tok->Cancel();
+  CHECK(tok->IsCancelled());
+  tok->Reset();
+  CHECK_FALSE(tok->IsCancelled());
 
-  hymt::Engine eng;
-  st = hymt::Engine::Load("/definitely/missing/model.gguf", eng);
-  if (st.ok() || st.code() != hymt::ErrorCode::Io || st.message().empty() || eng) return false;
+  auto missing = hymt::Engine::Load("/definitely/missing/model.gguf");
+  CHECK_FALSE(static_cast<bool>(missing));
+  CHECK(missing.code() == hymt::ErrorCode::Io);
+  CHECK_FALSE(missing.message().empty());
 
-  const char* simd = hymt::Engine::ActiveSimdTargetName();
-  return simd != nullptr && simd[0] != '\0';
+  CHECK_FALSE(hymt::Engine::ActiveSimdTargetName().empty());
 }
 
-bool TestLiveModel(const char* path) {
+TEST_CASE("C++17 header-only wrapper live model integration") {
+  const char* path = std::getenv("HYMT_TEST_MODEL");
+  if (!path || path[0] == '\0') return;
+
   hymt::EngineOptions eopts;
   eopts.num_threads = 4;
   eopts.max_context = 512;
   eopts.max_batch = 2;
 
-  hymt::Engine eng;
-  auto st = hymt::Engine::Load(path, eopts, eng);
-  if (!st.ok() || !eng) return false;
+  auto eng = hymt::Engine::Load(path, eopts);
+  REQUIRE_MESSAGE(static_cast<bool>(eng), eng.message());
 
-  hymt::ModelInfo info;
-  st = eng.Info(info);
-  if (!st.ok() || info.architecture.empty() || info.num_layers <= 0) return false;
+  const hymt::ModelInfo info = eng->Info();
+  CHECK_FALSE(info.architecture.empty());
+  CHECK_FALSE(info.simd_target.empty());
+  CHECK(info.num_layers > 0);
 
-  std::vector<int32_t> ids;
-  st = eng.Encode("Hello world!", ids);
-  if (!st.ok() || ids.empty()) return false;
+  auto ids = eng->Encode("Hello world!");
+  REQUIRE(static_cast<bool>(ids));
+  REQUIRE_FALSE(ids->empty());
 
-  std::string_view first_piece;
-  st = eng.DecodeToken(ids[0], first_piece);
-  if (!st.ok() || first_piece.empty()) return false;
+  CHECK_FALSE(eng->DecodeToken((*ids)[0]).empty());
 
-  std::string decoded;
-  st = eng.Decode(ids, decoded);
-  if (!st.ok() || decoded != "Hello world!") return false;
+  auto decoded = eng->Decode(*ids);
+  REQUIRE(static_cast<bool>(decoded));
+  CHECK(*decoded == "Hello world!");
 
   hymt::GenerateOptions gopts;
   gopts.max_new_tokens = 16;
-  std::string translated;
-  hymt::GenerateStats stats;
-  st = eng.Translate("Hello world!", "Chinese", translated, gopts, &stats);
-  if (!st.ok() || translated.empty() || stats.generated_tokens <= 0) return false;
 
-  size_t stream_chunks = 0;
-  st = eng.TranslateStream(
+  // Value-returning Translate -> Result<TextResult>
+  auto res = eng->Translate("Hello world!", "Chinese", gopts);
+  REQUIRE(static_cast<bool>(res));
+  CHECK_FALSE(res->text.empty());
+  CHECK(res->stats.generated_tokens > 0);
+
+  // Void-returning streaming callback (always continues)
+  std::string streamed;
+  auto st_void = eng->Translate(
       "Hello world!", "Chinese",
-      [&](std::string_view piece) {
+      [&](std::string_view piece) { streamed.append(piece); },
+      gopts);
+  REQUIRE(static_cast<bool>(st_void));
+  CHECK(streamed == res->text);
+  CHECK(st_void->generated_tokens > 0);
+
+  // Bool-returning streaming callback with early cancellation
+  size_t stream_chunks = 0;
+  auto st_cancel = eng->Translate(
+      "Hello world!", "Chinese",
+      [&](std::string_view piece) -> bool {
         if (!piece.empty()) ++stream_chunks;
         return false;
       },
-      gopts, nullptr, &stats);
-  if (st.code() != hymt::ErrorCode::Cancelled || stream_chunks != 1 ||
-      stats.finish_reason != hymt::FinishReason::Cancelled) {
-    return false;
-  }
+      gopts);
+  CHECK(st_cancel.code() == hymt::ErrorCode::Cancelled);
+  CHECK(stream_chunks == 1);
+  CHECK(st_cancel->finish_reason == hymt::FinishReason::Cancelled);
 
-  return true;
-}
+  // max_new_tokens == 0 returns Ok + FinishReason::Length with 0 generated tokens
+  hymt::GenerateOptions zero_opts;
+  zero_opts.max_new_tokens = 0;
+  auto zero_res = eng->Translate("Hello world!", "Chinese", zero_opts);
+  REQUIRE(static_cast<bool>(zero_res));
+  CHECK(zero_res->text.empty());
+  CHECK(zero_res->stats.generated_tokens == 0);
+  CHECK(zero_res->stats.finish_reason == hymt::FinishReason::Length);
 
-}  // namespace
-
-int main() {
-  if (!TestBasicContracts()) return 1;
-  if (const char* model = std::getenv("HYMT_TEST_MODEL"); model && model[0] != '\0') {
-    if (!TestLiveModel(model)) return 2;
-  }
-  return 0;
+  // Chat overloads (with/without system prompt and streaming)
+  auto chat_res = eng->Chat("Translate to Chinese: Hi", gopts);
+  REQUIRE(static_cast<bool>(chat_res));
+  auto chat_sys = eng->Chat("Translate to Chinese: Hi", "Be concise.", gopts);
+  REQUIRE(static_cast<bool>(chat_sys));
+  std::string chat_streamed;
+  auto chat_st = eng->Chat(
+      "Translate to Chinese: Hi",
+      [&](std::string_view piece) { chat_streamed.append(piece); },
+      gopts);
+  REQUIRE(static_cast<bool>(chat_st));
+  CHECK(chat_streamed == chat_res->text);
 }

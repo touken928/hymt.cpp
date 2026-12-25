@@ -48,3 +48,4 @@ set(CMAKE_AR     "${_zig_ar}"     CACHE FILEPATH "" FORCE)
 set(CMAKE_RANLIB "${_zig_ranlib}" CACHE FILEPATH "" FORCE)
 
 set(CMAKE_EXE_LINKER_FLAGS_INIT "-s")
+set(CMAKE_SHARED_LINKER_FLAGS_INIT "-s")

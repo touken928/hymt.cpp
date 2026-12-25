@@ -1,14 +1,15 @@
-#include "kernels/kernels.h"
-#include "hwy/highway.h"
+#include "doctest.h"
 
-#include <cstdio>
+#include "hwy/highway.h"
+#include "kernels/kernels.h"
+
 #include <random>
 #include <vector>
 
 namespace {
 using namespace hymt;
 
-bool Check(int batch) {
+void CheckBatch(int batch) {
   constexpr int rows = 71, stride = rows + 3, cols = 1024;
   constexpr int blocks = cols / kQk2_0C;
   constexpr int subblocks = cols / kActQ2_0CBlock;
@@ -25,23 +26,26 @@ bool Check(int batch) {
     b.sum = 0;
     for (auto* group : {b.qs0, b.qs1, b.qs2, b.qs3}) {
       for (int i = 0; i < 64; ++i) {
-        group[i] = static_cast<int>(rng() % 255) - 127;
+        group[i] = static_cast<int8_t>(static_cast<int>(rng() % 255) - 127);
         b.sum += group[i];
       }
     }
   }
+
   const auto* weights = reinterpret_cast<const uint8_t*>(w.data());
   constexpr size_t row_bytes = blocks * sizeof(BlockQ2_0C);
-  std::vector<float> out(batch * stride, -1);
+  std::vector<float> out(batch * stride, -1.0f);
   kernels::MatMulBatchQ2_0C(weights, row_bytes, rows, reinterpret_cast<const uint8_t*>(x.data()),
                             subblocks * sizeof(ActQ2_0C), batch, cols, out.data(), stride);
+
+  CAPTURE(batch);
   for (int t = 0; t < batch; ++t) {
     ActQ2_0C token[subblocks];
     for (int s = 0; s < subblocks; ++s) token[s] = x[s * batch + t];
     float vec[rows];
     kernels::MatVecRowsQ2_0C(weights, row_bytes, rows, token, cols, vec);
     for (int r = 0; r < rows; ++r) {
-      float ref = 0;
+      float ref = 0.0f;
       for (int s = 0; s < subblocks; ++s) {
         const auto& b = w[r * blocks + s / 2];
         const auto& a = token[s];
@@ -55,22 +59,29 @@ bool Check(int batch) {
         }
       }
       if (vec[r] != ref || out[t * stride + r] != ref) {
-        std::fprintf(stderr, "batch=%d token=%d row=%d ref=%g vec=%g batch_out=%g\n",
-                     batch, t, r, ref, vec[r], out[t * stride + r]);
-        return false;
+        CAPTURE(t);
+        CAPTURE(r);
+        CHECK(vec[r] == ref);
+        CHECK(out[t * stride + r] == ref);
+        return;
       }
     }
-    for (int r = rows; r < stride; ++r) if (out[t * stride + r] != -1) return false;
+    for (int r = rows; r < stride; ++r) {
+      REQUIRE(out[t * stride + r] == -1.0f);
+    }
   }
-  return true;
 }
+
 }  // namespace
 
-int main() {
+TEST_CASE("Q2_0C matvec and batched matmul across SIMD targets") {
   for (auto target : hwy::SupportedAndGeneratedTargets()) {
     hwy::SetSupportedTargetsForTest(target);
-    std::printf("Testing %s\n", hwy::TargetName(target));
-    for (int batch : {1, 2, 3, 4, 7, 33, 64, 67, 130, 256, 260}) if (!Check(batch)) return 1;
+    const char* target_name = hwy::TargetName(target);
+    CAPTURE(target_name);
+    for (int batch : {1, 2, 3, 4, 7, 33, 64, 67, 130, 256, 260}) {
+      CheckBatch(batch);
+    }
   }
   hwy::SetSupportedTargetsForTest(0);
 }

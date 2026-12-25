@@ -76,10 +76,22 @@ int DetectPhysicalCores() {
 }
 
 bool FileIsReadable(const std::string& path) {
+#ifdef _WIN32
+  const int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+  if (wlen <= 0) return false;
+  std::wstring wpath(static_cast<size_t>(wlen), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, &wpath[0], wlen);
+  HANDLE fh = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                          FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (fh == INVALID_HANDLE_VALUE) return false;
+  CloseHandle(fh);
+  return true;
+#else
   std::FILE* f = std::fopen(path.c_str(), "rb");
   if (!f) return false;
   std::fclose(f);
   return true;
+#endif
 }
 
 struct ActiveSlot {
@@ -266,6 +278,14 @@ struct EngineImpl::State {
     }
 
     const int prompt_len = static_cast<int>(std::min<size_t>(prompt_tokens.size(), max_ctx));
+    if (params.max_new_tokens == 0) {
+      if (out_stats) {
+        *out_stats = RequestStats{};
+        out_stats->prompt_tokens = prompt_len;
+        out_stats->finish_reason = RequestFinishReason::Length;
+      }
+      return RequestOutcome::Ok;
+    }
     const int remaining = max_ctx - prompt_len;
     const int budget = params.max_new_tokens == -1
                            ? remaining

@@ -1040,20 +1040,23 @@ void HandleTranslate(SocketFd fd, ServerContext& ctx, const hymt_json::Value& re
   const bool stream = req.GetBool("stream", false);
   const hymt::GenerateOptions opts = ParseGenOptions(req);
 
-  hymt::GenerateStats stats;
-
   if (!stream) {
-    std::string translation;
-    ctx.engine.Translate(text, target_lang, translation, opts, &stats);
-    std::string body = "{\"translation\":" + hymt_json::Quote(translation) +
-                       ",\"finish_reason\":" + hymt_json::Quote(ctx.FinishReason(stats)) +
-                       ",\"usage\":" + FormatUsageJson(stats) +
-                       ",\"timings\":" + FormatTimingsJson(stats) + "}";
+    auto res = ctx.engine.Translate(text, target_lang, opts);
+    if (!res) {
+      const int code = res.code() == hymt::ErrorCode::InvalidArg ? 400 : 500;
+      SendError(fd, code, code == 400 ? "Bad Request" : "Internal Server Error",
+                std::string(res.message()));
+      return;
+    }
+    std::string body = "{\"translation\":" + hymt_json::Quote(res->text) +
+                       ",\"finish_reason\":" + hymt_json::Quote(ctx.FinishReason(res->stats)) +
+                       ",\"usage\":" + FormatUsageJson(res->stats) +
+                       ",\"timings\":" + FormatTimingsJson(res->stats) + "}";
     SendJsonResponse(fd, 200, "OK", body);
   } else {
     if (!SendSseHeaders(fd)) return;
     bool client_ok = true;
-    ctx.engine.TranslateStream(
+    auto stats = ctx.engine.Translate(
         text, target_lang,
         [&](std::string_view piece) -> bool {
           if (!piece.empty() && !SendSseData(fd, "{\"delta\":" + hymt_json::Quote(piece) + "}")) {
@@ -1062,12 +1065,12 @@ void HandleTranslate(SocketFd fd, ServerContext& ctx, const hymt_json::Value& re
           }
           return true;
         },
-        opts, nullptr, &stats);
+        opts);
     if (client_ok) {
       SendSseData(fd, "{\"done\":true,\"finish_reason\":" +
-                          hymt_json::Quote(ctx.FinishReason(stats)) +
-                          ",\"usage\":" + FormatUsageJson(stats) +
-                          ",\"timings\":" + FormatTimingsJson(stats) + "}");
+                          hymt_json::Quote(ctx.FinishReason(*stats)) +
+                          ",\"usage\":" + FormatUsageJson(*stats) +
+                          ",\"timings\":" + FormatTimingsJson(*stats) + "}");
       SendSseData(fd, "[DONE]");
     }
   }
@@ -1083,21 +1086,23 @@ void HandleChatCompletions(SocketFd fd, ServerContext& ctx, const hymt_json::Val
   const bool stream = req.GetBool("stream", false);
   const hymt::GenerateOptions opts = ParseGenOptions(req);
   const std::string prompt_str = FormatOpenAiMessages(msgs->arr);
-  std::vector<int32_t> prompt_ids;
-  ctx.engine.Encode(prompt_str, prompt_ids, true);
+  auto encoded = ctx.engine.Encode(prompt_str, true);
+  const auto& prompt_ids = *encoded;
 
   const uint64_t id_num = ++ctx.req_counter;
   const int64_t created = static_cast<int64_t>(std::time(nullptr));
   const std::string cmpl_id = "chatcmpl-hymt-" + std::to_string(id_num);
 
-  hymt::GenerateStats stats;
-
   if (!stream) {
-    std::vector<int32_t> out_ids;
-    ctx.engine.GenerateTokens(prompt_ids, out_ids, opts, &stats);
-    std::string content;
-    ctx.engine.Decode(out_ids, content);
-    const char* finish_reason = ctx.FinishReason(stats);
+    auto res = ctx.engine.GenerateTokens(prompt_ids, opts);
+    if (!res) {
+      const int code = res.code() == hymt::ErrorCode::InvalidArg ? 400 : 500;
+      SendError(fd, code, code == 400 ? "Bad Request" : "Internal Server Error",
+                std::string(res.message()));
+      return;
+    }
+    auto content = ctx.engine.Decode(res->tokens);
+    const char* finish_reason = ctx.FinishReason(res->stats);
 
     std::ostringstream oss;
     oss << "{\"id\":" << hymt_json::Quote(cmpl_id)
@@ -1105,9 +1110,9 @@ void HandleChatCompletions(SocketFd fd, ServerContext& ctx, const hymt_json::Val
         << ",\"created\":" << created
         << ",\"model\":" << hymt_json::Quote(ctx.model_id)
         << ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
-        << hymt_json::Quote(content) << "},\"finish_reason\":\"" << finish_reason << "\"}]"
-        << ",\"usage\":" << FormatUsageJson(stats)
-        << ",\"timings\":" << FormatTimingsJson(stats) << "}";
+        << hymt_json::Quote(*content) << "},\"finish_reason\":\"" << finish_reason << "\"}]"
+        << ",\"usage\":" << FormatUsageJson(res->stats)
+        << ",\"timings\":" << FormatTimingsJson(res->stats) << "}";
     SendJsonResponse(fd, 200, "OK", oss.str());
   } else {
     if (!SendSseHeaders(fd)) return;
@@ -1127,8 +1132,8 @@ void HandleChatCompletions(SocketFd fd, ServerContext& ctx, const hymt_json::Val
     if (!send_chunk("{\"role\":\"assistant\"}", "null")) return;
 
     bool client_ok = true;
-    ctx.engine.GenerateTokensStream(
-        prompt_ids.data(), prompt_ids.size(),
+    auto stats = ctx.engine.GenerateTokens(
+        prompt_ids,
         [&](std::string_view piece) -> bool {
           if (!piece.empty() && !send_chunk("{\"content\":" + hymt_json::Quote(piece) + "}", "null")) {
             client_ok = false;
@@ -1136,12 +1141,12 @@ void HandleChatCompletions(SocketFd fd, ServerContext& ctx, const hymt_json::Val
           }
           return true;
         },
-        opts, nullptr, &stats);
+        opts);
 
     if (client_ok) {
-      const char* finish_reason = ctx.FinishReason(stats);
+      const char* finish_reason = ctx.FinishReason(*stats);
       send_chunk("{}", std::string("\"") + finish_reason + "\"",
-                 ",\"usage\":" + FormatUsageJson(stats));
+                 ",\"usage\":" + FormatUsageJson(*stats));
       SendSseData(fd, "[DONE]");
     }
   }
@@ -1291,11 +1296,13 @@ int main(int argc, char** argv) {
   }
 
   ServerContext ctx;
-  if (auto st = hymt::Engine::Load(model_path, eng_opts, ctx.engine); !st.ok()) {
-    std::cerr << "Failed to load model: " << st.message() << "\n";
+  auto loaded = hymt::Engine::Load(model_path, eng_opts);
+  if (!loaded) {
+    std::cerr << "Failed to load model: " << loaded.message() << "\n";
     return 1;
   }
-  ctx.engine.Info(ctx.info);
+  ctx.engine = std::move(*loaded);
+  ctx.info = ctx.engine.Info();
   ctx.model_id = ExtractModelId(model_path);
 
 #ifdef _WIN32
@@ -1340,12 +1347,13 @@ int main(int argc, char** argv) {
   std::signal(SIGINT, HandleSignal);
   std::signal(SIGTERM, HandleSignal);
 
+  const auto simd = ctx.engine.SimdTargetName();
   std::fprintf(stderr,
-               "[hymt_server] Loaded %s (%.*s) | SIMD=%s | max_batch=%d\n"
+               "[hymt_server] Loaded %s (%.*s) | SIMD=%.*s | max_batch=%d\n"
                "[hymt_server] Web UI:    http://%s:%d/\n"
                "[hymt_server] Endpoints: GET /, GET /health, GET /v1/models, POST /v1/translate, POST /v1/chat/completions\n",
                ctx.model_id.c_str(), static_cast<int>(ctx.info.architecture.size()),
-               ctx.info.architecture.data(), ctx.engine.SimdTargetName(),
+               ctx.info.architecture.data(), static_cast<int>(simd.size()), simd.data(),
                std::max(1, eng_opts.max_batch), host.c_str(), port);
   std::fflush(stderr);
 

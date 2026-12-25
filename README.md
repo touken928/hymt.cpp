@@ -25,21 +25,23 @@ A lightweight C++17 CPU inference engine for Tencent **HY-MT** translation model
 
 ## Architecture
 
-Prompt → [Tokenizer](src/tokenizer/) → [Batch scheduler](src/engine.cpp) → [Forward pass](src/model/forward.cpp) → [LM head](src/model/lm_head.cpp) → [Sampler](src/model/sampler.cpp)
+Prompt → [Tokenizer](src/tokenizer/) → [Batch scheduler](src/engine/engine.cpp) → [Forward pass](src/model/forward.cpp) → [LM head](src/model/lm_head.cpp) → [Sampler](src/model/sampler.cpp)
 
 ```text
 hymt.cpp/
-├── include/hymt/engine.h   # Public C++ API
+├── include/hymt/
+│   ├── hymt.h              # Public C99 binary ABI (sole exported boundary)
+│   └── hymt.hpp            # Header-only C++17 RAII wrapper over hymt.h
 ├── src/
-│   ├── engine.cpp          # Model loading and batch scheduling
-│   ├── engine/             # Requests, streaming, KV pool and translation filters
+│   ├── c_api.cpp           # C99 ABI exports
+│   ├── engine/             # Model loading, batch scheduling, KV pool and filters
 │   ├── gguf/               # Memory mapping and tensor views
 │   ├── tokenizer/          # BPE and chat templates
 │   ├── model/              # Weights, KV cache, forward pass and sampling
 │   └── kernels/            # SIMD kernels and shared helpers in common/
-├── apps/                   # CLI, HTTP server and Web UI
-├── python/                 # nanobind bindings
-├── tests/                  # Regression tests
+├── apps/                   # C99 CLI, C++17 HTTP server and Web UI
+├── python/                 # Pure-Python ctypes bindings and tests
+├── tests/                  # doctest regression suite
 └── third_party/highway/    # SIMD and thread pool
 ```
 
@@ -52,6 +54,10 @@ git submodule update --init --recursive
 # Build the CLI and server with Clang and Ninja
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_C_COMPILER=clang
 cmake --build build --target hymt_cli hymt_server -j
+
+# Optional: build shared C ABI library (libhymt) and run tests
+cmake -B build-shared -G Ninja -DCMAKE_BUILD_TYPE=Release -DHYMT_BUILD_SHARED=ON -DHYMT_BUILD_TESTS=ON
+cmake --build build-shared -j && ctest --test-dir build-shared --output-on-failure
 ```
 
 ## Usage
@@ -82,23 +88,25 @@ Then open `http://localhost:8080/` for the Web UI or call `/v1/translate` and `/
 
 ## C++ API Example
 
-Native builds disable exceptions and RTTI. Stream callbacks run on the caller thread and must not throw. Return `false` to cancel.
+`include/hymt/hymt.h` defines the C99 binary ABI (`libhymt.so` / `libhymt.dylib` / `hymt.dll`) with opaque `hymt_status_t*` errors, `struct_size`-versioned structs, and lock-free `hymt_cancel_token_t`. `include/hymt/hymt.hpp` is a header-only C++17 RAII wrapper over `hymt.h` (compatible with `-fno-exceptions -fno-rtti`). Stream callbacks run on the caller thread and must not throw; return `false` to cancel.
 
 ```cpp
-#include "hymt/engine.h"
+#include "hymt/hymt.hpp"
 #include <iostream>
 
 int main() {
-  std::string err;
-  auto engine = hymt::Engine::Load("models/Hy-MT3-1.8B-2bit.gguf", {}, &err);
+  auto engine = hymt::Engine::Load("models/Hy-MT3-1.8B-2bit.gguf");
   if (!engine) {
-    std::cerr << err << "\n";
+    std::cerr << engine.message() << "\n";
     return 1;
   }
 
-  hymt::GenerateStats stats;
-  std::string out = engine->Translate("Hello world!", "Chinese", {}, nullptr, &stats);
-  std::cout << out << "\n";
+  auto res = engine->Translate("Hello world!", "Chinese");
+  if (!res) {
+    std::cerr << res.message() << "\n";
+    return 1;
+  }
+  std::cout << res->text << "\n";
 }
 ```
 
@@ -106,7 +114,7 @@ int main() {
 
 Callback exceptions cancel the request and propagate to Python.
 
-Prebuilt `abi3` wheels (Python 3.12+, zero runtime dependencies) are available for Linux (`x86_64` / `aarch64`), Windows (`AMD64` / `ARM64`), and macOS (`arm64`):
+Prebuilt universal `py3` wheels (Python 3.9+, pure `ctypes` over `libhymt`, zero runtime dependencies) are available for Linux (`x86_64` / `aarch64`), Windows (`AMD64` / `ARM64`), and macOS (`arm64`):
 
 ```bash
 pip install hymt-cpp

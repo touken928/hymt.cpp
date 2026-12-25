@@ -1,6 +1,7 @@
+#include "doctest.h"
+
 #include "model/forward.h"
 
-#include <algorithm>
 #include <random>
 #include <vector>
 
@@ -9,7 +10,7 @@ using namespace hymt;
 
 // Compare sparse output selection against a full forward pass on the same
 // two independent sequences. Check the next chunk also sees the same KV.
-bool Check(int batch, int outputs) {
+void CheckSparseOutputSelection(int batch, int outputs) {
   constexpr int dim = 128;
   ModelWeights model;
   auto& cfg = model.config;
@@ -19,10 +20,10 @@ bool Check(int batch, int outputs) {
   std::vector<float> matrix(dim * dim), norm(dim, 1.f);
   std::mt19937 rng(42);
   for (auto& v : matrix) v = (static_cast<int>(rng() % 201) - 100) * 0.001f;
-  const TensorView w{reinterpret_cast<const uint8_t*>(matrix.data()), dim, dim,
-                     GgmlType::F32, dim * sizeof(float)};
-  const TensorView n{reinterpret_cast<const uint8_t*>(norm.data()), dim, 1,
-                     GgmlType::F32, dim * sizeof(float)};
+  const TensorView w{reinterpret_cast<const uint8_t*>(matrix.data()), dim, dim, GgmlType::F32,
+                     dim * sizeof(float)};
+  const TensorView n{reinterpret_cast<const uint8_t*>(norm.data()), dim, 1, GgmlType::F32,
+                     dim * sizeof(float)};
   model.token_embd = w;
   model.output_norm = n;
   model.layers.resize(cfg.num_layers);
@@ -51,13 +52,18 @@ bool Check(int batch, int outputs) {
     result.insert(result.end(), sp.xb.get(), sp.xb.get() + 2 * dim);
     return result;
   };
-  const auto ref = run(true);
-  return run(false) == ref;
+
+  CAPTURE(batch);
+  CAPTURE(outputs);
+  REQUIRE(run(false) == run(true));
 }
+
 }  // namespace
 
-int main() {
-  for (int batch : {1, 2, 3, 4, 5, 13})
-    for (int outputs = 0; outputs <= batch; ++outputs)
-      if (!Check(batch, outputs)) return 1;
+TEST_CASE("ForwardBatch sparse output selection matches full pass") {
+  for (int batch : {1, 2, 3, 4, 5, 13}) {
+    for (int outputs = 0; outputs <= batch; ++outputs) {
+      CheckSparseOutputSelection(batch, outputs);
+    }
+  }
 }

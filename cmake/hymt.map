@@ -1,6 +1,0 @@
-HYMT_1.0 {
-  global:
-    hymt_*;
-  local:
-    *;
-};

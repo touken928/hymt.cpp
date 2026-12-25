@@ -11,17 +11,22 @@ permissions:
 
 jobs:
   build-binaries:
-    name: Build ${{ matrix.os }} binaries (amd64, arm64)
+    name: Build ${{ matrix.os }} binaries, C SDK & wheels (amd64, arm64)
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: windows
-            targets: "amd64:x86_64-windows-gnu:.exe arm64:aarch64-windows-gnu:.exe"
+            # arch:exe_target:lib_target:exe_ext:lib_name:wheel_plat
+            targets: >-
+              amd64:x86_64-windows-gnu:x86_64-windows-gnu:.exe:hymt.dll:win_amd64
+              arm64:aarch64-windows-gnu:aarch64-windows-gnu:.exe:hymt.dll:win_arm64
             archive_ext: zip
           - os: linux
-            targets: "amd64:x86_64-linux-musl: arm64:aarch64-linux-musl:"
+            targets: >-
+              amd64:x86_64-linux-musl:x86_64-linux-gnu.2.28::libhymt.so:manylinux_2_28_x86_64
+              arm64:aarch64-linux-musl:aarch64-linux-gnu.2.28::libhymt.so:manylinux_2_28_aarch64
             archive_ext: tar.gz
     steps:
       - name: Checkout repository
@@ -33,22 +38,29 @@ jobs:
       - name: Install Ninja
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ninja-build
 
-      - name: Set up Zig (Clang + MinGW / musl cross-compiler)
+      - name: Set up Zig (Clang + MinGW / musl / glibc cross-compiler)
         uses: mlugg/setup-zig@v2
 
-      - name: Cross-compile ${{ matrix.os }} (amd64, arm64)
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+
+      - name: Cross-compile ${{ matrix.os }} binaries, libhymt & py3 wheels
         run: |
           set -euo pipefail
           zig c++ --version
           os="${{ matrix.os }}"
           tag=$([ "${GITHUB_REF_TYPE:-}" = "tag" ] && echo "$GITHUB_REF_NAME" || echo "dev")
-          mkdir -p dist
+          mkdir -p dist wheelhouse
 
           for spec in ${{ matrix.targets }}; do
-            IFS=: read -r arch ztarget ext <<< "$spec"
+            IFS=: read -r arch exe_target lib_target ext lib_name wheel_plat <<< "$spec"
+
+            # 1. Build static CLI & Server binaries
             bdir="build-${os}-${arch}"
-            echo "=== Building ${os}-${arch} (${ztarget}) ==="
-            cmake -B "$bdir" -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/zig.cmake -DZIG_TARGET="$ztarget"
+            echo "=== Building ${os}-${arch} apps (${exe_target}) ==="
+            cmake -B "$bdir" -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/zig.cmake -DZIG_TARGET="$exe_target"
             cmake --build "$bdir" --target hymt_cli hymt_server -j"$(nproc)"
 
             for bin in "$bdir/hymt_cli$ext" "$bdir/hymt_server$ext"; do
@@ -59,22 +71,66 @@ jobs:
               fi
             done
 
+            # 2. Build shared C ABI library (libhymt.so against glibc 2.28 / hymt.dll for Windows)
+            sdir="build-shared-${os}-${arch}"
+            echo "=== Building ${os}-${arch} shared C ABI (${lib_target}) ==="
+            cmake -B "$sdir" -G Ninja \
+              -DCMAKE_TOOLCHAIN_FILE=cmake/zig.cmake \
+              -DZIG_TARGET="$lib_target" \
+              -DHYMT_BUILD_APPS=OFF \
+              -DHYMT_BUILD_SHARED=ON
+            cmake --build "$sdir" --target hymt -j"$(nproc)"
+
+            lib_path="$PWD/$sdir/$lib_name"
+            file "$lib_path"
+            if [ "$os" = "linux" ]; then
+              echo "Dynamic deps of $lib_name:"
+              readelf -d "$lib_path" | grep NEEDED || true
+              bad_syms=$(nm -D --defined-only "$lib_path" | awk 'NF >= 3 && $2 ~ /^[TtDdBbRr]$/ {print $3}' | grep -vE '^(hymt_|_init$|_fini$|_edata$|_end$|__bss_start$)' || true)
+              if [ -n "$bad_syms" ]; then
+                echo "ERROR: unexpected exported symbols in $lib_name:" >&2
+                echo "$bad_syms" >&2
+                exit 1
+              fi
+            fi
+
             if [ "$os" = "linux" ] && [ "$arch" = "amd64" ]; then
               "$bdir/hymt_cli" --help
               "$bdir/hymt_server" --help
             fi
 
+            # 3. Package GitHub Release archive (CLI, Server, C/C++ headers, shared lib)
             stage="dist/hymt-${tag}-${os}-${arch}"
-            mkdir -p "$stage"
+            mkdir -p "$stage/lib" "$stage/include/hymt"
             cp "$bdir/hymt_cli$ext" "$bdir/hymt_server$ext" LICENSE README.md "$stage/"
+            cp "$lib_path" "$stage/lib/"
+            cp include/hymt/hymt.h include/hymt/hymt.hpp "$stage/include/hymt/"
             if [ "$os" = "windows" ]; then
               (cd "$stage" && zip -q -r "../hymt-${tag}-${os}-${arch}.zip" .)
             else
               tar -C "$stage" -czf "dist/hymt-${tag}-${os}-${arch}.tar.gz" .
             fi
+
+            # 4. Package universal Python 3 wheel (py3-none-<wheel_plat>.whl)
+            wtmp="wheelhouse-tmp-${os}-${arch}"
+            rm -rf "$wtmp"
+            uv build --wheel --out-dir "$wtmp/base" --config-setting=wheel.cmake=false --config-setting=wheel.platlib=true
+            uvx --from wheel wheel unpack -d "$wtmp/unpacked" "$wtmp"/base/*.whl
+            wdir=$(echo "$wtmp"/unpacked/*)
+            mkdir -p "$wdir/hymt/_lib"
+            cp "$lib_path" "$wdir/hymt/_lib/"
+            uvx --from wheel wheel pack -d "$wtmp/packed" "$wdir"
+            uvx --from wheel wheel tags --remove --platform-tag="$wheel_plat" "$wtmp"/packed/*.whl
+            mv "$wtmp"/packed/*.whl wheelhouse/
+            rm -rf "$wtmp"
           done
 
-          ls -lh dist/*.${{ matrix.archive_ext }}
+          if [ "$os" = "linux" ]; then
+            echo "=== Smoke-testing linux/x86_64 py3 wheel ==="
+            uv run --no-project --with wheelhouse/*x86_64.whl python python/tests/test_hymt.py
+          fi
+
+          ls -lh dist/*.${{ matrix.archive_ext }} wheelhouse/*.whl
 
       - name: Upload ${{ matrix.os }} release archives
         uses: actions/upload-artifact@v4
@@ -83,15 +139,18 @@ jobs:
           path: dist/*.${{ matrix.archive_ext }}
           if-no-files-found: error
 
-      - name: Set up uv
-        if: matrix.os == 'linux'
-        uses: astral-sh/setup-uv@v5
+      - name: Upload ${{ matrix.os }} wheels
+        uses: actions/upload-artifact@v4
         with:
-          enable-cache: false
+          name: wheel-${{ matrix.os }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
 
       - name: Build Python sdist
         if: matrix.os == 'linux'
-        run: uv build --sdist --out-dir dist-sdist
+        run: |
+          uv build --sdist --out-dir dist-sdist
+          ls -lh dist-sdist/*.tar.gz
 
       - name: Upload sdist
         if: matrix.os == 'linux'
@@ -99,6 +158,91 @@ jobs:
         with:
           name: python-sdist
           path: dist-sdist/*.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS binaries, C SDK & wheel (arm64)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: false
+
+      - name: Build macOS arm64 binaries, libhymt.dylib & py3 wheel
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: |
+          set -euo pipefail
+          tag=$([ "${GITHUB_REF_TYPE:-}" = "tag" ] && echo "$GITHUB_REF_NAME" || echo "dev")
+          mkdir -p dist wheelhouse
+
+          # 1. Build standalone static CLI, Server & run full regression tests
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DHYMT_BUILD_TESTS=ON
+          cmake --build build -j"$(sysctl -n hw.ncpu)"
+          ctest --test-dir build --output-on-failure
+
+          # 2. Build shared C ABI library (libhymt.dylib) & run public ABI tests against it
+          cmake -B build-shared -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DHYMT_BUILD_APPS=OFF \
+            -DHYMT_BUILD_SHARED=ON \
+            -DHYMT_BUILD_TESTS=ON
+          cmake --build build-shared --target hymt hymt_api_tests -j"$(sysctl -n hw.ncpu)"
+          ./build-shared/hymt_api_tests
+
+          # Verify only _hymt_* symbols are exported
+          bad_syms=$(nm -gU build-shared/libhymt.dylib | awk '{print $3}' | grep -v '^_hymt_' || true)
+          if [ -n "$bad_syms" ]; then
+            echo "ERROR: unexpected exported symbols in libhymt.dylib:" >&2
+            echo "$bad_syms" >&2
+            exit 1
+          fi
+          otool -L build-shared/libhymt.dylib
+
+          # Package macOS Release archive
+          stage="dist/hymt-${tag}-macos-arm64"
+          mkdir -p "$stage/lib" "$stage/include/hymt"
+          cp build/hymt_cli build/hymt_server LICENSE README.md "$stage/"
+          cp build-shared/libhymt.dylib "$stage/lib/"
+          cp include/hymt/hymt.h include/hymt/hymt.hpp "$stage/include/hymt/"
+          tar -C "$stage" -czf "dist/hymt-${tag}-macos-arm64.tar.gz" .
+
+          # Package macOS py3 wheel and smoke-test it
+          rm -rf wheelhouse-tmp
+          uv build --wheel --out-dir wheelhouse-tmp/base --config-setting=wheel.cmake=false --config-setting=wheel.platlib=true
+          uvx --from wheel wheel unpack -d wheelhouse-tmp/unpacked wheelhouse-tmp/base/*.whl
+          wdir=$(echo wheelhouse-tmp/unpacked/*)
+          mkdir -p "$wdir/hymt/_lib"
+          cp build-shared/libhymt.dylib "$wdir/hymt/_lib/"
+          uvx --from wheel wheel pack -d wheelhouse "$wdir"
+          rm -rf wheelhouse-tmp
+          uv run --no-project --with wheelhouse/*.whl python python/tests/test_hymt.py
+          ls -lh dist/*.tar.gz wheelhouse/*.whl
+
+      - name: Upload macOS release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: hymt-macos
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+      - name: Upload macOS wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos
+          path: wheelhouse/*.whl
           if-no-files-found: error
 
   build-docker:
@@ -138,81 +282,9 @@ jobs:
             type=gha,scope=docker
           cache-to: type=gha,mode=max,scope=docker
 
-  build-wheels:
-    name: Build Python ${{ matrix.os_name }} ${{ matrix.arch }} wheel
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os_name: Linux
-            arch: x86_64
-            runner: ubuntu-latest
-            cibw_archs: x86_64
-          - os_name: Linux
-            arch: aarch64
-            runner: ubuntu-24.04-arm
-            cibw_archs: aarch64
-          - os_name: Windows
-            arch: AMD64
-            runner: windows-latest
-            cibw_archs: AMD64
-            msvc_arch: x64
-          - os_name: Windows
-            arch: ARM64
-            runner: windows-11-arm
-            cibw_archs: ARM64
-            msvc_arch: arm64
-          - os_name: macOS
-            arch: arm64
-            runner: macos-latest
-            cibw_archs: arm64
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          submodules: recursive
-
-      - name: Set up MSVC environment (Windows)
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: ${{ matrix.msvc_arch }}
-
-      - name: Set up Ninja (Windows)
-        if: runner.os == 'Windows'
-        uses: seanmiddleditch/gha-setup-ninja@v5
-
-      - name: Build wheels
-        uses: pypa/cibuildwheel@v2.23
-        env:
-          # Single cp312-abi3 wheel per platform covers Python 3.12+ (3.12 / 3.13 / 3.14 / ...)
-          CIBW_BUILD: "cp312-*"
-          CIBW_SKIP: "*-musllinux_*"
-          CIBW_ARCHS: ${{ matrix.cibw_archs }}
-          CIBW_BUILD_FRONTEND: build
-          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
-          CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
-          CIBW_BEFORE_ALL_LINUX: "dnf install -y clang && dnf clean all"
-          CIBW_ENVIRONMENT_LINUX: 'CC=clang CXX=clang++'
-          CIBW_ENVIRONMENT_MACOS: 'MACOSX_DEPLOYMENT_TARGET="13.0"'
-          CIBW_ENVIRONMENT_WINDOWS: >-
-            CMAKE_GENERATOR=Ninja
-            CXXFLAGS="/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"
-            CMAKE_ARGS="-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl"
-          CIBW_TEST_COMMAND: 'python -c "import hymt; print(hymt.Engine, hymt.__all__)"'
-
-      - name: Upload wheel
-        uses: actions/upload-artifact@v4
-        with:
-          name: wheel-${{ matrix.os_name }}-${{ matrix.arch }}
-          path: wheelhouse/*.whl
-          if-no-files-found: error
-
   publish:
     name: Publish GitHub Release & Docker Image
-    needs: [build-binaries, build-docker, build-wheels]
+    needs: [build-binaries, build-macos, build-docker]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -267,7 +339,7 @@ jobs:
           cache-from: |
             type=registry,ref=${{ steps.image.outputs.name }}:buildcache
             type=gha,scope=docker
-          cache-to: type=registry,ref=${{ steps.image.outputs.name }}:buildcache,mode=max,image-manifest=true,oci-mediatypes=true
+          cache-to: type=gha,mode=max,scope=docker
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -279,7 +351,7 @@ jobs:
 
   publish-pypi:
     name: Publish Python Package to PyPI
-    needs: [build-binaries, build-docker, build-wheels]
+    needs: [build-binaries, build-macos, build-docker]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment:
@@ -302,7 +374,7 @@ jobs:
           path: dist
 
       - name: List distribution files
-        run: ls -la dist/
+        run: ls -lh dist/
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1

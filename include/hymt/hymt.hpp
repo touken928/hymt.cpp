@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -66,6 +67,46 @@ class Status {
   hymt_status_t* raw_ = nullptr;
 };
 
+// Value-or-status result type (similar to std::expected<T, Status>), safe under -fno-exceptions.
+// Even on non-OK statuses (such as ErrorCode::Cancelled), partial value/stats remain inspectable.
+template <typename T>
+class Result {
+ public:
+  Result(Status status, T value = T{}) noexcept(std::is_nothrow_move_constructible_v<T>)
+      : status_(std::move(status)), value_(std::move(value)) {}
+
+  Result(Result&&) noexcept(std::is_nothrow_move_constructible_v<T>) = default;
+  Result& operator=(Result&&) noexcept(std::is_nothrow_move_assignable_v<T>) = default;
+  Result(const Result&) = delete;
+  Result& operator=(const Result&) = delete;
+
+  bool ok() const noexcept { return status_.ok(); }
+  explicit operator bool() const noexcept { return ok(); }
+
+  const Status& status() const noexcept { return status_; }
+  ErrorCode code() const noexcept { return status_.code(); }
+  std::string_view message() const noexcept { return status_.message(); }
+
+  T& value() & noexcept { return value_; }
+  const T& value() const& noexcept { return value_; }
+  T&& value() && noexcept { return std::move(value_); }
+
+  T& operator*() & noexcept { return value_; }
+  const T& operator*() const& noexcept { return value_; }
+  T&& operator*() && noexcept { return std::move(value_); }
+
+  T* operator->() noexcept { return &value_; }
+  const T* operator->() const noexcept { return &value_; }
+
+  T value_or(T fallback) && noexcept(std::is_nothrow_move_constructible_v<T>) {
+    return ok() ? std::move(value_) : std::move(fallback);
+  }
+
+ private:
+  Status status_;
+  T value_{};
+};
+
 // Move-only RAII wrapper for lock-free thread-safe cancellation tokens.
 class CancelToken {
  public:
@@ -85,11 +126,10 @@ class CancelToken {
   CancelToken(const CancelToken&) = delete;
   CancelToken& operator=(const CancelToken&) = delete;
 
-  static Status Create(CancelToken& out) noexcept {
+  static Result<CancelToken> Create() noexcept {
     hymt_cancel_token_t* tok = nullptr;
     Status st(hymt_cancel_token_create(&tok));
-    if (st.ok()) out = CancelToken(tok);
-    return st;
+    return {std::move(st), CancelToken(tok)};
   }
 
   void Cancel() noexcept { hymt_cancel_token_cancel(raw_); }
@@ -162,6 +202,16 @@ struct GenerateStats {
   }
 };
 
+struct TextResult {
+  std::string text;
+  GenerateStats stats;
+};
+
+struct TokensResult {
+  std::vector<int32_t> tokens;
+  GenerateStats stats;
+};
+
 struct ModelInfo {
   std::string_view architecture;
   std::string_view name;
@@ -196,27 +246,48 @@ struct ModelInfo {
 
 namespace detail {
 
+template <typename Fn, typename = void>
+struct IsStreamCallback : std::false_type {};
+
+template <typename Fn>
+struct IsStreamCallback<
+    Fn,
+    std::enable_if_t<std::is_invocable_v<Fn&, std::string_view> &&
+                     (std::is_void_v<std::invoke_result_t<Fn&, std::string_view>> ||
+                      std::is_convertible_v<std::invoke_result_t<Fn&, std::string_view>, bool>)>>
+    : std::true_type {};
+
+template <typename Fn>
+using EnableIfStream = std::enable_if_t<IsStreamCallback<std::remove_reference_t<Fn>>::value>;
+
 template <typename Fn>
 int StreamAdapter(const char* chunk, size_t len, void* user_data) {
   auto* fn = static_cast<Fn*>(user_data);
-  return (*fn)(std::string_view(chunk, len)) ? 1 : 0;
+  const std::string_view piece(chunk, len);
+  if constexpr (std::is_void_v<std::invoke_result_t<Fn&, std::string_view>>) {
+    (*fn)(piece);
+    return 1;
+  } else {
+    return (*fn)(piece) ? 1 : 0;
+  }
 }
 
-inline void MoveBuffer(hymt_buffer_t& buf, std::string* dst) {
-  if (dst && buf.data) dst->assign(buf.data, buf.len);
-  else if (dst) dst->clear();
+inline std::string TakeBuffer(hymt_buffer_t& buf) {
+  std::string out = buf.data ? std::string(buf.data, buf.len) : std::string{};
   hymt_buffer_free(&buf);
+  return out;
 }
 
-inline void MoveTokens(hymt_tokens_t& toks, std::vector<int32_t>* dst) {
-  if (dst && toks.data) dst->assign(toks.data, toks.data + toks.len);
-  else if (dst) dst->clear();
+inline std::vector<int32_t> TakeTokens(hymt_tokens_t& toks) {
+  std::vector<int32_t> out;
+  if (toks.data && toks.len > 0) out.assign(toks.data, toks.data + toks.len);
   hymt_tokens_free(&toks);
+  return out;
 }
 
 }  // namespace detail
 
-// Header-only C++17 RAII wrapper strictly built on top of hymt/hymt.h C ABI.
+// Header-only C++17 RAII interface strictly built on top of the hymt/hymt.h C99 ABI.
 // Thread-safe for concurrent inference calls on the same Engine instance.
 class Engine {
  public:
@@ -236,152 +307,147 @@ class Engine {
   Engine(const Engine&) = delete;
   Engine& operator=(const Engine&) = delete;
 
-  static Status Load(const std::string& gguf_path, const EngineOptions& opts, Engine& out_engine) {
+  static Result<Engine> Load(std::string_view gguf_path, const EngineOptions& opts = {}) {
+    const std::string path(gguf_path);
     const hymt_engine_options_t c_opts = opts.ToC();
     hymt_engine_t* handle = nullptr;
-    Status st(hymt_engine_load(gguf_path.c_str(), &c_opts, &handle));
-    if (st.ok()) out_engine = Engine(handle);
-    return st;
-  }
-
-  static Status Load(const std::string& gguf_path, Engine& out_engine) {
-    return Load(gguf_path, EngineOptions{}, out_engine);
+    Status st(hymt_engine_load(path.c_str(), &c_opts, &handle));
+    return {std::move(st), Engine(handle)};
   }
 
   explicit operator bool() const noexcept { return raw_ != nullptr; }
   hymt_engine_t* raw() const noexcept { return raw_; }
 
-  Status Translate(std::string_view text, std::string_view target_lang, std::string& out_text,
-                   const GenerateOptions& opts = {}, GenerateStats* out_stats = nullptr) const {
+  // --- Translation ---
+
+  Result<TextResult> Translate(std::string_view text, std::string_view target_lang,
+                               const GenerateOptions& opts = {}) const {
     const hymt_generate_options_t c_opts = opts.ToC();
     hymt_buffer_t buf{};
     hymt_generate_stats_t c_stats = HYMT_GENERATE_STATS_INIT;
     Status st(hymt_translate(raw_, text.data(), text.size(), target_lang.data(), target_lang.size(),
-                             &c_opts, nullptr, nullptr, &buf, out_stats ? &c_stats : nullptr));
-    if (out_stats) *out_stats = GenerateStats::FromC(c_stats);
-    detail::MoveBuffer(buf, &out_text);
-    return st;
+                             &c_opts, nullptr, nullptr, &buf, &c_stats));
+    return {std::move(st), {detail::TakeBuffer(buf), GenerateStats::FromC(c_stats)}};
   }
 
-  template <typename StreamFn>
-  Status TranslateStream(std::string_view text, std::string_view target_lang, StreamFn&& stream_cb,
-                         const GenerateOptions& opts = {}, std::string* out_text = nullptr,
-                         GenerateStats* out_stats = nullptr) const {
+  // Streaming callback may return `void` (always continue) or `bool` (`false` cancels).
+  template <typename StreamFn, typename = detail::EnableIfStream<StreamFn>>
+  Result<GenerateStats> Translate(std::string_view text, std::string_view target_lang,
+                                  StreamFn&& on_chunk, const GenerateOptions& opts = {}) const {
     using Fn = std::remove_reference_t<StreamFn>;
     const hymt_generate_options_t c_opts = opts.ToC();
-    hymt_buffer_t buf{};
     hymt_generate_stats_t c_stats = HYMT_GENERATE_STATS_INIT;
     Status st(hymt_translate(raw_, text.data(), text.size(), target_lang.data(), target_lang.size(),
-                             &c_opts, &detail::StreamAdapter<Fn>, &stream_cb,
-                             out_text ? &buf : nullptr, out_stats ? &c_stats : nullptr));
-    if (out_stats) *out_stats = GenerateStats::FromC(c_stats);
-    if (out_text) detail::MoveBuffer(buf, out_text);
-    return st;
+                             &c_opts, &detail::StreamAdapter<Fn>, &on_chunk, nullptr, &c_stats));
+    return {std::move(st), GenerateStats::FromC(c_stats)};
   }
 
-  Status Chat(std::string_view user_prompt, std::string& out_text,
-              std::string_view system_prompt = {}, const GenerateOptions& opts = {},
-              GenerateStats* out_stats = nullptr) const {
+  // --- Chat ---
+
+  Result<TextResult> Chat(std::string_view user_prompt, const GenerateOptions& opts = {}) const {
+    return Chat(user_prompt, std::string_view{}, opts);
+  }
+
+  Result<TextResult> Chat(std::string_view user_prompt, std::string_view system_prompt,
+                          const GenerateOptions& opts = {}) const {
     const hymt_generate_options_t c_opts = opts.ToC();
     hymt_buffer_t buf{};
     hymt_generate_stats_t c_stats = HYMT_GENERATE_STATS_INIT;
     Status st(hymt_chat(raw_, user_prompt.data(), user_prompt.size(),
                         system_prompt.empty() ? nullptr : system_prompt.data(),
-                        system_prompt.size(), &c_opts, nullptr, nullptr, &buf,
-                        out_stats ? &c_stats : nullptr));
-    if (out_stats) *out_stats = GenerateStats::FromC(c_stats);
-    detail::MoveBuffer(buf, &out_text);
-    return st;
+                        system_prompt.size(), &c_opts, nullptr, nullptr, &buf, &c_stats));
+    return {std::move(st), {detail::TakeBuffer(buf), GenerateStats::FromC(c_stats)}};
   }
 
-  template <typename StreamFn>
-  Status ChatStream(std::string_view user_prompt, StreamFn&& stream_cb,
-                    std::string_view system_prompt = {}, const GenerateOptions& opts = {},
-                    std::string* out_text = nullptr, GenerateStats* out_stats = nullptr) const {
+  template <typename StreamFn, typename = detail::EnableIfStream<StreamFn>>
+  Result<GenerateStats> Chat(std::string_view user_prompt, StreamFn&& on_chunk,
+                             const GenerateOptions& opts = {}) const {
+    return Chat(user_prompt, std::string_view{}, std::forward<StreamFn>(on_chunk), opts);
+  }
+
+  template <typename StreamFn, typename = detail::EnableIfStream<StreamFn>>
+  Result<GenerateStats> Chat(std::string_view user_prompt, std::string_view system_prompt,
+                             StreamFn&& on_chunk, const GenerateOptions& opts = {}) const {
     using Fn = std::remove_reference_t<StreamFn>;
     const hymt_generate_options_t c_opts = opts.ToC();
-    hymt_buffer_t buf{};
     hymt_generate_stats_t c_stats = HYMT_GENERATE_STATS_INIT;
     Status st(hymt_chat(raw_, user_prompt.data(), user_prompt.size(),
                         system_prompt.empty() ? nullptr : system_prompt.data(),
-                        system_prompt.size(), &c_opts, &detail::StreamAdapter<Fn>, &stream_cb,
-                        out_text ? &buf : nullptr, out_stats ? &c_stats : nullptr));
-    if (out_stats) *out_stats = GenerateStats::FromC(c_stats);
-    if (out_text) detail::MoveBuffer(buf, out_text);
-    return st;
+                        system_prompt.size(), &c_opts, &detail::StreamAdapter<Fn>, &on_chunk,
+                        nullptr, &c_stats));
+    return {std::move(st), GenerateStats::FromC(c_stats)};
   }
 
-  Status GenerateTokens(const int32_t* prompt_tokens, size_t prompt_len,
-                        std::vector<int32_t>& out_tokens, const GenerateOptions& opts = {},
-                        GenerateStats* out_stats = nullptr) const {
+  // --- Token-level Generation ---
+
+  Result<TokensResult> GenerateTokens(const int32_t* prompt_tokens, size_t prompt_len,
+                                      const GenerateOptions& opts = {}) const {
     const hymt_generate_options_t c_opts = opts.ToC();
     hymt_tokens_t toks{};
     hymt_generate_stats_t c_stats = HYMT_GENERATE_STATS_INIT;
     Status st(hymt_generate_tokens(raw_, prompt_tokens, prompt_len, &c_opts, nullptr, nullptr,
-                                   &toks, out_stats ? &c_stats : nullptr));
-    if (out_stats) *out_stats = GenerateStats::FromC(c_stats);
-    detail::MoveTokens(toks, &out_tokens);
-    return st;
+                                   &toks, &c_stats));
+    return {std::move(st), {detail::TakeTokens(toks), GenerateStats::FromC(c_stats)}};
   }
 
-  Status GenerateTokens(const std::vector<int32_t>& prompt_tokens,
-                        std::vector<int32_t>& out_tokens, const GenerateOptions& opts = {},
-                        GenerateStats* out_stats = nullptr) const {
-    return GenerateTokens(prompt_tokens.data(), prompt_tokens.size(), out_tokens, opts, out_stats);
+  Result<TokensResult> GenerateTokens(const std::vector<int32_t>& prompt_tokens,
+                                      const GenerateOptions& opts = {}) const {
+    return GenerateTokens(prompt_tokens.data(), prompt_tokens.size(), opts);
   }
 
-  template <typename StreamFn>
-  Status GenerateTokensStream(const int32_t* prompt_tokens, size_t prompt_len, StreamFn&& stream_cb,
-                              const GenerateOptions& opts = {},
-                              std::vector<int32_t>* out_tokens = nullptr,
-                              GenerateStats* out_stats = nullptr) const {
+  template <typename StreamFn, typename = detail::EnableIfStream<StreamFn>>
+  Result<GenerateStats> GenerateTokens(const int32_t* prompt_tokens, size_t prompt_len,
+                                       StreamFn&& on_chunk,
+                                       const GenerateOptions& opts = {}) const {
     using Fn = std::remove_reference_t<StreamFn>;
     const hymt_generate_options_t c_opts = opts.ToC();
-    hymt_tokens_t toks{};
     hymt_generate_stats_t c_stats = HYMT_GENERATE_STATS_INIT;
     Status st(hymt_generate_tokens(raw_, prompt_tokens, prompt_len, &c_opts,
-                                   &detail::StreamAdapter<Fn>, &stream_cb,
-                                   out_tokens ? &toks : nullptr, out_stats ? &c_stats : nullptr));
-    if (out_stats) *out_stats = GenerateStats::FromC(c_stats);
-    if (out_tokens) detail::MoveTokens(toks, out_tokens);
-    return st;
+                                   &detail::StreamAdapter<Fn>, &on_chunk, nullptr, &c_stats));
+    return {std::move(st), GenerateStats::FromC(c_stats)};
   }
 
-  Status Info(ModelInfo& out_info) const noexcept {
+  template <typename StreamFn, typename = detail::EnableIfStream<StreamFn>>
+  Result<GenerateStats> GenerateTokens(const std::vector<int32_t>& prompt_tokens,
+                                       StreamFn&& on_chunk,
+                                       const GenerateOptions& opts = {}) const {
+    return GenerateTokens(prompt_tokens.data(), prompt_tokens.size(),
+                          std::forward<StreamFn>(on_chunk), opts);
+  }
+
+  // --- Metadata & Tokenizer ---
+
+  ModelInfo Info() const noexcept {
     hymt_model_info_t c_info = HYMT_MODEL_INFO_INIT;
     Status st(hymt_engine_info(raw_, &c_info));
-    if (st.ok()) out_info = ModelInfo::FromC(c_info);
-    return st;
+    return st.ok() ? ModelInfo::FromC(c_info) : ModelInfo{};
   }
 
-  const char* SimdTargetName() const noexcept { return hymt_simd_target_name(raw_); }
-  static const char* ActiveSimdTargetName() noexcept { return hymt_simd_target_name(nullptr); }
+  std::string_view SimdTargetName() const noexcept { return hymt_simd_target_name(raw_); }
+  static std::string_view ActiveSimdTargetName() noexcept { return hymt_simd_target_name(nullptr); }
 
-  Status Encode(std::string_view text, std::vector<int32_t>& out_tokens,
-                bool parse_special = true) const {
+  Result<std::vector<int32_t>> Encode(std::string_view text, bool parse_special = true) const {
     hymt_tokens_t toks{};
     Status st(hymt_encode(raw_, text.data(), text.size(), parse_special ? 1 : 0, &toks));
-    detail::MoveTokens(toks, &out_tokens);
-    return st;
+    return {std::move(st), detail::TakeTokens(toks)};
   }
 
-  Status Decode(const int32_t* tokens, size_t len, std::string& out_text) const {
+  Result<std::string> Decode(const int32_t* tokens, size_t len) const {
     hymt_buffer_t buf{};
     Status st(hymt_decode(raw_, tokens, len, &buf));
-    detail::MoveBuffer(buf, &out_text);
-    return st;
+    return {std::move(st), detail::TakeBuffer(buf)};
   }
 
-  Status Decode(const std::vector<int32_t>& tokens, std::string& out_text) const {
-    return Decode(tokens.data(), tokens.size(), out_text);
+  Result<std::string> Decode(const std::vector<int32_t>& tokens) const {
+    return Decode(tokens.data(), tokens.size());
   }
 
-  Status DecodeToken(int32_t token_id, std::string_view& out_piece) const noexcept {
+  // Zero-copy borrowed lookup valid for the lifetime of this Engine.
+  std::string_view DecodeToken(int32_t token_id) const noexcept {
     const char* ptr = nullptr;
     size_t len = 0;
     Status st(hymt_decode_token(raw_, token_id, &ptr, &len));
-    if (st.ok()) out_piece = std::string_view(ptr, len);
-    return st;
+    return (st.ok() && ptr) ? std::string_view(ptr, len) : std::string_view{};
   }
 
  private:

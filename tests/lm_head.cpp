@@ -1,19 +1,18 @@
-#include "model/lm_head.h"
-
-#include <algorithm>
-#include <cstdio>
-#include <cstring>
-#include <numeric>
+#include "doctest.h"
 
 #include "model/forward.h"
+#include "model/lm_head.h"
 #include "model/sampler.h"
+
+#include <algorithm>
+#include <cstring>
+#include <numeric>
+#include <vector>
 
 namespace {
 using namespace hymt;
 
-// Constant positive rows with increasing scales give a predictable winner
-// for either sign of input, including when the last 128 IDs are penalized.
-bool Check(GgmlType type, int cols, int batch) {
+void CheckType(GgmlType type, int cols, int batch) {
   constexpr int rows = 259;
   const size_t bytes = cols / BlockSize(type) * TypeSizeBytes(type);
   std::vector<uint8_t> weights(rows * bytes, 1);
@@ -52,29 +51,34 @@ bool Check(GgmlType type, int cols, int batch) {
   std::vector<LmHeadInput> req(batch, {sampler});
   for (int t = 0; t < batch; ++t) std::fill_n(sp.xb.get() + t * cols, cols, t % 2 ? -1.f : 1.f);
 
+  const char* type_name = GgmlTypeName(type);
+  CAPTURE(type_name);
+  CAPTURE(cols);
+  CAPTURE(batch);
+
   ProjectLogits(w, sp.xb.get(), sp, pool, batch);
   std::vector<float> ref(sp.logits.get(), sp.logits.get() + batch * rows);
   const auto* candidates = head.Run(pool, sp, req);
-  if ((candidates == nullptr) != (type == GgmlType::Q2_0C)) return false;
+  REQUIRE((candidates == nullptr) == (type == GgmlType::Q2_0C));
   for (int t = 0; t < batch; ++t) {
     float* scores = sp.logits.get() + t * rows;
     const auto* ids = candidates ? candidates + t : nullptr;
     if (ids) {
-      for (int id : *ids)
-        if (scores[id] != ref[t * rows + id]) return false;
+      for (int id : *ids) REQUIRE(scores[id] == ref[t * rows + id]);
     }
-    if (sampler.Sample(scores, rows, ids) != (t % 2 ? 0 : rows - 129)) return false;
+    REQUIRE(sampler.Sample(scores, rows, ids) == (t % 2 ? 0 : rows - 129));
   }
   opts.temperature = 0.8f;
   Sampler stochastic(history, opts);
   req.pop_back();
   req.push_back({stochastic});
-  if (head.Run(pool, sp, req)) return false;
-  return std::equal(ref.begin(), ref.end(), sp.logits.get());
+  REQUIRE(head.Run(pool, sp, req) == nullptr);
+  REQUIRE(std::equal(ref.begin(), ref.end(), sp.logits.get()));
 }
 
-// Equal scores across uneven worker ranges must favor the smallest unpenalized IDs.
-bool CheckTies() {
+}  // namespace
+
+TEST_CASE("LM head tie-breaking across worker ranges") {
   constexpr int cols = 32, rows = 16387;
   std::vector<float> weights(rows * cols, 1.f);
   TensorView w{reinterpret_cast<const uint8_t*>(weights.data()), cols, rows, GgmlType::F32,
@@ -90,23 +94,20 @@ bool CheckTies() {
   std::vector<int32_t> history{0, 0, 1, 4095, 4096, 8193, rows - 1, -1, rows};
   Sampler sampler(history, {});
   std::fill_n(sp.xb.get(), 2 * cols, 1.f);
+
   for (int batch : {1, 2}) {
     auto* result = head.Run(pool, sp, std::vector<LmHeadInput>(batch, {sampler}));
-    if (!result) return false;
+    REQUIRE(result != nullptr);
     for (int t = 0; t < batch; ++t) {
       auto ids = result[t];
       std::sort(ids.begin(), ids.end());
-      for (int i = 0; i < static_cast<int>(ids.size()); ++i)
-        if (ids[i] != i + 2) return false;
-      if (sampler.Sample(sp.logits.get() + t * rows, rows, &result[t]) != 2) return false;
+      for (int i = 0; i < static_cast<int>(ids.size()); ++i) REQUIRE(ids[i] == i + 2);
+      REQUIRE(sampler.Sample(sp.logits.get() + t * rows, rows, &result[t]) == 2);
     }
   }
-  return true;
 }
 
-// Bucketed coarse projection must preserve exact winners, tie-breaking, repetition penalties,
-// and prompt-specific extra tokens outside the active bucket mask.
-bool CheckBuckets() {
+TEST_CASE("LM head vocabulary buckets, extra tokens, and tie-breaking") {
   constexpr int cols = 512, rows = 600;
   std::vector<float> weights(rows * cols, 1.f);
   for (int r = 0; r < rows; ++r) {
@@ -137,35 +138,37 @@ bool CheckBuckets() {
   VocabFilter filter{(1u << 0) | (1u << 1), {}};
   std::vector<LmHeadInput> req{{sampler, &filter}};
   const auto* cands = head.Run(pool, sp, req);
-  if (!cands || sampler.Sample(sp.logits.get(), rows, cands) != 398) return false;
+  REQUIRE(cands != nullptr);
+  CHECK(sampler.Sample(sp.logits.get(), rows, cands) == 398);
 
-  // 2. Same active buckets, plus extra_tokens = {599, 599} (duplicate outside active buckets).
-  // Row 599 has the highest score and must win.
+  // 2. Duplicate extra_tokens outside active buckets.
   filter.extra_tokens = {599, 599};
   cands = head.Run(pool, sp, req);
-  if (!cands || sampler.Sample(sp.logits.get(), rows, cands) != 599) return false;
+  REQUIRE(cands != nullptr);
+  CHECK(sampler.Sample(sp.logits.get(), rows, cands) == 599);
 
-  // 3. Disjoint buckets (0|2, skipping bucket 1) -> row 599 wins.
+  // 3. Disjoint buckets (0|2).
   filter = {(1u << 0) | (1u << 2), {}};
   cands = head.Run(pool, sp, req);
-  if (!cands || sampler.Sample(sp.logits.get(), rows, cands) != 599) return false;
+  REQUIRE(cands != nullptr);
+  CHECK(sampler.Sample(sp.logits.get(), rows, cands) == 599);
 
-  // 4. Penalized extra_token outside active buckets: 599 is penalized (score / 4),
-  // so unpenalized extra_token 598 must win.
+  // 4. Penalized extra_token outside active buckets + batch isolation.
   std::vector<int32_t> history_extra{399, 599};
   Sampler sampler_extra(history_extra, opts);
   filter = {(1u << 0) | (1u << 1), {599, 598}};
   cands = head.Run(pool, sp, {{sampler_extra, &filter}});
-  if (!cands || sampler_extra.Sample(sp.logits.get(), rows, cands) != 598) return false;
+  REQUIRE(cands != nullptr);
+  CHECK(sampler_extra.Sample(sp.logits.get(), rows, cands) == 598);
 
-  // Extra tokens and repetition penalties must stay paired with their own batch row.
   std::fill_n(sp.xb.get() + cols, cols, 1.f);
   const VocabFilter other{filter.bucket_mask, {597}};
   cands = head.Run(pool, sp, {{sampler_extra, &filter}, {sampler, &other}});
-  if (!cands || sampler_extra.Sample(sp.logits.get(), rows, cands) != 598 ||
-      sampler.Sample(sp.logits.get() + rows, rows, cands + 1) != 597) return false;
+  REQUIRE(cands != nullptr);
+  CHECK(sampler_extra.Sample(sp.logits.get(), rows, cands) == 598);
+  CHECK(sampler.Sample(sp.logits.get() + rows, rows, cands + 1) == 597);
 
-  // 5. Bucketed tie-breaking: smaller vocab_id must win even when placed in a later bucket.
+  // 5. Bucketed tie-breaking: smaller vocab_id wins even in a later bucket.
   std::fill(weights.begin(), weights.end(), 1.f);
   std::vector<uint8_t> rev_buckets(rows);
   for (int r = 0; r < rows; ++r) rev_buckets[r] = (r < 300) ? 1 : 0;
@@ -173,21 +176,15 @@ bool CheckBuckets() {
   rev_head.Init(w, pool, &rev_buckets);
   const std::vector<int32_t> empty;
   Sampler no_pen(empty, {});
-  std::vector<LmHeadInput> req_tie{{no_pen}};
-  cands = rev_head.Run(pool, sp, req_tie);
-  if (!cands) return false;
+  cands = rev_head.Run(pool, sp, {{no_pen}});
+  REQUIRE(cands != nullptr);
   auto ids = cands[0];
   std::sort(ids.begin(), ids.end());
-  for (int i = 0; i < static_cast<int>(ids.size()); ++i)
-    if (ids[i] != i) return false;
-  if (no_pen.Sample(sp.logits.get(), rows, cands) != 0) return false;
-
-  return true;
+  for (int i = 0; i < static_cast<int>(ids.size()); ++i) REQUIRE(ids[i] == i);
+  CHECK(no_pen.Sample(sp.logits.get(), rows, cands) == 0);
 }
 
-// Verify fused online Top-K (count == 1) matches the multi-token path (count == 2)
-// and full projection across a large vocab with mixed-sign scores and penalties.
-bool CheckLargeOnlineTopK() {
+TEST_CASE("LM head fused online Top-K matches multi-token projection") {
   constexpr int cols = 512, rows = 20003;
   std::vector<float> weights(static_cast<size_t>(rows) * cols);
   for (int r = 0; r < rows; ++r) {
@@ -214,38 +211,26 @@ bool CheckLargeOnlineTopK() {
   for (int sign : {1, -1}) {
     std::fill_n(sp.xb.get(), 2 * cols, static_cast<float>(sign));
     const auto* c2 = head.Run(pool, sp, {{sampler}, {sampler}});
-    if (!c2) return false;
+    REQUIRE(c2 != nullptr);
     auto ids2 = c2[0];
     std::sort(ids2.begin(), ids2.end());
     const int32_t win2 = sampler.Sample(sp.logits.get(), rows, &c2[0]);
 
     const auto* c1 = head.Run(pool, sp, {{sampler}});
-    if (!c1) return false;
+    REQUIRE(c1 != nullptr);
     auto ids1 = c1[0];
     std::sort(ids1.begin(), ids1.end());
     const int32_t win1 = sampler.Sample(sp.logits.get(), rows, &c1[0]);
 
-    if (ids1 != ids2 || win1 != win2) return false;
+    CHECK(ids1 == ids2);
+    CHECK(win1 == win2);
   }
-  return true;
 }
-}  // namespace
 
-int main() {
-  if (!CheckTies()) return 1;
-  if (!CheckBuckets()) {
-    std::fprintf(stderr, "LM head bucket test failed\n");
-    return 1;
-  }
-  if (!CheckLargeOnlineTopK()) {
-    std::fprintf(stderr, "LM head large online Top-K test failed\n");
-    return 1;
-  }
-  for (auto type :
-       {GgmlType::F32, GgmlType::F16, GgmlType::Q8_0, GgmlType::Q6_K, GgmlType::Q4_K, GgmlType::Q2_0C}) {
-    if (!Check(type, 512, 1) || !Check(type, type == GgmlType::Q2_0C ? 1024 : 768, 5)) {
-      std::fprintf(stderr, "LM head failed for %s\n", GgmlTypeName(type));
-      return 1;
-    }
+TEST_CASE("LM head matches reference projection across quantization types") {
+  for (auto type : {GgmlType::F32, GgmlType::F16, GgmlType::Q8_0, GgmlType::Q6_K, GgmlType::Q4_K,
+                    GgmlType::Q2_0C}) {
+    CheckType(type, 512, 1);
+    CheckType(type, type == GgmlType::Q2_0C ? 1024 : 768, 5);
   }
 }
