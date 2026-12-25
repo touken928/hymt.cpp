@@ -132,13 +132,13 @@ print(f"\n{stats.prefill_tok_per_sec:.1f} / {stats.decode_tok_per_sec:.1f} tok/s
 
 ## Benchmarks
 
-On Windows and macOS, we translate the [Gettysburg Address](tests/gettysburg.txt) from English to Chinese and report the median speed across five runs. We keep the published speed if the new median is within ±3% of it.
+On Windows and macOS, we translate the [Gettysburg Address](tests/gettysburg.txt) from English to Chinese and report the median speed across five runs. If either new median differs by more than ±3%, we update both speeds.
 
 **macOS · MacBook Air M5 (24 GB) · 8T**
 
 | Model | Prefill (tok/s) | Decode (tok/s) |
 | --- | ---: | ---: |
-| [`Hy-MT3-1.8B-2bit`](https://huggingface.co/AngelSlim/Hy-MT3-1.8B-2bit-GGUF) | **549.9** | **182.3** |
+| [`Hy-MT3-1.8B-2bit`](https://huggingface.co/AngelSlim/Hy-MT3-1.8B-2bit-GGUF) | **559.5** | **193.9** |
 
 **Win/WSL · Ryzen 7 PRO 5755G · 12T**
 
