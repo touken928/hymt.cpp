@@ -149,29 +149,41 @@ void ProjectSharedInput(hwy::ThreadPool& pool,
   }
 }
 
-uint8_t* TryPrepareQ2FfnDown(hwy::ThreadPool& pool, const LayerWeights& weights,
-                             Scratchpad& sp, int hidden, int inter) {
-  constexpr int kChunk = kActQ2_0CBlock;
-  if (weights.ffn_gate.type != GgmlType::Q2_0C ||
-      weights.ffn_up.type != GgmlType::Q2_0C ||
-      weights.ffn_down.type != GgmlType::Q2_0C ||
-      inter % kChunk != 0 || kChunk % kernels::SwiGLUVectorLanes() != 0) {
+uint8_t* TryPrepareFfnDown(hwy::ThreadPool& pool, const LayerWeights& weights,
+                           Scratchpad& sp, int hidden, int inter) {
+  const GgmlType gate_type = weights.ffn_gate.type;
+  const GgmlType up_type = weights.ffn_up.type;
+  const GgmlType down_type = weights.ffn_down.type;
+
+  const bool down_q2 = (down_type == GgmlType::Q2_0C);
+  const bool down_q8k = (down_type == GgmlType::Q4_K || down_type == GgmlType::Q6_K);
+  if ((!down_q2 && !down_q8k) || !SameInputQuant(gate_type, up_type)) {
+    return nullptr;
+  }
+
+  static_assert(kActQ2_0CBlock == kQkK);
+  constexpr int kChunk = kQkK;
+  if (inter % kChunk != 0 || kChunk % kernels::SwiGLUVectorLanes() != 0) {
     return nullptr;
   }
 
   auto* input = sp.q_buf.get();
   auto* down = input + sp.q_stride;
-  kernels::QuantizeInputFor(GgmlType::Q2_0C, sp.xb.get(), hidden, input);
+  kernels::QuantizeInputFor(gate_type, sp.xb.get(), hidden, input);
   // Each task produces one complete Down activation block. Keep its storage
   // separate from the shared Gate/Up input until all tasks have finished.
-  pool.Run(0, inter / kChunk, [&](uint64_t block, size_t) {
+  pool.Run(0, static_cast<uint64_t>(inter / kChunk), [&](uint64_t block, size_t) {
     const size_t row = static_cast<size_t>(block) * kChunk;
     alignas(64) float gate[kChunk], up[kChunk];
-    kernels::MatVecRowsQ2_0C(weights.ffn_gate.RowPtr(row), weights.ffn_gate.row_bytes,
-                             kChunk, input, hidden, gate);
-    kernels::MatVecRowsQ2_0C(weights.ffn_up.RowPtr(row), weights.ffn_up.row_bytes,
-                             kChunk, input, hidden, up);
-    kernels::SwiGLUQ2(gate, up, reinterpret_cast<ActQ2_0C*>(down) + block);
+    kernels::DispatchMatVecRows(gate_type, weights.ffn_gate.RowPtr(row),
+                                weights.ffn_gate.row_bytes, kChunk, input, hidden, gate);
+    kernels::DispatchMatVecRows(up_type, weights.ffn_up.RowPtr(row),
+                                weights.ffn_up.row_bytes, kChunk, input, hidden, up);
+    if (down_q2) {
+      kernels::SwiGLUQ2(gate, up, reinterpret_cast<ActQ2_0C*>(down) + block);
+    } else {
+      kernels::SwiGLUQ8K(gate, up, reinterpret_cast<BlockQ8K*>(down) + block);
+    }
   });
   return down;
 }
@@ -248,19 +260,50 @@ void ForwardToken(const ModelWeights& model,
     ApplyHeadsRopeAndNorm(k, num_kv_heads, head_dim, rope_cos, rope_sin, k_norm_w, cfg.rms_norm_eps);
     kv.Store(l, pos, k, v);
 
-    // 2e. Multi-head Grouped-Query Attention (Q8_0 INT8 kernel; 4-head fused on long context)
+    // 2e. Multi-head Grouped-Query Attention (Q8_0 INT8 kernel; 4-head fused + Split-K on long context)
     const int att_stride = sp.att_capacity;
     if (kv_group == 4 && seq_len >= 256) {
-      pool.Run(0, static_cast<uint64_t>(num_kv_heads), [&](uint64_t kvh_u64, size_t tid) {
-        const int kvh = static_cast<int>(kvh_u64);
-        const int h0 = kvh * 4;
-        kernels::AttentionGqa4Q8(q + static_cast<size_t>(h0) * head_dim,
-                                 kv.KeyPtr(l, kvh, 0), kv.KeyScale(l, kvh, 0),
-                                 kv.ValPtr(l, kvh, 0), kv.ValScale(l, kvh, 0),
-                                 seq_len, head_dim, inv_sqrt_hd,
-                                 att_all + tid * static_cast<size_t>(4) * att_stride,
-                                 xb + static_cast<size_t>(h0) * head_dim);
-      });
+      const int n_threads = static_cast<int>(pool.NumWorkers());
+      const int target = (n_threads + num_kv_heads - 1) / num_kv_heads;
+      const int splits = std::clamp(std::min(target, seq_len / 128), 1, sp.attn_max_splits);
+
+      if (splits > 1) {
+        const size_t slot_floats = sp.attn_slot_floats;
+        const size_t out_floats = static_cast<size_t>(4) * head_dim;
+        float* partials = sp.attn_partial.get();
+        pool.Run(0, static_cast<uint64_t>(num_kv_heads * splits), [&](uint64_t task, size_t tid) {
+          const int kvh = static_cast<int>(task) / splits;
+          const int sp_idx = static_cast<int>(task) % splits;
+          const int s0 = (seq_len * sp_idx) / splits;
+          const int s1 = (seq_len * (sp_idx + 1)) / splits;
+          const int h0 = kvh * 4;
+          float* slot = partials + (static_cast<size_t>(kvh) * splits + sp_idx) * slot_floats;
+          kernels::AttentionGqa4Q8Partial(
+              q + static_cast<size_t>(h0) * head_dim,
+              kv.KeyPtr(l, kvh, s0), kv.KeyScale(l, kvh, s0),
+              kv.ValPtr(l, kvh, s0), kv.ValScale(l, kvh, s0),
+              s1 - s0, head_dim, inv_sqrt_hd,
+              att_all + tid * static_cast<size_t>(4) * att_stride,
+              slot, slot + out_floats, slot + out_floats + 4);
+        });
+        for (int kvh = 0; kvh < num_kv_heads; ++kvh) {
+          const int h0 = kvh * 4;
+          const float* kv_partials = partials + static_cast<size_t>(kvh) * splits * slot_floats;
+          kernels::AttentionGqa4MergeSplits(kv_partials, slot_floats, splits, head_dim,
+                                            xb + static_cast<size_t>(h0) * head_dim);
+        }
+      } else {
+        pool.Run(0, static_cast<uint64_t>(num_kv_heads), [&](uint64_t kvh_u64, size_t tid) {
+          const int kvh = static_cast<int>(kvh_u64);
+          const int h0 = kvh * 4;
+          kernels::AttentionGqa4Q8(q + static_cast<size_t>(h0) * head_dim,
+                                   kv.KeyPtr(l, kvh, 0), kv.KeyScale(l, kvh, 0),
+                                   kv.ValPtr(l, kvh, 0), kv.ValScale(l, kvh, 0),
+                                   seq_len, head_dim, inv_sqrt_hd,
+                                   att_all + tid * static_cast<size_t>(4) * att_stride,
+                                   xb + static_cast<size_t>(h0) * head_dim);
+        });
+      }
     } else {
       pool.Run(0, static_cast<uint64_t>(num_heads), [&](uint64_t h_u64, size_t tid) {
         const int h = static_cast<int>(h_u64);
@@ -281,7 +324,7 @@ void ForwardToken(const ModelWeights& model,
 
     // 2g-2h. Pre-FFN RMSNorm + fused FFN Gate & Up projections
     kernels::RmsNorm(xb, x, lw.ffn_norm.AsF32(), hidden, cfg.rms_norm_eps);
-    uint8_t* down_q = TryPrepareQ2FfnDown(pool, lw, sp, hidden, inter);
+    uint8_t* down_q = TryPrepareFfnDown(pool, lw, sp, hidden, inter);
     if (!down_q) {
       const ProjTarget ffn_gu[2] = {
           {&lw.ffn_gate, hb, 0},
@@ -430,12 +473,15 @@ void ForwardBatch(const ModelWeights& model,
       }
     }
 
-    // 2e. Causal GQA Attention per token against its own KvCache
+    // 2e. Causal GQA Attention per token against its own KvCache.
+    // Order by KV/query head outer and fold token indices (heavy paired with light)
+    // to balance causal sequence work across threads while maximizing KV cache locality.
     const int att_stride = sp.att_capacity;
     if (use_gqa4) {
       pool.Run(0, static_cast<uint64_t>(batch * num_kv_heads), [&](uint64_t idx, size_t tid) {
-        const int t = static_cast<int>(idx) / num_kv_heads;
-        const int kvh = static_cast<int>(idx) % num_kv_heads;
+        const int kvh = static_cast<int>(idx) / batch;
+        const int raw_t = static_cast<int>(idx) % batch;
+        const int t = (raw_t & 1) ? (raw_t >> 1) : (batch - 1 - (raw_t >> 1));
         const int h0 = kvh * 4;
         const KvCache& kv = *items[t].kv;
         kernels::AttentionGqa4Q8(q + (static_cast<size_t>(t) * num_heads + h0) * head_dim,
@@ -447,8 +493,9 @@ void ForwardBatch(const ModelWeights& model,
       });
     } else {
       pool.Run(0, static_cast<uint64_t>(batch * num_heads), [&](uint64_t idx, size_t tid) {
-        const int t = static_cast<int>(idx) / num_heads;
-        const int h = static_cast<int>(idx) % num_heads;
+        const int h = static_cast<int>(idx) / batch;
+        const int raw_t = static_cast<int>(idx) % batch;
+        const int t = (raw_t & 1) ? (raw_t >> 1) : (batch - 1 - (raw_t >> 1));
         const int kvh = h / kv_group;
         const KvCache& kv = *items[t].kv;
         kernels::AttentionHeadQ8(q + (static_cast<size_t>(t) * num_heads + h) * head_dim,

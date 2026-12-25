@@ -31,8 +31,18 @@ class LmHead {
                                  const std::vector<VocabFilter>* filters = nullptr);
 
  private:
+  struct ScoredCand {
+    float score;
+    int32_t vocab;
+  };
+  struct alignas(64) WorkerHeap {
+    ScoredCand heap[std::tuple_size<Sampler::Candidates>::value];
+    int count = 0;
+  };
+
   int num_buckets_ = 1;
   std::vector<int32_t> partial_;
+  std::vector<WorkerHeap> worker_heaps_;
   std::vector<int32_t> row_to_vocab_;
   std::vector<int32_t> vocab_to_row_;
   std::vector<int32_t> extra_rows_;

@@ -339,44 +339,6 @@ void MatVecRowsQ2_0CImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_r
 
 #if HWY_TARGET != HWY_SCALAR
 
-// Vectorized 4-way horizontal reduction: 4 x int32[N32] -> 4 x float accumulate.
-template <class D32, class V32>
-HWY_INLINE void ReduceSum4I32ToAccF32(D32 d32, V32 v0, V32 v1, V32 v2, V32 v3,
-                                      float dw, const float* scale2, const float* bias3,
-                                      float* acc_out) {
-  const hn::FixedTag<float, 4> df4;
-  const auto fsums = hn::ConvertTo(df4, Hsum4I32ToI32x4(d32, v0, v1, v2, v3));
-  const auto vsc = hn::LoadU(df4, scale2);
-  const auto vbi = hn::LoadU(df4, bias3);
-  hn::StoreU(hn::MulAdd(hn::Set(df4, dw), hn::MulSub(fsums, vsc, vbi), hn::LoadU(df4, acc_out)),
-             df4, acc_out);
-}
-
-#if !HYMT_USE_DOT32
-// Vectorized 4-way horizontal reduction for int16 accumulators (Pairwise16 branch).
-template <class D16, class V16>
-HWY_INLINE void ReduceSum4I16ToAccF32(D16 d16, V16 a0, V16 a1, V16 a2, V16 a3,
-                                      float dw, const float* scale2, const float* bias3,
-                                      float* acc_out) {
-  const hn::Repartition<int32_t, D16> d32;
-  if constexpr (hn::MaxLanes(d16) >= 16) {
-    const hn::FixedTag<float, 4> df4;
-    const auto fsums = hn::ConvertTo(df4, Hsum4I16ToI32x4(d16, a0, a1, a2, a3));
-    const auto vsc = hn::LoadU(df4, scale2);
-    const auto vbi = hn::LoadU(df4, bias3);
-    hn::StoreU(hn::MulAdd(hn::Set(df4, dw), hn::MulSub(fsums, vsc, vbi), hn::LoadU(df4, acc_out)),
-               df4, acc_out);
-  } else {
-    const auto ones16 = hn::Set(d16, static_cast<int16_t>(1));
-    const auto v0 = hn::WidenMulPairwiseAdd(d32, a0, ones16);
-    const auto v1 = hn::WidenMulPairwiseAdd(d32, a1, ones16);
-    const auto v2 = hn::WidenMulPairwiseAdd(d32, a2, ones16);
-    const auto v3 = hn::WidenMulPairwiseAdd(d32, a3, ones16);
-    ReduceSum4I32ToAccF32(d32, v0, v1, v2, v3, dw, scale2, bias3, acc_out);
-  }
-}
-#endif
-
 // Dot32 uses a 4x4 tile. Pairwise16 keeps a 4x2 tile to limit register pressure.
 HWY_NOINLINE void KernelQ2_0C_4xN(const uint8_t* HWY_RESTRICT uq0,
                                   const uint8_t* HWY_RESTRICT uq1,
@@ -520,14 +482,16 @@ HWY_NOINLINE void KernelQ2_0C_4xN(const uint8_t* HWY_RESTRICT uq0,
 #endif  // HWY_TARGET != HWY_SCALAR
 
 // Block-major activations share scales and bias across the row tile.
-// Each group of four rows is unpacked once per 64-token tile.
+// Each 32-row strip is unpacked ONCE per sub-block across up to 256 tokens,
+// then streamed through L1D-resident 32-token activation strips.
 void MatMulBatchQ2_0CImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
                           const uint8_t* q_inputs, size_t /*q_stride*/, int batch,
                           int cols, float* y_out, size_t y_stride) {
   const int nb = cols / kQk2_0C;
   const auto* acts = reinterpret_cast<const ActQ2_0C*>(q_inputs);
-  constexpr size_t kMTile = 64;
-  constexpr int kNTile = 64;
+  constexpr size_t kMTile = 32;
+  constexpr int kNTile = 256;
+  constexpr int kNSub = 32;
 
 #if HWY_TARGET != HWY_SCALAR
   const hn::CappedTag<int16_t, 32> d16;
@@ -547,9 +511,10 @@ void MatMulBatchQ2_0CImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_
   };
 
   HWY_ALIGN float acc[kNTile][kMTile];
-  HWY_ALIGN float scale2[kNTile];
-  HWY_ALIGN float bias3[kNTile];
-  HWY_ALIGN uint8_t uq[4][256];
+  HWY_ALIGN uint8_t uq[kMTile][256];
+  HWY_ALIGN uint16_t scale_bits[kMTile];
+  HWY_ALIGN float scale2[kNSub];
+  HWY_ALIGN float bias3[kNSub];
 
   for (size_t r0 = 0; r0 < num_rows; r0 += kMTile) {
     const size_t m_len = (num_rows - r0 < kMTile) ? (num_rows - r0) : kMTile;
@@ -563,83 +528,55 @@ void MatMulBatchQ2_0CImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_
 
       for (int b = 0; b < nb; ++b) {
         for (int sb = 0; sb < 2; ++sb) {
-          const ActQ2_0C* sb_acts =
+          const ActQ2_0C* sb_acts_base =
               acts + static_cast<size_t>(b * 2 + sb) * static_cast<size_t>(batch) + t0;
-          for (int t = 0; t < n_len; ++t) {
-            const float xd = sb_acts[t].d;
-            scale2[t] = 2.0f * xd;
-            bias3[t] = 3.0f * xd * static_cast<float>(sb_acts[t].sum);
-          }
 
-          size_t mr = 0;
-          for (; mr + 4 <= m_len; mr += 4) {
-            uint16_t scale_bits[4];
-            for (int r = 0; r < 4; ++r) {
-              const auto* w =
-                  reinterpret_cast<const BlockQ2_0C*>(rows_ptr + (r0 + mr + r) * row_bytes) + b;
-              scale_bits[r] = w->d;
-              unpack_sb(w->qs + sb * 64, uq[r]);
-            }
-            KernelQ2_0C_4xN(uq[0], uq[1], uq[2], uq[3], sb_acts, scale2, bias3, scale_bits, n_len,
-                            &acc[0][mr], kMTile);
-          }
-
-          for (; mr < m_len; ++mr) {
-            const auto* w0 =
+          for (size_t mr = 0; mr < m_len; ++mr) {
+            const auto* w =
                 reinterpret_cast<const BlockQ2_0C*>(rows_ptr + (r0 + mr) * row_bytes) + b;
-            const float dw0 = Fp16ToFp32(w0->d);
-            unpack_sb(w0->qs + sb * 64, uq[0]);
+            scale_bits[mr] = w->d;
+            unpack_sb(w->qs + sb * 64, uq[mr]);
+          }
 
+          for (int ts = 0; ts < n_len; ts += kNSub) {
+            const int sub_len = (n_len - ts < kNSub) ? (n_len - ts) : kNSub;
+            const ActQ2_0C* sb_acts = sb_acts_base + ts;
+
+            for (int t = 0; t < sub_len; ++t) {
+              const float xd = sb_acts[t].d;
+              scale2[t] = 2.0f * xd;
+              bias3[t] = 3.0f * xd * static_cast<float>(sb_acts[t].sum);
+            }
+
+            size_t mr = 0;
+            for (; mr + 4 <= m_len; mr += 4) {
+              KernelQ2_0C_4xN(uq[mr + 0], uq[mr + 1], uq[mr + 2], uq[mr + 3],
+                              sb_acts, scale2, bias3, &scale_bits[mr], sub_len,
+                              &acc[ts][mr], kMTile);
+            }
+
+            for (; mr < m_len; ++mr) {
+              const float dw0 = Fp16ToFp32(scale_bits[mr]);
+              for (int t = 0; t < sub_len; ++t) {
 #if HYMT_USE_DOT32
-            const hn::CappedTag<int32_t, 16> d32;
-            int t = 0;
-            for (; t + 4 <= n_len; t += 4) {
-              auto a0 = hn::Zero(d32), a1 = hn::Zero(d32), a2 = hn::Zero(d32), a3 = hn::Zero(d32);
-              for (size_t i = 0; i < 256; i += N8) {
-                const auto vw = hn::LoadU(du8, uq[0] + i);
-                a0 = DotPos8xI8Acc(d32, vw, hn::LoadU(di8, sb_acts[t + 0].qs0 + i), a0);
-                a1 = DotPos8xI8Acc(d32, vw, hn::LoadU(di8, sb_acts[t + 1].qs0 + i), a1);
-                a2 = DotPos8xI8Acc(d32, vw, hn::LoadU(di8, sb_acts[t + 2].qs0 + i), a2);
-                a3 = DotPos8xI8Acc(d32, vw, hn::LoadU(di8, sb_acts[t + 3].qs0 + i), a3);
-              }
-              HWY_ALIGN float tmp[4] = {acc[t + 0][mr], acc[t + 1][mr], acc[t + 2][mr], acc[t + 3][mr]};
-              ReduceSum4I32ToAccF32(d32, a0, a1, a2, a3, dw0, scale2 + t, bias3 + t, tmp);
-              acc[t + 0][mr] = tmp[0]; acc[t + 1][mr] = tmp[1];
-              acc[t + 2][mr] = tmp[2]; acc[t + 3][mr] = tmp[3];
-            }
-            for (; t < n_len; ++t) {
-              auto a0 = hn::Zero(d32);
-              for (size_t i = 0; i < 256; i += N8) {
-                a0 = DotPos8xI8Acc(d32, hn::LoadU(du8, uq[0] + i),
-                                   hn::LoadU(di8, sb_acts[t].qs0 + i), a0);
-              }
-              acc[t][mr] += dw0 * (static_cast<float>(hn::ReduceSum(d32, a0)) * scale2[t] - bias3[t]);
-            }
+                const hn::CappedTag<int32_t, 16> d32;
+                auto a0 = hn::Zero(d32);
+                for (size_t i = 0; i < 256; i += N8) {
+                  a0 = DotPos8xI8Acc(d32, hn::LoadU(du8, uq[mr] + i),
+                                     hn::LoadU(di8, sb_acts[t].qs0 + i), a0);
+                }
+                const int32_t dot = hn::ReduceSum(d32, a0);
 #else
-            int t = 0;
-            for (; t + 4 <= n_len; t += 4) {
-              auto a0 = hn::Zero(d16), a1 = hn::Zero(d16), a2 = hn::Zero(d16), a3 = hn::Zero(d16);
-              for (size_t i = 0; i < 256; i += N8) {
-                const auto vw = hn::LoadU(du8, uq[0] + i);
-                a0 = hn::Add(a0, hn::SatWidenMulPairwiseAdd(d16, vw, hn::LoadU(di8, sb_acts[t + 0].qs0 + i)));
-                a1 = hn::Add(a1, hn::SatWidenMulPairwiseAdd(d16, vw, hn::LoadU(di8, sb_acts[t + 1].qs0 + i)));
-                a2 = hn::Add(a2, hn::SatWidenMulPairwiseAdd(d16, vw, hn::LoadU(di8, sb_acts[t + 2].qs0 + i)));
-                a3 = hn::Add(a3, hn::SatWidenMulPairwiseAdd(d16, vw, hn::LoadU(di8, sb_acts[t + 3].qs0 + i)));
-              }
-              HWY_ALIGN float tmp[4] = {acc[t + 0][mr], acc[t + 1][mr], acc[t + 2][mr], acc[t + 3][mr]};
-              ReduceSum4I16ToAccF32(d16, a0, a1, a2, a3, dw0, scale2 + t, bias3 + t, tmp);
-              acc[t + 0][mr] = tmp[0]; acc[t + 1][mr] = tmp[1];
-              acc[t + 2][mr] = tmp[2]; acc[t + 3][mr] = tmp[3];
-            }
-            for (; t < n_len; ++t) {
-              auto a0 = hn::Zero(d16);
-              for (size_t i = 0; i < 256; i += N8) {
-                a0 = hn::Add(a0, hn::SatWidenMulPairwiseAdd(d16, hn::LoadU(du8, uq[0] + i),
-                                                            hn::LoadU(di8, sb_acts[t].qs0 + i)));
-              }
-              acc[t][mr] += dw0 * (static_cast<float>(ReduceQ2Dot(d16, a0)) * scale2[t] - bias3[t]);
-            }
+                auto a0 = hn::Zero(d16);
+                for (size_t i = 0; i < 256; i += N8) {
+                  a0 = hn::Add(a0, hn::SatWidenMulPairwiseAdd(d16, hn::LoadU(du8, uq[mr] + i),
+                                                              hn::LoadU(di8, sb_acts[t].qs0 + i)));
+                }
+                const int32_t dot = ReduceQ2Dot(d16, a0);
 #endif
+                acc[ts + t][mr] += dw0 * (static_cast<float>(dot) * scale2[t] - bias3[t]);
+              }
+            }
           }
         }
       }

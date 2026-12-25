@@ -23,19 +23,18 @@ HWY_INLINE float DotRow1Q4K(const BlockQ4K* x, const BlockQ8K* y, int nb) {
   const hn::Repartition<int16_t, decltype(d32)> d16;
   const hn::Repartition<uint8_t, decltype(d16)> du8;
   const hn::Repartition<int8_t, decltype(d16)> di8;
-  const hn::Repartition<uint16_t, decltype(d16)> du16;
   const size_t N8 = hn::Lanes(du8);
   const auto v0f = hn::Set(du8, static_cast<uint8_t>(0x0F));
 
   float sumf = 0.0f;
   for (int b = 0; b < nb; ++b) {
-    const float d = y[b].d * Fp16ToFp32(x[b].d);
-    const float dmin = y[b].d * Fp16ToFp32(x[b].dmin);
+    const float yd = y[b].d;
+    const float dx = Fp16ToFp32(x[b].d);
+    const float dmin = Fp16ToFp32(x[b].dmin);
     const uint8_t* q4 = x[b].qs;
     const int8_t* q8 = y[b].qs;
 
     int32_t sum_min = 0;
-#if HYMT_USE_DOT32
     auto bacc = hn::Zero(d32);
     for (int j = 0; j < 4; ++j) {
       uint8_t sc1 = 0, m1 = 0, sc2 = 0, m2 = 0;
@@ -44,57 +43,39 @@ HWY_INLINE float DotRow1Q4K(const BlockQ4K* x, const BlockQ8K* y, int nb) {
       sum_min += static_cast<int32_t>(m1) * (y[b].bsums[4 * j + 0] + y[b].bsums[4 * j + 1]) +
                  static_cast<int32_t>(m2) * (y[b].bsums[4 * j + 2] + y[b].bsums[4 * j + 3]);
 
+#if HYMT_USE_DOT32
       auto s1 = hn::Zero(d32);
       auto s2 = hn::Zero(d32);
       for (size_t l = 0; l < 32; l += N8) {
         const auto vq4 = hn::LoadU(du8, q4 + l);
-        const auto vlo = hn::And(vq4, v0f);
-        const auto vhi = hn::And(hn::BitCast(du8, hn::ShiftRight<4>(hn::BitCast(du16, vq4))), v0f);
-        s1 = DotPos8xI8Acc(d32, vlo, hn::LoadU(di8, q8 + l), s1);
-        s2 = DotPos8xI8Acc(d32, vhi, hn::LoadU(di8, q8 + 32 + l), s2);
+        s1 = DotPos8xI8Acc(d32, hn::And(vq4, v0f), hn::LoadU(di8, q8 + l), s1);
+        s2 = DotPos8xI8Acc(d32, hn::ShiftRight<4>(vq4), hn::LoadU(di8, q8 + 32 + l), s2);
       }
       bacc = hn::MulAdd(s1, hn::Set(d32, static_cast<int32_t>(sc1)), bacc);
       bacc = hn::MulAdd(s2, hn::Set(d32, static_cast<int32_t>(sc2)), bacc);
-      q4 += 32;
-      q8 += 64;
-    }
-    const int32_t sum_val = hn::ReduceSum(d32, bacc);
 #else
-    auto bacc0 = hn::Zero(d32);
-    auto bacc1 = hn::Zero(d32);
-
-    for (int j = 0; j < 4; ++j) {
-      uint8_t sc1 = 0, m1 = 0, sc2 = 0, m2 = 0;
-      GetScaleMinK4(2 * j + 0, x[b].scales, sc1, m1);
-      GetScaleMinK4(2 * j + 1, x[b].scales, sc2, m2);
-      sum_min += static_cast<int32_t>(m1) * (y[b].bsums[4 * j + 0] + y[b].bsums[4 * j + 1]) +
-                 static_cast<int32_t>(m2) * (y[b].bsums[4 * j + 2] + y[b].bsums[4 * j + 3]);
-
       const auto vsc1 = hn::Set(d16, static_cast<int16_t>(sc1));
       const auto vsc2 = hn::Set(d16, static_cast<int16_t>(sc2));
-
       for (size_t l = 0; l < 32; l += N8) {
         const auto vq4 = hn::LoadU(du8, q4 + l);
-        const auto vlo = hn::And(vq4, v0f);
-        const auto vhi = hn::And(hn::BitCast(du8, hn::ShiftRight<4>(hn::BitCast(du16, vq4))), v0f);
-        const auto p1 = hn::SatWidenMulPairwiseAdd(d16, vlo, hn::LoadU(di8, q8 + l));
-        const auto p2 = hn::SatWidenMulPairwiseAdd(d16, vhi, hn::LoadU(di8, q8 + 32 + l));
-        bacc0 = hn::ReorderWidenMulAccumulate(d32, p1, vsc1, bacc0, bacc1);
-        bacc0 = hn::ReorderWidenMulAccumulate(d32, p2, vsc2, bacc0, bacc1);
+        const auto p1 = hn::SatWidenMulPairwiseAdd(d16, hn::And(vq4, v0f), hn::LoadU(di8, q8 + l));
+        const auto p2 = hn::SatWidenMulPairwiseAdd(d16, hn::ShiftRight<4>(vq4), hn::LoadU(di8, q8 + 32 + l));
+        bacc = hn::Add(bacc, hn::WidenMulPairwiseAdd(d32, p1, vsc1));
+        bacc = hn::Add(bacc, hn::WidenMulPairwiseAdd(d32, p2, vsc2));
       }
+#endif
       q4 += 32;
       q8 += 64;
     }
-    const int32_t sum_val = hn::ReduceSum(d32, hn::Add(bacc0, bacc1));
-#endif
-    sumf += d * static_cast<float>(sum_val) - dmin * static_cast<float>(sum_min);
+    sumf += yd * (dx * static_cast<float>(hn::ReduceSum(d32, bacc)) - dmin * static_cast<float>(sum_min));
   }
   return sumf;
 #else
   float sumf = 0.0f;
   for (int b = 0; b < nb; ++b) {
-    const float d = y[b].d * Fp16ToFp32(x[b].d);
-    const float dmin = y[b].d * Fp16ToFp32(x[b].dmin);
+    const float yd = y[b].d;
+    const float dx = Fp16ToFp32(x[b].d);
+    const float dmin = Fp16ToFp32(x[b].dmin);
     const uint8_t* q4 = x[b].qs;
     const int8_t* q8 = y[b].qs;
     int32_t sum_min = 0, sum_val = 0;
@@ -113,13 +94,14 @@ HWY_INLINE float DotRow1Q4K(const BlockQ4K* x, const BlockQ8K* y, int nb) {
       q4 += 32;
       q8 += 64;
     }
-    sumf += d * static_cast<float>(sum_val) - dmin * static_cast<float>(sum_min);
+    sumf += yd * (dx * static_cast<float>(sum_val) - dmin * static_cast<float>(sum_min));
   }
   return sumf;
 #endif
 }
 
-// 4-row microkernel for Q4_K using vpmaddubsw + vpmaddwd (zero register spill on AVX2!)
+// 4-row microkernel for Q4_K: single-accumulator WidenMulPairwiseAdd (zero spill on AVX2)
+// with batched 4-way int32 reduction.
 HWY_INLINE void DotRow4Q4K(const BlockQ4K* r0,
                            const BlockQ4K* r1,
                            const BlockQ4K* r2,
@@ -132,11 +114,12 @@ HWY_INLINE void DotRow4Q4K(const BlockQ4K* r0,
   const hn::Repartition<int16_t, decltype(d32)> d16;
   const hn::Repartition<uint8_t, decltype(d16)> du8;
   const hn::Repartition<int8_t, decltype(d16)> di8;
-  const hn::Repartition<uint16_t, decltype(d16)> du16;
+  const hn::FixedTag<float, 4> df4;
+  const hn::FixedTag<int32_t, 4> di4;
   const size_t N8 = hn::Lanes(du8);
   const auto v0f = hn::Set(du8, static_cast<uint8_t>(0x0F));
 
-  float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
+  auto vtot = hn::Zero(df4);
 
   for (int b = 0; b < nb; ++b) {
     const float yd = y[b].d;
@@ -144,7 +127,6 @@ HWY_INLINE void DotRow4Q4K(const BlockQ4K* r0,
     const int16_t* bsums = y[b].bsums;
 
     int32_t smin0 = 0, smin1 = 0, smin2 = 0, smin3 = 0;
-#if HYMT_USE_DOT32
     auto a0 = hn::Zero(d32);
     auto a1 = hn::Zero(d32);
     auto a2 = hn::Zero(d32);
@@ -178,6 +160,7 @@ HWY_INLINE void DotRow4Q4K(const BlockQ4K* r0,
       const uint8_t* q4_2 = r2[b].qs + j * 32;
       const uint8_t* q4_3 = r3[b].qs + j * 32;
 
+#if HYMT_USE_DOT32
       auto s1_0 = hn::Zero(d32), s2_0 = hn::Zero(d32);
       auto s1_1 = hn::Zero(d32), s2_1 = hn::Zero(d32);
       auto s1_2 = hn::Zero(d32), s2_2 = hn::Zero(d32);
@@ -189,10 +172,8 @@ HWY_INLINE void DotRow4Q4K(const BlockQ4K* r0,
 
         auto dot_row = [&](const uint8_t* q4p, auto& s1, auto& s2) {
           const auto vq4 = hn::LoadU(du8, q4p + l);
-          const auto vlo = hn::And(vq4, v0f);
-          const auto vhi = hn::And(hn::BitCast(du8, hn::ShiftRight<4>(hn::BitCast(du16, vq4))), v0f);
-          s1 = DotPos8xI8Acc(d32, vlo, vx1, s1);
-          s2 = DotPos8xI8Acc(d32, vhi, vx2, s2);
+          s1 = DotPos8xI8Acc(d32, hn::And(vq4, v0f), vx1, s1);
+          s2 = DotPos8xI8Acc(d32, hn::ShiftRight<4>(vq4), vx2, s2);
         };
 
         dot_row(q4_0, s1_0, s2_0);
@@ -209,77 +190,36 @@ HWY_INLINE void DotRow4Q4K(const BlockQ4K* r0,
       a2 = hn::MulAdd(s2_2, hn::Set(d32, static_cast<int32_t>(sc2_2)), a2);
       a3 = hn::MulAdd(s1_3, hn::Set(d32, static_cast<int32_t>(sc1_3)), a3);
       a3 = hn::MulAdd(s2_3, hn::Set(d32, static_cast<int32_t>(sc2_3)), a3);
-    }
-
-    tot0 += yd * (Fp16ToFp32(r0[b].d) * static_cast<float>(hn::ReduceSum(d32, a0)) - Fp16ToFp32(r0[b].dmin) * static_cast<float>(smin0));
-    tot1 += yd * (Fp16ToFp32(r1[b].d) * static_cast<float>(hn::ReduceSum(d32, a1)) - Fp16ToFp32(r1[b].dmin) * static_cast<float>(smin1));
-    tot2 += yd * (Fp16ToFp32(r2[b].d) * static_cast<float>(hn::ReduceSum(d32, a2)) - Fp16ToFp32(r2[b].dmin) * static_cast<float>(smin2));
-    tot3 += yd * (Fp16ToFp32(r3[b].d) * static_cast<float>(hn::ReduceSum(d32, a3)) - Fp16ToFp32(r3[b].dmin) * static_cast<float>(smin3));
 #else
-    auto a0 = hn::Zero(d32), a0_1 = hn::Zero(d32);
-    auto a1 = hn::Zero(d32), a1_1 = hn::Zero(d32);
-    auto a2 = hn::Zero(d32), a2_1 = hn::Zero(d32);
-    auto a3 = hn::Zero(d32), a3_1 = hn::Zero(d32);
-
-    for (int j = 0; j < 4; ++j) {
-      const int8_t* q8 = q8_base + j * 64;
-      const int32_t bs_lo = bsums[4 * j + 0] + bsums[4 * j + 1];
-      const int32_t bs_hi = bsums[4 * j + 2] + bsums[4 * j + 3];
-
-      uint8_t sc1_0, m1_0, sc2_0, m2_0;
-      uint8_t sc1_1, m1_1, sc2_1, m2_1;
-      uint8_t sc1_2, m1_2, sc2_2, m2_2;
-      uint8_t sc1_3, m1_3, sc2_3, m2_3;
-      GetScaleMinK4(2 * j + 0, r0[b].scales, sc1_0, m1_0);
-      GetScaleMinK4(2 * j + 1, r0[b].scales, sc2_0, m2_0);
-      GetScaleMinK4(2 * j + 0, r1[b].scales, sc1_1, m1_1);
-      GetScaleMinK4(2 * j + 1, r1[b].scales, sc2_1, m2_1);
-      GetScaleMinK4(2 * j + 0, r2[b].scales, sc1_2, m1_2);
-      GetScaleMinK4(2 * j + 1, r2[b].scales, sc2_2, m2_2);
-      GetScaleMinK4(2 * j + 0, r3[b].scales, sc1_3, m1_3);
-      GetScaleMinK4(2 * j + 1, r3[b].scales, sc2_3, m2_3);
-
-      smin0 += static_cast<int32_t>(m1_0) * bs_lo + static_cast<int32_t>(m2_0) * bs_hi;
-      smin1 += static_cast<int32_t>(m1_1) * bs_lo + static_cast<int32_t>(m2_1) * bs_hi;
-      smin2 += static_cast<int32_t>(m1_2) * bs_lo + static_cast<int32_t>(m2_2) * bs_hi;
-      smin3 += static_cast<int32_t>(m1_3) * bs_lo + static_cast<int32_t>(m2_3) * bs_hi;
-
-      const uint8_t* q4_0 = r0[b].qs + j * 32;
-      const uint8_t* q4_1 = r1[b].qs + j * 32;
-      const uint8_t* q4_2 = r2[b].qs + j * 32;
-      const uint8_t* q4_3 = r3[b].qs + j * 32;
-
       for (size_t l = 0; l < 32; l += N8) {
         const auto vx1 = hn::LoadU(di8, q8 + l);
         const auto vx2 = hn::LoadU(di8, q8 + 32 + l);
 
-        auto dot_row = [&](const uint8_t* q4p, uint8_t sc1, uint8_t sc2, auto& acc0, auto& acc1) {
+        auto dot_row = [&](const uint8_t* q4p, uint8_t sc1, uint8_t sc2, auto& acc) {
           const auto vq4 = hn::LoadU(du8, q4p + l);
-          const auto vlo = hn::And(vq4, v0f);
-          const auto vhi = hn::And(hn::BitCast(du8, hn::ShiftRight<4>(hn::BitCast(du16, vq4))), v0f);
-          acc0 = hn::ReorderWidenMulAccumulate(d32, hn::SatWidenMulPairwiseAdd(d16, vlo, vx1),
-                                               hn::Set(d16, static_cast<int16_t>(sc1)), acc0, acc1);
-          acc0 = hn::ReorderWidenMulAccumulate(d32, hn::SatWidenMulPairwiseAdd(d16, vhi, vx2),
-                                               hn::Set(d16, static_cast<int16_t>(sc2)), acc0, acc1);
+          acc = hn::Add(acc, hn::WidenMulPairwiseAdd(d32, hn::SatWidenMulPairwiseAdd(d16, hn::And(vq4, v0f), vx1),
+                                                     hn::Set(d16, static_cast<int16_t>(sc1))));
+          acc = hn::Add(acc, hn::WidenMulPairwiseAdd(d32, hn::SatWidenMulPairwiseAdd(d16, hn::ShiftRight<4>(vq4), vx2),
+                                                     hn::Set(d16, static_cast<int16_t>(sc2))));
         };
 
-        dot_row(q4_0, sc1_0, sc2_0, a0, a0_1);
-        dot_row(q4_1, sc1_1, sc2_1, a1, a1_1);
-        dot_row(q4_2, sc1_2, sc2_2, a2, a2_1);
-        dot_row(q4_3, sc1_3, sc2_3, a3, a3_1);
+        dot_row(q4_0, sc1_0, sc2_0, a0);
+        dot_row(q4_1, sc1_1, sc2_1, a1);
+        dot_row(q4_2, sc1_2, sc2_2, a2);
+        dot_row(q4_3, sc1_3, sc2_3, a3);
       }
+#endif
     }
 
-    tot0 += yd * (Fp16ToFp32(r0[b].d) * static_cast<float>(hn::ReduceSum(d32, hn::Add(a0, a0_1))) - Fp16ToFp32(r0[b].dmin) * static_cast<float>(smin0));
-    tot1 += yd * (Fp16ToFp32(r1[b].d) * static_cast<float>(hn::ReduceSum(d32, hn::Add(a1, a1_1))) - Fp16ToFp32(r1[b].dmin) * static_cast<float>(smin1));
-    tot2 += yd * (Fp16ToFp32(r2[b].d) * static_cast<float>(hn::ReduceSum(d32, hn::Add(a2, a2_1))) - Fp16ToFp32(r2[b].dmin) * static_cast<float>(smin2));
-    tot3 += yd * (Fp16ToFp32(r3[b].d) * static_cast<float>(hn::ReduceSum(d32, hn::Add(a3, a3_1))) - Fp16ToFp32(r3[b].dmin) * static_cast<float>(smin3));
-#endif
+    const auto fval = hn::ConvertTo(df4, Hsum4I32ToI32x4(d32, a0, a1, a2, a3));
+    HWY_ALIGN const int32_t smins[4] = {smin0, smin1, smin2, smin3};
+    const auto fmin = hn::ConvertTo(df4, hn::Load(di4, smins));
+    const auto vd = Fp16x4ToFp32(df4, r0[b].d, r1[b].d, r2[b].d, r3[b].d);
+    const auto vdmin = Fp16x4ToFp32(df4, r0[b].dmin, r1[b].dmin, r2[b].dmin, r3[b].dmin);
+    const auto term = hn::NegMulAdd(vdmin, fmin, hn::Mul(vd, fval));
+    vtot = hn::MulAdd(hn::Set(df4, yd), term, vtot);
   }
-  y_out[0] = tot0;
-  y_out[1] = tot1;
-  y_out[2] = tot2;
-  y_out[3] = tot3;
+  hn::StoreU(vtot, df4, y_out);
 #else
   y_out[0] = DotRow1Q4K(r0, y, nb);
   y_out[1] = DotRow1Q4K(r1, y, nb);
@@ -319,8 +259,8 @@ HWY_INLINE void ReduceSum4PairToAccF32(D32 d32, V32 v0, V32 v1, V32 v2, V32 v3,
   hn::StoreU(hn::MulAdd(hn::LoadU(df4, yd4), term, hn::LoadU(df4, acc_out)), df4, acc_out);
 }
 
-// Isolated zero-spill 2x4 microkernel for Q4_K: keeps loop rolled over s=0..7 so Clang
-// never hoists 16 scales + 16 weight vectors into registers and never spills accumulators!
+// Isolated zero-spill 2x4 microkernel for Q4_K: single-accumulator WidenMulPairwiseAdd on AVX2
+// and rolled s=0..7 loop to keep all accumulators in registers.
 HWY_NOINLINE void KernelQ4K_2xN(const uint8_t* HWY_RESTRICT uq0,
                                 const uint8_t* HWY_RESTRICT uq1,
                                 const int16_t* HWY_RESTRICT usc0,
@@ -341,15 +281,14 @@ HWY_NOINLINE void KernelQ4K_2xN(const uint8_t* HWY_RESTRICT uq0,
   const size_t N16 = hn::Lanes(d16);
 
   auto dot_m = [&](const int16_t* um, const int16_t* bsums) {
-    auto c0 = hn::Zero(d32), c1 = hn::Zero(d32);
+    auto c = hn::Zero(d32);
     for (size_t i = 0; i < 16; i += N16) {
-      c0 = hn::ReorderWidenMulAccumulate(d32, hn::LoadU(d16, um + i),
-                                         hn::LoadU(d16, bsums + i), c0, c1);
+      c = hn::Add(c, hn::WidenMulPairwiseAdd(d32, hn::LoadU(d16, um + i),
+                                             hn::LoadU(d16, bsums + i)));
     }
-    return hn::Add(c0, c1);
+    return c;
   };
 
-#if HYMT_USE_DOT32
   int t = 0;
   for (; t + 4 <= n_len; t += 4) {
     const BlockQ8K& y0 = b_acts[t + 0];
@@ -360,28 +299,28 @@ HWY_NOINLINE void KernelQ4K_2xN(const uint8_t* HWY_RESTRICT uq0,
     auto a00 = hn::Zero(d32), a01 = hn::Zero(d32), a02 = hn::Zero(d32), a03 = hn::Zero(d32);
     auto a10 = hn::Zero(d32), a11 = hn::Zero(d32), a12 = hn::Zero(d32), a13 = hn::Zero(d32);
 
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
     for (int s = 0; s < 8; ++s) {
+      const int off = s * 32;
+#if HYMT_USE_DOT32
       const auto vsc0 = hn::Set(d32, static_cast<int32_t>(usc0[s]));
       const auto vsc1 = hn::Set(d32, static_cast<int32_t>(usc1[s]));
-      const int off = s * 32;
       auto p00 = hn::Zero(d32), p01 = hn::Zero(d32), p02 = hn::Zero(d32), p03 = hn::Zero(d32);
       auto p10 = hn::Zero(d32), p11 = hn::Zero(d32), p12 = hn::Zero(d32), p13 = hn::Zero(d32);
       for (size_t l = 0; l < 32; l += N8) {
         const auto vw0 = hn::LoadU(du8, uq0 + off + l);
         const auto vw1 = hn::LoadU(du8, uq1 + off + l);
-
         const auto vx0 = hn::LoadU(di8, y0.qs + off + l);
         p00 = DotPos8xI8Acc(d32, vw0, vx0, p00);
         p10 = DotPos8xI8Acc(d32, vw1, vx0, p10);
-
         const auto vx1 = hn::LoadU(di8, y1.qs + off + l);
         p01 = DotPos8xI8Acc(d32, vw0, vx1, p01);
         p11 = DotPos8xI8Acc(d32, vw1, vx1, p11);
-
         const auto vx2 = hn::LoadU(di8, y2.qs + off + l);
         p02 = DotPos8xI8Acc(d32, vw0, vx2, p02);
         p12 = DotPos8xI8Acc(d32, vw1, vx2, p12);
-
         const auto vx3 = hn::LoadU(di8, y3.qs + off + l);
         p03 = DotPos8xI8Acc(d32, vw0, vx3, p03);
         p13 = DotPos8xI8Acc(d32, vw1, vx3, p13);
@@ -394,6 +333,26 @@ HWY_NOINLINE void KernelQ4K_2xN(const uint8_t* HWY_RESTRICT uq0,
       a11 = hn::MulAdd(p11, vsc1, a11);
       a12 = hn::MulAdd(p12, vsc1, a12);
       a13 = hn::MulAdd(p13, vsc1, a13);
+#else
+      const auto vsc0 = hn::Set(d16, usc0[s]);
+      const auto vsc1 = hn::Set(d16, usc1[s]);
+      for (size_t l = 0; l < 32; l += N8) {
+        const auto vw0 = hn::LoadU(du8, uq0 + off + l);
+        const auto vw1 = hn::LoadU(du8, uq1 + off + l);
+        const auto vx0 = hn::LoadU(di8, y0.qs + off + l);
+        a00 = hn::Add(a00, hn::WidenMulPairwiseAdd(d32, hn::SatWidenMulPairwiseAdd(d16, vw0, vx0), vsc0));
+        a10 = hn::Add(a10, hn::WidenMulPairwiseAdd(d32, hn::SatWidenMulPairwiseAdd(d16, vw1, vx0), vsc1));
+        const auto vx1 = hn::LoadU(di8, y1.qs + off + l);
+        a01 = hn::Add(a01, hn::WidenMulPairwiseAdd(d32, hn::SatWidenMulPairwiseAdd(d16, vw0, vx1), vsc0));
+        a11 = hn::Add(a11, hn::WidenMulPairwiseAdd(d32, hn::SatWidenMulPairwiseAdd(d16, vw1, vx1), vsc1));
+        const auto vx2 = hn::LoadU(di8, y2.qs + off + l);
+        a02 = hn::Add(a02, hn::WidenMulPairwiseAdd(d32, hn::SatWidenMulPairwiseAdd(d16, vw0, vx2), vsc0));
+        a12 = hn::Add(a12, hn::WidenMulPairwiseAdd(d32, hn::SatWidenMulPairwiseAdd(d16, vw1, vx2), vsc1));
+        const auto vx3 = hn::LoadU(di8, y3.qs + off + l);
+        a03 = hn::Add(a03, hn::WidenMulPairwiseAdd(d32, hn::SatWidenMulPairwiseAdd(d16, vw0, vx3), vsc0));
+        a13 = hn::Add(a13, hn::WidenMulPairwiseAdd(d32, hn::SatWidenMulPairwiseAdd(d16, vw1, vx3), vsc1));
+      }
+#endif
     }
 
     HWY_ALIGN const float yd4[4] = {y0.d, y1.d, y2.d, y3.d};
@@ -413,8 +372,8 @@ HWY_NOINLINE void KernelQ4K_2xN(const uint8_t* HWY_RESTRICT uq0,
     auto a1 = hn::Zero(d32);
     for (int s = 0; s < 8; ++s) {
       const int off = s * 32;
-      auto p0 = hn::Zero(d32);
-      auto p1 = hn::Zero(d32);
+#if HYMT_USE_DOT32
+      auto p0 = hn::Zero(d32), p1 = hn::Zero(d32);
       for (size_t l = 0; l < 32; l += N8) {
         const auto vx = hn::LoadU(di8, yt.qs + off + l);
         p0 = DotPos8xI8Acc(d32, hn::LoadU(du8, uq0 + off + l), vx, p0);
@@ -422,105 +381,42 @@ HWY_NOINLINE void KernelQ4K_2xN(const uint8_t* HWY_RESTRICT uq0,
       }
       a0 = hn::MulAdd(p0, hn::Set(d32, static_cast<int32_t>(usc0[s])), a0);
       a1 = hn::MulAdd(p1, hn::Set(d32, static_cast<int32_t>(usc1[s])), a1);
-    }
-    acc0[t] += yt.d * (dx0 * static_cast<float>(hn::ReduceSum(d32, a0)) - dmin0 * static_cast<float>(hn::ReduceSum(d32, dot_m(um0, yt.bsums))));
-    acc1[t] += yt.d * (dx1 * static_cast<float>(hn::ReduceSum(d32, a1)) - dmin1 * static_cast<float>(hn::ReduceSum(d32, dot_m(um1, yt.bsums))));
-  }
 #else
-  int t = 0;
-  for (; t + 4 <= n_len; t += 4) {
-    const BlockQ8K& y0 = b_acts[t + 0];
-    const BlockQ8K& y1 = b_acts[t + 1];
-    const BlockQ8K& y2 = b_acts[t + 2];
-    const BlockQ8K& y3 = b_acts[t + 3];
-
-    auto a00 = hn::Zero(d32), a00_1 = hn::Zero(d32);
-    auto a01 = hn::Zero(d32), a01_1 = hn::Zero(d32);
-    auto a02 = hn::Zero(d32), a02_1 = hn::Zero(d32);
-    auto a03 = hn::Zero(d32), a03_1 = hn::Zero(d32);
-    auto a10 = hn::Zero(d32), a10_1 = hn::Zero(d32);
-    auto a11 = hn::Zero(d32), a11_1 = hn::Zero(d32);
-    auto a12 = hn::Zero(d32), a12_1 = hn::Zero(d32);
-    auto a13 = hn::Zero(d32), a13_1 = hn::Zero(d32);
-
-    for (int s = 0; s < 8; ++s) {
       const auto vsc0 = hn::Set(d16, usc0[s]);
       const auto vsc1 = hn::Set(d16, usc1[s]);
-      const int off = s * 32;
-      for (size_t l = 0; l < 32; l += N8) {
-        const auto vw0 = hn::LoadU(du8, uq0 + off + l);
-        const auto vw1 = hn::LoadU(du8, uq1 + off + l);
-
-        const auto vx0 = hn::LoadU(di8, y0.qs + off + l);
-        a00 = hn::ReorderWidenMulAccumulate(d32, hn::SatWidenMulPairwiseAdd(d16, vw0, vx0), vsc0, a00, a00_1);
-        a10 = hn::ReorderWidenMulAccumulate(d32, hn::SatWidenMulPairwiseAdd(d16, vw1, vx0), vsc1, a10, a10_1);
-
-        const auto vx1 = hn::LoadU(di8, y1.qs + off + l);
-        a01 = hn::ReorderWidenMulAccumulate(d32, hn::SatWidenMulPairwiseAdd(d16, vw0, vx1), vsc0, a01, a01_1);
-        a11 = hn::ReorderWidenMulAccumulate(d32, hn::SatWidenMulPairwiseAdd(d16, vw1, vx1), vsc1, a11, a11_1);
-
-        const auto vx2 = hn::LoadU(di8, y2.qs + off + l);
-        a02 = hn::ReorderWidenMulAccumulate(d32, hn::SatWidenMulPairwiseAdd(d16, vw0, vx2), vsc0, a02, a02_1);
-        a12 = hn::ReorderWidenMulAccumulate(d32, hn::SatWidenMulPairwiseAdd(d16, vw1, vx2), vsc1, a12, a12_1);
-
-        const auto vx3 = hn::LoadU(di8, y3.qs + off + l);
-        a03 = hn::ReorderWidenMulAccumulate(d32, hn::SatWidenMulPairwiseAdd(d16, vw0, vx3), vsc0, a03, a03_1);
-        a13 = hn::ReorderWidenMulAccumulate(d32, hn::SatWidenMulPairwiseAdd(d16, vw1, vx3), vsc1, a13, a13_1);
-      }
-    }
-
-    HWY_ALIGN const float yd4[4] = {y0.d, y1.d, y2.d, y3.d};
-    ReduceSum4PairToAccF32(d32, hn::Add(a00, a00_1), hn::Add(a01, a01_1),
-                           hn::Add(a02, a02_1), hn::Add(a03, a03_1),
-                           dot_m(um0, y0.bsums), dot_m(um0, y1.bsums),
-                           dot_m(um0, y2.bsums), dot_m(um0, y3.bsums),
-                           dx0, dmin0, yd4, acc0 + t);
-    ReduceSum4PairToAccF32(d32, hn::Add(a10, a10_1), hn::Add(a11, a11_1),
-                           hn::Add(a12, a12_1), hn::Add(a13, a13_1),
-                           dot_m(um1, y0.bsums), dot_m(um1, y1.bsums),
-                           dot_m(um1, y2.bsums), dot_m(um1, y3.bsums),
-                           dx1, dmin1, yd4, acc1 + t);
-  }
-
-  for (; t < n_len; ++t) {
-    const BlockQ8K& yt = b_acts[t];
-    auto a0 = hn::Zero(d32), a0_1 = hn::Zero(d32);
-    auto a1 = hn::Zero(d32), a1_1 = hn::Zero(d32);
-    for (int s = 0; s < 8; ++s) {
-      const auto vsc0 = hn::Set(d16, usc0[s]);
-      const auto vsc1 = hn::Set(d16, usc1[s]);
-      const int off = s * 32;
       for (size_t l = 0; l < 32; l += N8) {
         const auto vx = hn::LoadU(di8, yt.qs + off + l);
-        a0 = hn::ReorderWidenMulAccumulate(d32, hn::SatWidenMulPairwiseAdd(d16, hn::LoadU(du8, uq0 + off + l), vx), vsc0, a0, a0_1);
-        a1 = hn::ReorderWidenMulAccumulate(d32, hn::SatWidenMulPairwiseAdd(d16, hn::LoadU(du8, uq1 + off + l), vx), vsc1, a1, a1_1);
+        a0 = hn::Add(a0, hn::WidenMulPairwiseAdd(d32, hn::SatWidenMulPairwiseAdd(d16, hn::LoadU(du8, uq0 + off + l), vx), vsc0));
+        a1 = hn::Add(a1, hn::WidenMulPairwiseAdd(d32, hn::SatWidenMulPairwiseAdd(d16, hn::LoadU(du8, uq1 + off + l), vx), vsc1));
       }
-    }
-    acc0[t] += yt.d * (dx0 * static_cast<float>(hn::ReduceSum(d32, hn::Add(a0, a0_1))) - dmin0 * static_cast<float>(hn::ReduceSum(d32, dot_m(um0, yt.bsums))));
-    acc1[t] += yt.d * (dx1 * static_cast<float>(hn::ReduceSum(d32, hn::Add(a1, a1_1))) - dmin1 * static_cast<float>(hn::ReduceSum(d32, dot_m(um1, yt.bsums))));
-  }
 #endif
+    }
+    acc0[t] += yt.d * (dx0 * static_cast<float>(hn::ReduceSum(d32, a0)) -
+                       dmin0 * static_cast<float>(hn::ReduceSum(d32, dot_m(um0, yt.bsums))));
+    acc1[t] += yt.d * (dx1 * static_cast<float>(hn::ReduceSum(d32, a1)) -
+                       dmin1 * static_cast<float>(hn::ReduceSum(d32, dot_m(um1, yt.bsums))));
+  }
 }
 
 #endif  // HWY_TARGET != HWY_SCALAR
 
 // L1-tiled 2D batched Q4_K GEMM (supports any batch >= 1 with block-major packed BlockQ8K[nb][batch]):
-// - Unpacks nibbles + scales/mins for each pair of weight rows ONCE per block and reuses across up to 64 tokens
-// - Isolated zero-spill 2x4 microkernel + vectorized 4-way horizontal reduction
+// - Unpacks nibbles + scales/mins for each 16-row strip ONCE per block across up to 256 tokens
+// - Streams activations in L1D-resident 32-token strips through zero-spill 2x4 microkernel
 void MatMulBatchQ4KImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
                         const uint8_t* q_inputs, size_t /*q_stride*/, int batch,
                         int cols, float* y_out, size_t y_stride) {
   const int nb = cols / kQkK;
   const auto* acts = reinterpret_cast<const BlockQ8K*>(q_inputs);
   constexpr size_t kMTile = 16;
-  constexpr int kNTile = 32;
+  constexpr int kNTile = 256;
+  constexpr int kNSub = 32;
 
 #if HWY_TARGET != HWY_SCALAR
   const hn::CappedTag<int32_t, 8> d32;
   const hn::Repartition<int16_t, decltype(d32)> d16;
   const hn::Repartition<uint8_t, decltype(d16)> du8;
   const hn::Repartition<int8_t, decltype(d16)> di8;
-  const hn::Repartition<uint16_t, decltype(d16)> du16;
   const size_t N8 = hn::Lanes(du8);
   const size_t N16 = hn::Lanes(d16);
   const auto v0f = hn::Set(du8, static_cast<uint8_t>(0x0F));
@@ -541,28 +437,26 @@ void MatMulBatchQ4KImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_ro
       for (size_t l = 0; l < 32; l += N8) {
         const auto vq4 = hn::LoadU(du8, q4 + l);
         hn::StoreU(hn::And(vq4, v0f), du8, dst + l);
-        hn::StoreU(hn::And(hn::BitCast(du8, hn::ShiftRight<4>(hn::BitCast(du16, vq4))), v0f),
-                   du8, dst + 32 + l);
+        hn::StoreU(hn::ShiftRight<4>(vq4), du8, dst + 32 + l);
       }
     }
   };
 
   auto dot_m_bsums = [&](const int16_t* um16, const int16_t* bsums) -> int32_t {
-    auto c0 = hn::Zero(d32), c1 = hn::Zero(d32);
+    auto c = hn::Zero(d32);
     for (size_t i = 0; i < 16; i += N16) {
-      c0 = hn::ReorderWidenMulAccumulate(d32, hn::LoadU(d16, um16 + i),
-                                         hn::LoadU(d16, bsums + i), c0, c1);
+      c = hn::Add(c, hn::WidenMulPairwiseAdd(d32, hn::LoadU(d16, um16 + i),
+                                             hn::LoadU(d16, bsums + i)));
     }
-    return hn::ReduceSum(d32, hn::Add(c0, c1));
+    return hn::ReduceSum(d32, c);
   };
 
   HWY_ALIGN float acc[kMTile][kNTile];
-  HWY_ALIGN uint8_t uq0[256];
-  HWY_ALIGN uint8_t uq1[256];
-  HWY_ALIGN int16_t usc0[8];
-  HWY_ALIGN int16_t usc1[8];
-  HWY_ALIGN int16_t um0[16];
-  HWY_ALIGN int16_t um1[16];
+  HWY_ALIGN uint8_t uq[kMTile][256];
+  HWY_ALIGN int16_t usc[kMTile][8];
+  HWY_ALIGN int16_t um[kMTile][16];
+  HWY_ALIGN float dx[kMTile];
+  HWY_ALIGN float dmin[kMTile];
 
   for (size_t r0 = 0; r0 < num_rows; r0 += kMTile) {
     const size_t m_len = (num_rows - r0 < kMTile) ? (num_rows - r0) : kMTile;
@@ -575,53 +469,56 @@ void MatMulBatchQ4KImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_ro
       }
 
       for (int b = 0; b < nb; ++b) {
-        const BlockQ8K* b_acts = acts + static_cast<size_t>(b) * static_cast<size_t>(batch) + t0;
+        const BlockQ8K* b_acts_base =
+            acts + static_cast<size_t>(b) * static_cast<size_t>(batch) + t0;
 
-        size_t mr = 0;
-        for (; mr + 2 <= m_len; mr += 2) {
-          const auto& blk0 =
-              reinterpret_cast<const BlockQ4K*>(rows_ptr + (r0 + mr + 0) * row_bytes)[b];
-          const auto& blk1 =
-              reinterpret_cast<const BlockQ4K*>(rows_ptr + (r0 + mr + 1) * row_bytes)[b];
-          unpack_q4k(blk0, uq0, usc0, um0);
-          unpack_q4k(blk1, uq1, usc1, um1);
-          KernelQ4K_2xN(uq0, uq1, usc0, usc1, um0, um1, b_acts,
-                        Fp16ToFp32(blk0.d), Fp16ToFp32(blk0.dmin),
-                        Fp16ToFp32(blk1.d), Fp16ToFp32(blk1.dmin),
-                        n_len, acc[mr + 0], acc[mr + 1]);
+        for (size_t mr = 0; mr < m_len; ++mr) {
+          const auto& blk =
+              reinterpret_cast<const BlockQ4K*>(rows_ptr + (r0 + mr) * row_bytes)[b];
+          dx[mr] = Fp16ToFp32(blk.d);
+          dmin[mr] = Fp16ToFp32(blk.dmin);
+          unpack_q4k(blk, uq[mr], usc[mr], um[mr]);
         }
 
-        for (; mr < m_len; ++mr) {
-          const auto& blk0 =
-              reinterpret_cast<const BlockQ4K*>(rows_ptr + (r0 + mr) * row_bytes)[b];
-          const float dx0 = Fp16ToFp32(blk0.d);
-          const float dmin0 = Fp16ToFp32(blk0.dmin);
-          unpack_q4k(blk0, uq0, usc0, um0);
+        for (int ts = 0; ts < n_len; ts += kNSub) {
+          const int sub_len = (n_len - ts < kNSub) ? (n_len - ts) : kNSub;
+          const BlockQ8K* b_acts = b_acts_base + ts;
 
-          for (int t = 0; t < n_len; ++t) {
-            const BlockQ8K& yt = b_acts[t];
+          size_t mr = 0;
+          for (; mr + 2 <= m_len; mr += 2) {
+            KernelQ4K_2xN(uq[mr + 0], uq[mr + 1], usc[mr + 0], usc[mr + 1],
+                          um[mr + 0], um[mr + 1], b_acts,
+                          dx[mr + 0], dmin[mr + 0], dx[mr + 1], dmin[mr + 1],
+                          sub_len, acc[mr + 0] + ts, acc[mr + 1] + ts);
+          }
+
+          for (; mr < m_len; ++mr) {
+            for (int t = 0; t < sub_len; ++t) {
+              const BlockQ8K& yt = b_acts[t];
+              auto a0 = hn::Zero(d32);
+              for (int s = 0; s < 8; ++s) {
+                const int off = s * 32;
 #if HYMT_USE_DOT32
-            auto a0 = hn::Zero(d32);
-            for (int s = 0; s < 8; ++s) {
-              const int off = s * 32;
-              auto p0 = hn::Zero(d32);
-              for (size_t l = 0; l < 32; l += N8) {
-                p0 = DotPos8xI8Acc(d32, hn::LoadU(du8, uq0 + off + l), hn::LoadU(di8, yt.qs + off + l), p0);
-              }
-              a0 = hn::MulAdd(p0, hn::Set(d32, static_cast<int32_t>(usc0[s])), a0);
-            }
-            acc[mr][t] += yt.d * (dx0 * static_cast<float>(hn::ReduceSum(d32, a0)) - dmin0 * static_cast<float>(dot_m_bsums(um0, yt.bsums)));
+                auto p0 = hn::Zero(d32);
+                for (size_t l = 0; l < 32; l += N8) {
+                  p0 = DotPos8xI8Acc(d32, hn::LoadU(du8, uq[mr] + off + l),
+                                     hn::LoadU(di8, yt.qs + off + l), p0);
+                }
+                a0 = hn::MulAdd(p0, hn::Set(d32, static_cast<int32_t>(usc[mr][s])), a0);
 #else
-            auto a0 = hn::Zero(d32), a0_1 = hn::Zero(d32);
-            for (int s = 0; s < 8; ++s) {
-              const auto vsc0 = hn::Set(d16, usc0[s]);
-              const int off = s * 32;
-              for (size_t l = 0; l < 32; l += N8) {
-                a0 = hn::ReorderWidenMulAccumulate(d32, hn::SatWidenMulPairwiseAdd(d16, hn::LoadU(du8, uq0 + off + l), hn::LoadU(di8, yt.qs + off + l)), vsc0, a0, a0_1);
-              }
-            }
-            acc[mr][t] += yt.d * (dx0 * static_cast<float>(hn::ReduceSum(d32, hn::Add(a0, a0_1))) - dmin0 * static_cast<float>(dot_m_bsums(um0, yt.bsums)));
+                const auto vsc0 = hn::Set(d16, usc[mr][s]);
+                for (size_t l = 0; l < 32; l += N8) {
+                  a0 = hn::Add(a0, hn::WidenMulPairwiseAdd(
+                                       d32, hn::SatWidenMulPairwiseAdd(
+                                                d16, hn::LoadU(du8, uq[mr] + off + l),
+                                                hn::LoadU(di8, yt.qs + off + l)),
+                                       vsc0));
+                }
 #endif
+              }
+              acc[mr][ts + t] += yt.d * (dx[mr] * static_cast<float>(hn::ReduceSum(d32, a0)) -
+                                         dmin[mr] * static_cast<float>(dot_m_bsums(um[mr], yt.bsums)));
+            }
           }
         }
       }
@@ -641,8 +538,8 @@ void MatMulBatchQ4KImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_ro
       float sumf = 0.0f;
       for (int b = 0; b < nb; ++b) {
         const BlockQ8K& y = acts[static_cast<size_t>(b) * batch + t];
-        const float d = y.d * Fp16ToFp32(x[b].d);
-        const float dmin = y.d * Fp16ToFp32(x[b].dmin);
+        const float dx = Fp16ToFp32(x[b].d);
+        const float dmin = Fp16ToFp32(x[b].dmin);
         const uint8_t* q4 = x[b].qs;
         const int8_t* q8 = y.qs;
         int32_t sum_min = 0, sum_val = 0;
@@ -661,7 +558,7 @@ void MatMulBatchQ4KImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_ro
           q4 += 32;
           q8 += 64;
         }
-        sumf += d * static_cast<float>(sum_val) - dmin * static_cast<float>(sum_min);
+        sumf += y.d * (dx * static_cast<float>(sum_val) - dmin * static_cast<float>(sum_min));
       }
       y_out[static_cast<size_t>(t) * y_stride + r] = sumf;
     }

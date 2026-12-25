@@ -81,63 +81,31 @@ void QuantizeRowActQ2_0CImpl(const float* x, ActQ2_0C* out, int k, size_t block_
   }
 }
 
+#include "kernels/common/pack_q8k-inl.h"
+
 void QuantizeRowQ8KImpl(const float* x, BlockQ8K* out, int k, size_t block_stride) {
   const hn::ScalableTag<float> df;
-  const hn::Rebind<int32_t, decltype(df)> di32;
-  const hn::Rebind<int8_t, decltype(df)> di8;
   const size_t N = hn::Lanes(df);
   const int nb = k / kQkK;
 
   for (int b = 0; b < nb; ++b) {
     const float* xb = x + b * kQkK;
     BlockQ8K& dst = out[static_cast<size_t>(b) * block_stride];
-    // SIMD max-abs + signed max value search (matches GGML quantize_row_q8_K)
-    auto vmax_abs = hn::Zero(df);
+    auto vmin = hn::Zero(df);
+    auto vmax = hn::Zero(df);
     int i = 0;
     for (; i + static_cast<int>(N) <= kQkK; i += static_cast<int>(N)) {
-      vmax_abs = hn::Max(vmax_abs, hn::Abs(hn::LoadU(df, xb + i)));
+      const auto v = hn::LoadU(df, xb + i);
+      vmin = hn::Min(vmin, v);
+      vmax = hn::Max(vmax, v);
     }
-    float amax = hn::ReduceMax(df, vmax_abs);
-    if (amax == 0.0f) {
-      dst.d = 0.0f;
-      std::memset(dst.qs, 0, sizeof(dst.qs));
-      std::memset(dst.bsums, 0, sizeof(dst.bsums));
-      continue;
-    }
-    float max_val = amax;
-    for (int j = 0; j < kQkK; ++j) {
-      if (std::fabs(xb[j]) == amax) {
-        max_val = xb[j];
-        break;
-      }
-    }
-
-    const float iscale = -127.0f / max_val;
-    dst.d = 1.0f / iscale;
-    const auto viscale = hn::Set(df, iscale);
-    const auto vmin_v = hn::Set(df, -128.0f);
-    const auto vmax_v = hn::Set(df, 127.0f);
-
-    i = 0;
-    for (; i + static_cast<int>(N) <= kQkK; i += static_cast<int>(N)) {
-      const auto scaled = hn::Clamp(hn::Round(hn::Mul(hn::LoadU(df, xb + i), viscale)),
-                                    vmin_v, vmax_v);
-      const auto vi32 = hn::ConvertTo(di32, scaled);
-      hn::StoreU(hn::DemoteTo(di8, vi32), di8, dst.qs + i);
-    }
+    float min_s = hn::ReduceMin(df, vmin);
+    float max_s = hn::ReduceMax(df, vmax);
     for (; i < kQkK; ++i) {
-      int32_t v = static_cast<int32_t>(std::lrintf(xb[i] * iscale));
-      if (v > 127) v = 127;
-      if (v < -128) v = -128;
-      dst.qs[i] = static_cast<int8_t>(v);
+      if (xb[i] < min_s) min_s = xb[i];
+      if (xb[i] > max_s) max_s = xb[i];
     }
-
-    for (int j = 0; j < kQkK / 16; ++j) {
-      const int8_t* qj = dst.qs + j * 16;
-      int sum = 0;
-      for (int l = 0; l < 16; ++l) sum += qj[l];
-      dst.bsums[j] = static_cast<int16_t>(sum);
-    }
+    PackQ8KActivation(xb, min_s, max_s, dst);
   }
 }
 

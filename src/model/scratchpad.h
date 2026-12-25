@@ -26,10 +26,13 @@ struct Scratchpad {
   hwy::AlignedFreeUniquePtr<float[]> logits;    // [max_logits * vocab_size]
   hwy::AlignedFreeUniquePtr<float[]> rope_cos;  // [kPrefillBatch * (head_dim / 2)]
   hwy::AlignedFreeUniquePtr<float[]> rope_sin;  // [kPrefillBatch * (head_dim / 2)]
-  hwy::AlignedFreeUniquePtr<uint8_t[]> q_buf;   // [kPrefillBatch * q_stride] (token-major for B<=3, block-major for B>3)
+  hwy::AlignedFreeUniquePtr<uint8_t[]> q_buf;       // [kPrefillBatch * q_stride] (token-major for B<=3, block-major for B>3)
+  hwy::AlignedFreeUniquePtr<float[]> attn_partial;  // [num_kv_heads * attn_max_splits * attn_slot_floats]
   size_t q_stride = 0;
   size_t att_slots = 1;
   int att_capacity = 0;
+  size_t attn_slot_floats = 0;
+  int attn_max_splits = 1;
 
   void EnsureAttCapacity(int required_len) {
     if (required_len <= att_capacity) return;
@@ -73,6 +76,17 @@ struct Scratchpad {
     });
     q_stride = (q_bytes + 63) & ~static_cast<size_t>(63);
     q_buf = hwy::AllocateAligned<uint8_t>(B * q_stride + 64);
+
+    // Pre-allocate Split-K partial buffers for GQA4 FlashDecoding (zero decode allocations).
+    // Each slot holds 4*head_dim unnormalized outputs + 4 max logits + 4 exp sums, padded to 64B.
+    const size_t raw_slot = static_cast<size_t>(4) * static_cast<size_t>(cfg.head_dim) + 8;
+    attn_slot_floats = (raw_slot + 15) & ~static_cast<size_t>(15);
+    const int n_kv = std::max(1, cfg.num_kv_heads);
+    attn_max_splits = std::clamp(
+        static_cast<int>((2 * att_slots + static_cast<size_t>(n_kv) - 1) / static_cast<size_t>(n_kv)),
+        1, 32);
+    attn_partial = hwy::AllocateAligned<float>(
+        static_cast<size_t>(n_kv) * static_cast<size_t>(attn_max_splits) * attn_slot_floats);
   }
 };
 

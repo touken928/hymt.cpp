@@ -70,7 +70,7 @@ int main() {
   for (auto target : hwy::SupportedAndGeneratedTargets()) {
     hwy::SetSupportedTargetsForTest(target);
     std::printf("Testing %s\n", hwy::TargetName(target));
-    for (int batch : {1, 2, 3, 4, 7, 64, 67}) if (!Check(batch)) return 1;
+    for (int batch : {1, 2, 3, 4, 7, 33, 64, 67, 130, 256, 260}) if (!Check(batch)) return 1;
   }
   hwy::SetSupportedTargetsForTest(0);
 }

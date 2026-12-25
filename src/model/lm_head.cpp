@@ -50,6 +50,41 @@ struct RowBetter {
   }
 };
 
+template <class Cand>
+struct ScoredBetter {
+  bool operator()(const Cand& a, const Cand& b) const {
+    if (a.score != b.score) return a.score > b.score;
+    return a.vocab < b.vocab;
+  }
+};
+
+template <class Cand>
+inline void HeapReplaceRoot(Cand* heap, int k, Cand val) {
+  const ScoredBetter<Cand> better{};
+  int pos = 0;
+  for (;;) {
+    const int left = 2 * pos + 1;
+    if (left >= k) break;
+    const int right = left + 1;
+    const int worst = (right < k && better(heap[left], heap[right])) ? right : left;
+    if (!better(val, heap[worst])) break;
+    heap[pos] = heap[worst];
+    pos = worst;
+  }
+  heap[pos] = val;
+}
+
+template <class Cand>
+inline void PushTopK(Cand* heap, int& count, Cand cand) {
+  const ScoredBetter<Cand> better{};
+  if (count < kCandidates) {
+    heap[count++] = cand;
+    if (count == kCandidates) std::make_heap(heap, heap + kCandidates, better);
+  } else if (better(cand, heap[0])) {
+    HeapReplaceRoot(heap, kCandidates, cand);
+  }
+}
+
 void Select(const float* scores, const int32_t* r2v, int begin, int end, int32_t* ids) {
   const RowBetter better{scores, r2v};
   auto* last = ids + kCandidates;
@@ -60,6 +95,23 @@ void Select(const float* scores, const int32_t* r2v, int begin, int end, int32_t
     std::pop_heap(ids, last, better);
     ids[kCandidates - 1] = i;
     std::push_heap(ids, last, better);
+  }
+}
+
+void AppendUniqueExtraRows(const VocabFilter& filter, const int32_t* v2r, size_t total_rows,
+                           size_t row_begin, size_t row_end, std::vector<int32_t>& out) {
+  const size_t start = out.size();
+  if (const auto* extras = filter.extra_tokens) {
+    for (int32_t vid : *extras) {
+      if (vid < 0 || static_cast<size_t>(vid) >= total_rows) continue;
+      const size_t row = static_cast<size_t>(v2r[vid]);
+      if (row < row_begin || row >= row_end) out.push_back(static_cast<int32_t>(row));
+    }
+  }
+  if (out.size() > start) {
+    auto beg = out.begin() + static_cast<ptrdiff_t>(start);
+    std::sort(beg, out.end());
+    out.erase(std::unique(beg, out.end()), out.end());
   }
 }
 
@@ -118,6 +170,7 @@ void LmHead::Init(const TensorView& output, hwy::ThreadPool& pool,
   }
 
   partial_.resize(pool.NumWorkers() * kCandidates);
+  worker_heaps_.resize(std::max<size_t>(1, pool.NumWorkers()));
   const size_t blocks = (output.cols + kQk2_0C - 1) / kQk2_0C;
   const size_t cols = blocks * kQk2_0C;
   auto scratch = hwy::AllocateAligned<float>(pool.NumWorkers() * cols);
@@ -170,99 +223,178 @@ const Sampler::Candidates* LmHead::Run(hwy::ThreadPool& pool, Scratchpad& sp,
   }
   const size_t active_rows = row_end - row_begin;
 
-  ProjectLogits(coarse_, input, sp, pool, count, row_begin, row_end);
+  const uint8_t* q_verify_base = sp.q_buf.get();
+  if (count == 1) {
+    // Single-token decode fast path: fuse coarse Q2_0C projection, on-the-fly repetition
+    // penalty, and per-worker L1 Top-128 selection into one ThreadPool barrier.
+    const size_t n_workers = std::max<size_t>(1, pool.NumWorkers());
+    if (worker_heaps_.size() < n_workers) worker_heaps_.resize(n_workers);
+    for (size_t w = 0; w < n_workers; ++w) worker_heaps_[w].count = 0;
 
-  // Score any extra tokens outside [row_begin, row_end) (reuses sp.q_buf when count == 1).
-  extra_rows_.clear();
-  size_t extra_off[Scratchpad::kPrefillBatch + 1] = {};
-  if (filters && v2r && active_rows < full_.rows) {
-    const size_t q_blocks = coarse_.cols / kActQ2_0CBlock;
-    for (int t = 0; t < count; ++t) {
-      const size_t start = extra_rows_.size();
-      if (const auto* extras = (*filters)[t].extra_tokens) {
-        for (int32_t vid : *extras) {
-          if (vid < 0 || static_cast<size_t>(vid) >= full_.rows) continue;
-          const size_t row = static_cast<size_t>(v2r[vid]);
-          if (row < row_begin || row >= row_end) extra_rows_.push_back(static_cast<int32_t>(row));
+    uint8_t* q_coarse = sp.q_buf.get();
+    uint8_t* q_full = q_coarse + sp.q_stride;
+    q_verify_base = q_full;
+    kernels::QuantizeInputFor(GgmlType::Q2_0C, input, static_cast<int>(coarse_.cols), q_coarse);
+    kernels::QuantizeInputFor(full_.type, sp.xb.get(), static_cast<int>(full_.cols), q_full);
+
+    int32_t pen_rows[128];
+    const size_t pen_count =
+        samplers[0]->CollectPenalizedRows(static_cast<int>(full_.rows), v2r, pen_rows);
+    const float pen = samplers[0]->RepetitionPenalty();
+
+    constexpr size_t kChunk = 256;
+    const uint64_t total_b = (active_rows + 15) / 16;
+    const uint64_t tasks = std::min((static_cast<uint64_t>(n_workers) + 1) * 48, total_b);
+    const ScoredBetter<ScoredCand> better{};
+
+    pool.Run(0, tasks, [&](uint64_t tid, size_t worker) {
+      const size_t task_r0 = row_begin + static_cast<size_t>((total_b * tid) / tasks) * 16;
+      const size_t task_r1 = std::min(row_begin + static_cast<size_t>((total_b * (tid + 1)) / tasks) * 16, row_end);
+      if (task_r0 >= task_r1) return;
+
+      WorkerHeap& wh = worker_heaps_[worker];
+      size_t pi = pen_count;
+      if (pen_count > 0 && pen_rows[pen_count - 1] >= static_cast<int32_t>(task_r0)) {
+        pi = static_cast<size_t>(
+            std::lower_bound(pen_rows, pen_rows + pen_count, static_cast<int32_t>(task_r0)) - pen_rows);
+      }
+
+      alignas(64) float chunk_scores[kChunk];
+      for (size_t r = task_r0; r < task_r1; r += kChunk) {
+        const size_t len = std::min(kChunk, task_r1 - r);
+        kernels::MatVecRowsQ2_0C(coarse_.RowPtr(r), coarse_.row_bytes, len, q_coarse,
+                                 static_cast<int>(coarse_.cols), chunk_scores);
+
+        const int32_t r_end_i32 = static_cast<int32_t>(r + len);
+        while (pi < pen_count && pen_rows[pi] < r_end_i32) {
+          float& val = chunk_scores[static_cast<size_t>(pen_rows[pi]) - r];
+          val = val > 0.0f ? val / pen : val * pen;
+          ++pi;
+        }
+
+        size_t j = 0;
+        while (j < len && wh.count < kCandidates) {
+          const int32_t row = static_cast<int32_t>(r + j);
+          PushTopK(wh.heap, wh.count, {chunk_scores[j], r2v ? r2v[row] : row});
+          ++j;
+        }
+        if (j < len) {
+          float thresh = wh.heap[0].score;
+          for (; j < len; ++j) {
+            const float s = chunk_scores[j];
+            if (!(s < thresh)) {
+              const int32_t row = static_cast<int32_t>(r + j);
+              const ScoredCand cand{s, r2v ? r2v[row] : row};
+              if (better(cand, wh.heap[0])) {
+                HeapReplaceRoot(wh.heap, kCandidates, cand);
+                thresh = wh.heap[0].score;
+              }
+            }
+          }
         }
       }
-      if (extra_rows_.size() > start) {
-        auto beg = extra_rows_.begin() + static_cast<ptrdiff_t>(start);
-        std::sort(beg, extra_rows_.end());
-        extra_rows_.erase(std::unique(beg, extra_rows_.end()), extra_rows_.end());
-        const void* q_in = sp.q_buf.get();
-        if (count > 1) {
-          if (q_extra_.size() < q_blocks) q_extra_.resize(q_blocks);
+    });
+
+    ScoredCand top[kCandidates];
+    int top_count = 0;
+    for (size_t w = 0; w < n_workers; ++w) {
+      for (int k = 0; k < worker_heaps_[w].count; ++k) PushTopK(top, top_count, worker_heaps_[w].heap[k]);
+    }
+
+    if (filters && v2r && active_rows < full_.rows) {
+      extra_rows_.clear();
+      AppendUniqueExtraRows((*filters)[0], v2r, full_.rows, row_begin, row_end, extra_rows_);
+      for (int32_t row : extra_rows_) {
+        float score = 0.0f;
+        kernels::MatVecRowsQ2_0C(coarse_.RowPtr(row), coarse_.row_bytes, 1, q_coarse,
+                                 static_cast<int>(coarse_.cols), &score);
+        if (pen_count > 0 && std::binary_search(pen_rows, pen_rows + pen_count, row)) {
+          score = score > 0.0f ? score / pen : score * pen;
+        }
+        PushTopK(top, top_count, {score, r2v ? r2v[row] : row});
+      }
+    }
+
+    for (int i = 0; i < kCandidates; ++i) candidates_[0][i] = top[i].vocab;
+  } else {
+    ProjectLogits(coarse_, input, sp, pool, count, row_begin, row_end);
+
+    extra_rows_.clear();
+    size_t extra_off[Scratchpad::kPrefillBatch + 1] = {};
+    if (filters && v2r && active_rows < full_.rows) {
+      const size_t q_blocks = coarse_.cols / kActQ2_0CBlock;
+      if (q_extra_.size() < q_blocks) q_extra_.resize(q_blocks);
+      for (int t = 0; t < count; ++t) {
+        const size_t start = extra_rows_.size();
+        AppendUniqueExtraRows((*filters)[t], v2r, full_.rows, row_begin, row_end, extra_rows_);
+        if (extra_rows_.size() > start) {
           kernels::QuantizeInputFor(GgmlType::Q2_0C, input + t * coarse_.cols,
                                     static_cast<int>(coarse_.cols), q_extra_.data());
-          q_in = q_extra_.data();
+          float* scores = sp.logits.get() + t * full_.rows;
+          for (size_t i = start; i < extra_rows_.size(); ++i) {
+            const int32_t row = extra_rows_[i];
+            kernels::MatVecRowsQ2_0C(coarse_.RowPtr(row), coarse_.row_bytes, 1, q_extra_.data(),
+                                     static_cast<int>(coarse_.cols), scores + row);
+          }
         }
-        float* scores = sp.logits.get() + t * full_.rows;
-        for (size_t i = start; i < extra_rows_.size(); ++i) {
-          const int32_t row = extra_rows_[i];
-          kernels::MatVecRowsQ2_0C(coarse_.RowPtr(row), coarse_.row_bytes, 1, q_in,
-                                   static_cast<int>(coarse_.cols), scores + row);
-        }
+        extra_off[t + 1] = extra_rows_.size();
       }
-      extra_off[t + 1] = extra_rows_.size();
     }
-  }
 
-  // Split large active sets only when there are idle workers per token.
-  constexpr int kMinRows = 4096;
-  static_assert(kMinRows >= kCandidates);
-  const int shards = std::max(
-      1, std::min<int>(pool.NumWorkers() / count, static_cast<int>(active_rows) / kMinRows));
+    constexpr int kMinRows = 4096;
+    static_assert(kMinRows >= kCandidates);
+    const int shards = std::max(
+        1, std::min<int>(pool.NumWorkers() / count, static_cast<int>(active_rows) / kMinRows));
 
-  auto fold_extras = [&](int t, const float* scores, bool build_heap) {
-    if (extra_off[t] == extra_off[t + 1]) return;
-    const RowBetter better{scores, r2v};
-    auto* ids = candidates_[t].data();
-    if (build_heap) std::make_heap(ids, ids + kCandidates, better);
-    for (size_t i = extra_off[t]; i < extra_off[t + 1]; ++i) {
-      const int32_t row = extra_rows_[i];
-      if (!better(row, ids[0])) continue;
-      std::pop_heap(ids, ids + kCandidates, better);
-      ids[kCandidates - 1] = row;
-      std::push_heap(ids, ids + kCandidates, better);
-    }
-  };
+    auto fold_extras = [&](int t, const float* scores, bool build_heap) {
+      if (extra_off[t] == extra_off[t + 1]) return;
+      const RowBetter better{scores, r2v};
+      auto* ids = candidates_[t].data();
+      if (build_heap) std::make_heap(ids, ids + kCandidates, better);
+      for (size_t i = extra_off[t]; i < extra_off[t + 1]; ++i) {
+        const int32_t row = extra_rows_[i];
+        if (!better(row, ids[0])) continue;
+        std::pop_heap(ids, ids + kCandidates, better);
+        ids[kCandidates - 1] = row;
+        std::push_heap(ids, ids + kCandidates, better);
+      }
+    };
 
-  pool.Run(0, count, [&](uint64_t t, size_t) {
-    float* scores = sp.logits.get() + t * full_.rows;
-    samplers[t]->Penalize(scores, static_cast<int>(full_.rows), v2r);
-    if (shards == 1) {
-      Select(scores, r2v, static_cast<int>(row_begin), static_cast<int>(row_end),
-             candidates_[t].data());
-      fold_extras(static_cast<int>(t), scores, false);
-    }
-    kernels::QuantizeInputFor(full_.type, sp.xb.get() + t * full_.cols,
-                              static_cast<int>(full_.cols), sp.q_buf.get() + t * sp.q_stride);
-  });
-
-  // The global top K is contained in the union of the local top K lists.
-  if (shards > 1) {
-    pool.Run(0, static_cast<uint64_t>(count * shards), [&](uint64_t i, size_t) {
-      const int t = static_cast<int>(i) / shards;
-      const int j = static_cast<int>(i) % shards;
-      Select(sp.logits.get() + t * full_.rows, r2v,
-             static_cast<int>(row_begin + active_rows * j / shards),
-             static_cast<int>(row_begin + active_rows * (j + 1) / shards),
-             partial_.data() + i * kCandidates);
+    pool.Run(0, count, [&](uint64_t t, size_t) {
+      float* scores = sp.logits.get() + t * full_.rows;
+      samplers[t]->Penalize(scores, static_cast<int>(full_.rows), v2r);
+      if (shards == 1) {
+        Select(scores, r2v, static_cast<int>(row_begin), static_cast<int>(row_end),
+               candidates_[t].data());
+        fold_extras(static_cast<int>(t), scores, false);
+      }
+      kernels::QuantizeInputFor(full_.type, sp.xb.get() + t * full_.cols,
+                                static_cast<int>(full_.cols), sp.q_buf.get() + t * sp.q_stride);
     });
-    for (int t = 0; t < count; ++t) {
-      const float* scores = sp.logits.get() + t * full_.rows;
-      auto* first = partial_.data() + t * shards * kCandidates;
-      std::nth_element(first, first + kCandidates, first + shards * kCandidates,
-                       RowBetter{scores, r2v});
-      std::copy_n(first, kCandidates, candidates_[t].data());
-      fold_extras(t, scores, true);
-    }
-  }
 
-  if (r2v) {
-    for (int t = 0; t < count; ++t)
-      for (int32_t& id : candidates_[t]) id = r2v[id];
+    if (shards > 1) {
+      pool.Run(0, static_cast<uint64_t>(count * shards), [&](uint64_t i, size_t) {
+        const int t = static_cast<int>(i) / shards;
+        const int j = static_cast<int>(i) % shards;
+        Select(sp.logits.get() + t * full_.rows, r2v,
+               static_cast<int>(row_begin + active_rows * j / shards),
+               static_cast<int>(row_begin + active_rows * (j + 1) / shards),
+               partial_.data() + i * kCandidates);
+      });
+      for (int t = 0; t < count; ++t) {
+        const float* scores = sp.logits.get() + t * full_.rows;
+        auto* first = partial_.data() + t * shards * kCandidates;
+        std::nth_element(first, first + kCandidates, first + shards * kCandidates,
+                         RowBetter{scores, r2v});
+        std::copy_n(first, kCandidates, candidates_[t].data());
+        fold_extras(t, scores, true);
+      }
+    }
+
+    if (r2v) {
+      for (int t = 0; t < count; ++t)
+        for (int32_t& id : candidates_[t]) id = r2v[id];
+    }
   }
 
   // Keep the same multi-row kernels as the full projection (notably Q4_K).
@@ -276,7 +408,7 @@ const Sampler::Candidates* LmHead::Run(hwy::ThreadPool& pool, Scratchpad& sp,
       std::memcpy(tile + j * full_.row_bytes, full_.RowPtr(rows[j]), full_.row_bytes);
     float exact[kTile];
     kernels::DispatchMatVecRows(full_.type, tile, full_.row_bytes, kTile,
-                                sp.q_buf.get() + t * sp.q_stride,
+                                q_verify_base + t * sp.q_stride,
                                 static_cast<int>(full_.cols), exact);
     // Overwrite the penalized estimates so Sample applies the penalty once to exact scores.
     float* scores = sp.logits.get() + t * full_.rows;

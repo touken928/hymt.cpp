@@ -8,9 +8,11 @@
 
 #include "kernels/kernels.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 HWY_BEFORE_NAMESPACE();
@@ -88,10 +90,14 @@ void RmsNormImpl(float* out, const float* x, const float* weight, int n, float e
 }
 
 #include "kernels/common/pack_q2-inl.h"
+#include "kernels/common/pack_q8k-inl.h"
 
-template <bool kQuantize>
-HWY_INLINE void RunSwiGLU(float* out, const float* gate, const float* up, int n, ActQ2_0C* dst) {
+enum class SwiGLUQuantMode { kNone, kQ2, kQ8K };
+
+template <SwiGLUQuantMode kMode, class DstT = void>
+HWY_INLINE void RunSwiGLU(float* out, const float* gate, const float* up, int n, DstT* dst) {
   const hn::ScalableTag<float> d;
+  auto vmin = hn::Zero(d);
   auto vmax = hn::Zero(d);
   const size_t N = hn::Lanes(d);
   const auto vone = hn::Set(d, 1.0f);
@@ -105,77 +111,52 @@ HWY_INLINE void RunSwiGLU(float* out, const float* gate, const float* up, int n,
     const auto vsilu = hn::Div(vg, hn::Add(vone, vexp));
     const auto value = hn::Mul(vsilu, vu);
     hn::StoreU(value, d, out + i);
-    if constexpr (kQuantize) vmax = hn::Max(vmax, hn::Abs(value));
+    if constexpr (kMode == SwiGLUQuantMode::kQ2) {
+      vmax = hn::Max(vmax, hn::Abs(value));
+    } else if constexpr (kMode == SwiGLUQuantMode::kQ8K) {
+      vmin = hn::Min(vmin, value);
+      vmax = hn::Max(vmax, value);
+    }
   }
-  float amax = 0;
-  if constexpr (kQuantize) amax = hn::ReduceMax(d, vmax);
+  float min_s = 0.0f;
+  float max_s = 0.0f;
+  if constexpr (kMode == SwiGLUQuantMode::kQ2) {
+    max_s = hn::ReduceMax(d, vmax);
+  } else if constexpr (kMode == SwiGLUQuantMode::kQ8K) {
+    min_s = hn::ReduceMin(d, vmin);
+    max_s = hn::ReduceMax(d, vmax);
+  }
   for (; i < n; ++i) {
     const float g = gate[i];
     out[i] = (g / (1.0f + std::exp(-g))) * up[i];
-    if constexpr (kQuantize) amax = std::fmax(amax, std::fabs(out[i]));
+    if constexpr (kMode == SwiGLUQuantMode::kQ2) {
+      max_s = std::fmax(max_s, std::fabs(out[i]));
+    } else if constexpr (kMode == SwiGLUQuantMode::kQ8K) {
+      if (out[i] < min_s) min_s = out[i];
+      if (out[i] > max_s) max_s = out[i];
+    }
   }
-  if constexpr (kQuantize) PackQ2Activation(out, amax, *dst);
+  if constexpr (kMode == SwiGLUQuantMode::kQ2) {
+    PackQ2Activation(out, max_s, *dst);
+  } else if constexpr (kMode == SwiGLUQuantMode::kQ8K) {
+    PackQ8KActivation(out, min_s, max_s, *dst);
+  }
 }
 
 void SwiGLUImpl(float* out, const float* gate, const float* up, int n) {
-  RunSwiGLU<false>(out, gate, up, n, nullptr);
+  RunSwiGLU<SwiGLUQuantMode::kNone>(out, gate, up, n, static_cast<void*>(nullptr));
 }
 
 void SwiGLUQ2Impl(float* gate, const float* up, ActQ2_0C* dst) {
-  RunSwiGLU<true>(gate, gate, up, kActQ2_0CBlock, dst);
+  RunSwiGLU<SwiGLUQuantMode::kQ2>(gate, gate, up, kActQ2_0CBlock, dst);
+}
+
+void SwiGLUQ8KImpl(float* gate, const float* up, BlockQ8K* dst) {
+  RunSwiGLU<SwiGLUQuantMode::kQ8K>(gate, gate, up, kQkK, dst);
 }
 
 int SwiGLUVectorLanesImpl() {
   return static_cast<int>(hn::Lanes(hn::ScalableTag<float>()));
-}
-
-void SoftmaxImpl(float* x, int n) {
-  if (n <= 0) return;
-  const hn::ScalableTag<float> d;
-  const size_t N = hn::Lanes(d);
-
-  // 1. Find max
-  float max_val = x[0];
-  int i = 0;
-  if (n >= static_cast<int>(N)) {
-    auto vmax = hn::LoadU(d, x);
-    i = static_cast<int>(N);
-    for (; i + static_cast<int>(N) <= n; i += static_cast<int>(N)) {
-      vmax = hn::Max(vmax, hn::LoadU(d, x + i));
-    }
-    max_val = hn::ReduceMax(d, vmax);
-  }
-  for (; i < n; ++i) {
-    if (x[i] > max_val) max_val = x[i];
-  }
-
-  // 2. Exp(x - max) and sum
-  const auto vmax_v = hn::Set(d, max_val);
-  auto vsum = hn::Zero(d);
-  i = 0;
-  for (; i + static_cast<int>(N) <= n; i += static_cast<int>(N)) {
-    const auto vx = hn::LoadU(d, x + i);
-    const auto ve = hn::Exp(d, hn::Sub(vx, vmax_v));
-    hn::StoreU(ve, d, x + i);
-    vsum = hn::Add(vsum, ve);
-  }
-  float sum = hn::ReduceSum(d, vsum);
-  for (; i < n; ++i) {
-    float e = std::exp(x[i] - max_val);
-    x[i] = e;
-    sum += e;
-  }
-
-  // 3. Normalize
-  const float inv_sum = 1.0f / sum;
-  const auto vinv = hn::Set(d, inv_sum);
-  i = 0;
-  for (; i + static_cast<int>(N) <= n; i += static_cast<int>(N)) {
-    hn::StoreU(hn::Mul(hn::LoadU(d, x + i), vinv), d, x + i);
-  }
-  for (; i < n; ++i) {
-    x[i] *= inv_sum;
-  }
 }
 
 void VecAddImpl(float* dst, const float* src, int n) {
@@ -414,9 +395,73 @@ HWY_INLINE void Dot1x4I8I8(const int8_t* shared,
 #endif
 }
 
+// L1 tile size along sequence dimension for P * V (64 * 128 B = 8 KB V slice fits in L1D).
+constexpr int kPvTileT = 64;
+
+HWY_INLINE void ScaleVecInPlace(float* dst, size_t n, float scale) {
+  const hn::ScalableTag<float> df;
+  const size_t N = hn::Lanes(df);
+  const auto vs = hn::Set(df, scale);
+  size_t i = 0;
+  for (; i + N <= n; i += N) {
+    hn::StoreU(hn::Mul(hn::LoadU(df, dst + i), vs), df, dst + i);
+  }
+  for (; i < n; ++i) dst[i] *= scale;
+}
+
+// Computes max logit, sum of exp(x - max), and overwrites x[i] with exp(x[i] - max) * v_scales[i].
+HWY_INLINE void SoftmaxExpSumScaleV(float* x, const float* v_scales, int n,
+                                    float& out_max, float& out_sum) {
+  if (n <= 0) {
+    out_max = -std::numeric_limits<float>::infinity();
+    out_sum = 0.0f;
+    return;
+  }
+  const hn::ScalableTag<float> d;
+  const size_t N = hn::Lanes(d);
+
+  // 1. Find max
+  float max_val = x[0];
+  int i = 0;
+  if (n >= static_cast<int>(N)) {
+    auto vmax = hn::LoadU(d, x);
+    i = static_cast<int>(N);
+    for (; i + static_cast<int>(N) <= n; i += static_cast<int>(N)) {
+      vmax = hn::Max(vmax, hn::LoadU(d, x + i));
+    }
+    max_val = hn::ReduceMax(d, vmax);
+  }
+  for (; i < n; ++i) {
+    if (x[i] > max_val) max_val = x[i];
+  }
+
+  // 2. Exp(x - max), accumulate sum, and fold v_scales in one pass
+  const auto vmax_v = hn::Set(d, max_val);
+  auto vsum = hn::Zero(d);
+  i = 0;
+  for (; i + static_cast<int>(N) <= n; i += static_cast<int>(N)) {
+    const auto vx = hn::LoadU(d, x + i);
+    const auto ve = hn::Exp(d, hn::Sub(vx, vmax_v));
+    vsum = hn::Add(vsum, ve);
+    hn::StoreU(hn::Mul(ve, hn::LoadU(d, v_scales + i)), d, x + i);
+  }
+  float sum = hn::ReduceSum(d, vsum);
+  for (; i < n; ++i) {
+    const float e = std::exp(x[i] - max_val);
+    sum += e;
+    x[i] = e * v_scales[i];
+  }
+  out_max = max_val;
+  out_sum = sum;
+}
+
 void AttentionHeadQ8Impl(const float* q, const int8_t* k_base, const float* k_scales,
                          const int8_t* v_base, const float* v_scales,
                          int seq_len, int head_dim, float scale, float* att_buf, float* out) {
+  if (seq_len <= 0) {
+    std::memset(out, 0, static_cast<size_t>(head_dim) * sizeof(float));
+    return;
+  }
   const hn::ScalableTag<float> df;
   const hn::Rebind<int32_t, decltype(df)> di32;
   const hn::Rebind<int8_t, decltype(df)> di8;
@@ -448,60 +493,82 @@ void AttentionHeadQ8Impl(const float* q, const int8_t* k_base, const float* k_sc
     att_buf[s] = static_cast<float>(DotI8I8(q_q8, ks, head_dim)) * (q_scale * k_scales[s]);
   }
 
-  // 2. Softmax + fold V scales once before P * V.
-  SoftmaxImpl(att_buf, seq_len);
-  for (int t = 0; t < seq_len; ++t) {
-    att_buf[t] *= v_scales[t];
-  }
+  // 2. Fused Softmax exp+sum + V-scale folding.
+  float max_logit = 0.0f;
+  float sum_exp = 0.0f;
+  SoftmaxExpSumScaleV(att_buf, v_scales, seq_len, max_logit, sum_exp);
 
-  // 3. Register-blocked P * V with full-width int8 loads (16 B on NEON, 32 B on AVX2):
-  // zero `out` loads/stores inside the `s` loop, 4x fewer V loads & half the widening ops.
+  // 3. L1-tiled register-blocked P * V with full-width int8 loads (16 B on NEON, 32 B on AVX2):
+  // V[t0..t1) is brought into L1D once and reused across all `i` chunks of `head_dim`.
   const size_t hd = static_cast<size_t>(head_dim);
-  size_t i = 0;
+  for (int t0 = 0; t0 < seq_len; t0 += kPvTileT) {
+    const int t1 = std::min(t0 + kPvTileT, seq_len);
+    const bool first_tile = (t0 == 0);
+    const int8_t* v_tile = v_base + static_cast<size_t>(t0) * hd;
+    size_t i = 0;
 #if HWY_TARGET != HWY_SCALAR
-  const hn::Repartition<int16_t, decltype(df)> d16_full;
-  const hn::Repartition<int8_t, decltype(df)> d8_full;
-  const size_t N8 = hn::Lanes(d8_full);  // 4 * N
-  for (; i + N8 <= hd; i += N8) {
-    auto y0 = hn::Zero(df), y1 = hn::Zero(df), y2 = hn::Zero(df), y3 = hn::Zero(df);
-    for (int t = 0; t < seq_len; ++t) {
-      const auto vw = hn::Set(df, att_buf[t]);
-      const auto v8 = hn::LoadU(d8_full, v_base + static_cast<size_t>(t) * hd + i);
-      const auto v16_lo = hn::PromoteLowerTo(d16_full, v8);
-      const auto v16_hi = hn::PromoteUpperTo(d16_full, v8);
-      y0 = hn::MulAdd(vw, hn::ConvertTo(df, hn::PromoteLowerTo(di32, v16_lo)), y0);
-      y1 = hn::MulAdd(vw, hn::ConvertTo(df, hn::PromoteUpperTo(di32, v16_lo)), y1);
-      y2 = hn::MulAdd(vw, hn::ConvertTo(df, hn::PromoteLowerTo(di32, v16_hi)), y2);
-      y3 = hn::MulAdd(vw, hn::ConvertTo(df, hn::PromoteUpperTo(di32, v16_hi)), y3);
+    const hn::Repartition<int16_t, decltype(df)> d16_full;
+    const hn::Repartition<int8_t, decltype(df)> d8_full;
+    const size_t N8 = hn::Lanes(d8_full);  // 4 * N
+    for (; i + N8 <= hd; i += N8) {
+      auto y0 = first_tile ? hn::Zero(df) : hn::LoadU(df, out + i);
+      auto y1 = first_tile ? hn::Zero(df) : hn::LoadU(df, out + i + N);
+      auto y2 = first_tile ? hn::Zero(df) : hn::LoadU(df, out + i + N * 2);
+      auto y3 = first_tile ? hn::Zero(df) : hn::LoadU(df, out + i + N * 3);
+      const int8_t* vp = v_tile + i;
+      for (int t = t0; t < t1; ++t, vp += hd) {
+        const auto vw = hn::Set(df, att_buf[t]);
+        const auto v8 = hn::LoadU(d8_full, vp);
+        const auto v16_lo = hn::PromoteLowerTo(d16_full, v8);
+        const auto v16_hi = hn::PromoteUpperTo(d16_full, v8);
+        y0 = hn::MulAdd(vw, hn::ConvertTo(df, hn::PromoteLowerTo(di32, v16_lo)), y0);
+        y1 = hn::MulAdd(vw, hn::ConvertTo(df, hn::PromoteUpperTo(di32, v16_lo)), y1);
+        y2 = hn::MulAdd(vw, hn::ConvertTo(df, hn::PromoteLowerTo(di32, v16_hi)), y2);
+        y3 = hn::MulAdd(vw, hn::ConvertTo(df, hn::PromoteUpperTo(di32, v16_hi)), y3);
+      }
+      hn::StoreU(y0, df, out + i);
+      hn::StoreU(y1, df, out + i + N);
+      hn::StoreU(y2, df, out + i + N * 2);
+      hn::StoreU(y3, df, out + i + N * 3);
     }
-    hn::StoreU(y0, df, out + i);
-    hn::StoreU(y1, df, out + i + N);
-    hn::StoreU(y2, df, out + i + N * 2);
-    hn::StoreU(y3, df, out + i + N * 3);
-  }
 #endif
-  for (; i + N <= hd; i += N) {
-    auto y0 = hn::Zero(df);
-    for (int t = 0; t < seq_len; ++t) {
-      const auto vw = hn::Set(df, att_buf[t]);
-      const auto vf = hn::ConvertTo(
-          df, hn::PromoteTo(di32, hn::LoadU(di8, v_base + static_cast<size_t>(t) * hd + i)));
-      y0 = hn::MulAdd(vw, vf, y0);
+    for (; i + N <= hd; i += N) {
+      auto y0 = first_tile ? hn::Zero(df) : hn::LoadU(df, out + i);
+      const int8_t* vp = v_tile + i;
+      for (int t = t0; t < t1; ++t, vp += hd) {
+        const auto vw = hn::Set(df, att_buf[t]);
+        const auto vf = hn::ConvertTo(df, hn::PromoteTo(di32, hn::LoadU(di8, vp)));
+        y0 = hn::MulAdd(vw, vf, y0);
+      }
+      hn::StoreU(y0, df, out + i);
     }
-    hn::StoreU(y0, df, out + i);
-  }
-  for (; i < hd; ++i) {
-    float r = 0.0f;
-    for (int t = 0; t < seq_len; ++t) {
-      r += att_buf[t] * static_cast<float>(v_base[static_cast<size_t>(t) * hd + i]);
+    for (; i < hd; ++i) {
+      float r = first_tile ? 0.0f : out[i];
+      const int8_t* vp = v_tile + i;
+      for (int t = t0; t < t1; ++t, vp += hd) {
+        r += att_buf[t] * static_cast<float>(*vp);
+      }
+      out[i] = r;
     }
-    out[i] = r;
   }
+  ScaleVecInPlace(out, hd, (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f);
 }
 
-void AttentionGqa4Q8Impl(const float* q4, const int8_t* k_base, const float* k_scales,
-                         const int8_t* v_base, const float* v_scales,
-                         int seq_len, int head_dim, float scale, float* att_buf4, float* out4) {
+template <bool kNormalize>
+HWY_INLINE void AttentionGqa4Q8Core(const float* q4, const int8_t* k_base, const float* k_scales,
+                                    const int8_t* v_base, const float* v_scales,
+                                    int seq_len, int head_dim, float scale, float* att_buf4,
+                                    float* out4, float* max4_out, float* sum4_out) {
+  if (seq_len <= 0) {
+    std::memset(out4, 0, static_cast<size_t>(4) * head_dim * sizeof(float));
+    if constexpr (!kNormalize) {
+      for (int h = 0; h < 4; ++h) {
+        max4_out[h] = -std::numeric_limits<float>::infinity();
+        sum4_out[h] = 0.0f;
+      }
+    }
+    return;
+  }
   const hn::ScalableTag<float> df;
   const hn::Rebind<int32_t, decltype(df)> di32;
   const hn::Rebind<int8_t, decltype(df)> di8;
@@ -539,78 +606,168 @@ void AttentionGqa4Q8Impl(const float* q4, const int8_t* k_base, const float* k_s
     a3[s] = static_cast<float>(r3) * (qs3 * ks_val);
   }
 
-  // 2. Softmax + fold V scales once before L1-tiled P * V.
-  SoftmaxImpl(a0, seq_len);
-  SoftmaxImpl(a1, seq_len);
-  SoftmaxImpl(a2, seq_len);
-  SoftmaxImpl(a3, seq_len);
-  for (int s = 0; s < seq_len; ++s) {
-    const float vs = v_scales[s];
-    a0[s] *= vs;
-    a1[s] *= vs;
-    a2[s] *= vs;
-    a3[s] *= vs;
+  // 2. Fused Softmax exp+sum + V-scale folding before L1-tiled P * V.
+  float m0, m1, m2, m3;
+  float l0, l1, l2, l3;
+  SoftmaxExpSumScaleV(a0, v_scales, seq_len, m0, l0);
+  SoftmaxExpSumScaleV(a1, v_scales, seq_len, m1, l1);
+  SoftmaxExpSumScaleV(a2, v_scales, seq_len, m2, l2);
+  SoftmaxExpSumScaleV(a3, v_scales, seq_len, m3, l3);
+  if constexpr (!kNormalize) {
+    max4_out[0] = m0; max4_out[1] = m1; max4_out[2] = m2; max4_out[3] = m3;
+    sum4_out[0] = l0; sum4_out[1] = l1; sum4_out[2] = l2; sum4_out[3] = l3;
   }
 
-  // 3. Register-blocked P * V shared across all 4 query heads with paired int8->int16->float loads:
-  // zero `out4` loads/stores inside the `s` loop, half the V loads & widening ops.
+  // 3. L1-tiled register-blocked P * V shared across all 4 query heads:
+  // stream V[t0..t1) into L1D once and reuse across all `i` chunks of `head_dim`.
   float* o0 = out4 + 0 * head_dim;
   float* o1 = out4 + 1 * head_dim;
   float* o2 = out4 + 2 * head_dim;
   float* o3 = out4 + 3 * head_dim;
   const size_t hd = static_cast<size_t>(head_dim);
-  size_t i = 0;
+
+  for (int t0 = 0; t0 < seq_len; t0 += kPvTileT) {
+    const int t1 = std::min(t0 + kPvTileT, seq_len);
+    const bool first_tile = (t0 == 0);
+    const int8_t* v_tile = v_base + static_cast<size_t>(t0) * hd;
+    size_t i = 0;
 #if HWY_TARGET != HWY_SCALAR
-  const hn::Repartition<int16_t, decltype(df)> d16_full;
-  const hn::Rebind<int8_t, decltype(d16_full)> d8_half;  // 2 * N bytes
-  const size_t step2 = N * 2;
-  for (; i + step2 <= hd; i += step2) {
-    auto y0a = hn::Zero(df), y0b = hn::Zero(df);
-    auto y1a = hn::Zero(df), y1b = hn::Zero(df);
-    auto y2a = hn::Zero(df), y2b = hn::Zero(df);
-    auto y3a = hn::Zero(df), y3b = hn::Zero(df);
-    for (int t = 0; t < seq_len; ++t) {
-      const auto v16 = hn::PromoteTo(
-          d16_full, hn::LoadU(d8_half, v_base + static_cast<size_t>(t) * hd + i));
-      const auto va = hn::ConvertTo(df, hn::PromoteLowerTo(di32, v16));
-      const auto vb = hn::ConvertTo(df, hn::PromoteUpperTo(di32, v16));
-      const auto w0 = hn::Set(df, a0[t]);
-      const auto w1 = hn::Set(df, a1[t]);
-      const auto w2 = hn::Set(df, a2[t]);
-      const auto w3 = hn::Set(df, a3[t]);
-      y0a = hn::MulAdd(w0, va, y0a); y0b = hn::MulAdd(w0, vb, y0b);
-      y1a = hn::MulAdd(w1, va, y1a); y1b = hn::MulAdd(w1, vb, y1b);
-      y2a = hn::MulAdd(w2, va, y2a); y2b = hn::MulAdd(w2, vb, y2b);
-      y3a = hn::MulAdd(w3, va, y3a); y3b = hn::MulAdd(w3, vb, y3b);
+    const hn::Repartition<int16_t, decltype(df)> d16_full;
+    const hn::Rebind<int8_t, decltype(d16_full)> d8_half;  // 2 * N bytes
+    const size_t step2 = N * 2;
+    for (; i + step2 <= hd; i += step2) {
+      auto y0a = first_tile ? hn::Zero(df) : hn::LoadU(df, o0 + i);
+      auto y0b = first_tile ? hn::Zero(df) : hn::LoadU(df, o0 + i + N);
+      auto y1a = first_tile ? hn::Zero(df) : hn::LoadU(df, o1 + i);
+      auto y1b = first_tile ? hn::Zero(df) : hn::LoadU(df, o1 + i + N);
+      auto y2a = first_tile ? hn::Zero(df) : hn::LoadU(df, o2 + i);
+      auto y2b = first_tile ? hn::Zero(df) : hn::LoadU(df, o2 + i + N);
+      auto y3a = first_tile ? hn::Zero(df) : hn::LoadU(df, o3 + i);
+      auto y3b = first_tile ? hn::Zero(df) : hn::LoadU(df, o3 + i + N);
+      const int8_t* vp = v_tile + i;
+      for (int t = t0; t < t1; ++t, vp += hd) {
+        const auto v16 = hn::PromoteTo(d16_full, hn::LoadU(d8_half, vp));
+        const auto va = hn::ConvertTo(df, hn::PromoteLowerTo(di32, v16));
+        const auto vb = hn::ConvertTo(df, hn::PromoteUpperTo(di32, v16));
+        const auto w0 = hn::Set(df, a0[t]);
+        const auto w1 = hn::Set(df, a1[t]);
+        const auto w2 = hn::Set(df, a2[t]);
+        const auto w3 = hn::Set(df, a3[t]);
+        y0a = hn::MulAdd(w0, va, y0a); y0b = hn::MulAdd(w0, vb, y0b);
+        y1a = hn::MulAdd(w1, va, y1a); y1b = hn::MulAdd(w1, vb, y1b);
+        y2a = hn::MulAdd(w2, va, y2a); y2b = hn::MulAdd(w2, vb, y2b);
+        y3a = hn::MulAdd(w3, va, y3a); y3b = hn::MulAdd(w3, vb, y3b);
+      }
+      hn::StoreU(y0a, df, o0 + i); hn::StoreU(y0b, df, o0 + i + N);
+      hn::StoreU(y1a, df, o1 + i); hn::StoreU(y1b, df, o1 + i + N);
+      hn::StoreU(y2a, df, o2 + i); hn::StoreU(y2b, df, o2 + i + N);
+      hn::StoreU(y3a, df, o3 + i); hn::StoreU(y3b, df, o3 + i + N);
     }
-    hn::StoreU(y0a, df, o0 + i); hn::StoreU(y0b, df, o0 + i + N);
-    hn::StoreU(y1a, df, o1 + i); hn::StoreU(y1b, df, o1 + i + N);
-    hn::StoreU(y2a, df, o2 + i); hn::StoreU(y2b, df, o2 + i + N);
-    hn::StoreU(y3a, df, o3 + i); hn::StoreU(y3b, df, o3 + i + N);
-  }
 #endif
-  for (; i + N <= hd; i += N) {
-    auto y0 = hn::Zero(df), y1 = hn::Zero(df), y2 = hn::Zero(df), y3 = hn::Zero(df);
-    for (int t = 0; t < seq_len; ++t) {
-      const auto vv = hn::ConvertTo(
-          df, hn::PromoteTo(di32, hn::LoadU(di8, v_base + static_cast<size_t>(t) * hd + i)));
-      y0 = hn::MulAdd(hn::Set(df, a0[t]), vv, y0);
-      y1 = hn::MulAdd(hn::Set(df, a1[t]), vv, y1);
-      y2 = hn::MulAdd(hn::Set(df, a2[t]), vv, y2);
-      y3 = hn::MulAdd(hn::Set(df, a3[t]), vv, y3);
+    for (; i + N <= hd; i += N) {
+      auto y0 = first_tile ? hn::Zero(df) : hn::LoadU(df, o0 + i);
+      auto y1 = first_tile ? hn::Zero(df) : hn::LoadU(df, o1 + i);
+      auto y2 = first_tile ? hn::Zero(df) : hn::LoadU(df, o2 + i);
+      auto y3 = first_tile ? hn::Zero(df) : hn::LoadU(df, o3 + i);
+      const int8_t* vp = v_tile + i;
+      for (int t = t0; t < t1; ++t, vp += hd) {
+        const auto vv = hn::ConvertTo(df, hn::PromoteTo(di32, hn::LoadU(di8, vp)));
+        y0 = hn::MulAdd(hn::Set(df, a0[t]), vv, y0);
+        y1 = hn::MulAdd(hn::Set(df, a1[t]), vv, y1);
+        y2 = hn::MulAdd(hn::Set(df, a2[t]), vv, y2);
+        y3 = hn::MulAdd(hn::Set(df, a3[t]), vv, y3);
+      }
+      hn::StoreU(y0, df, o0 + i);
+      hn::StoreU(y1, df, o1 + i);
+      hn::StoreU(y2, df, o2 + i);
+      hn::StoreU(y3, df, o3 + i);
     }
-    hn::StoreU(y0, df, o0 + i);
-    hn::StoreU(y1, df, o1 + i);
-    hn::StoreU(y2, df, o2 + i);
-    hn::StoreU(y3, df, o3 + i);
+    for (; i < hd; ++i) {
+      float r0 = first_tile ? 0.0f : o0[i];
+      float r1 = first_tile ? 0.0f : o1[i];
+      float r2 = first_tile ? 0.0f : o2[i];
+      float r3 = first_tile ? 0.0f : o3[i];
+      const int8_t* vp = v_tile + i;
+      for (int t = t0; t < t1; ++t, vp += hd) {
+        const float vf = static_cast<float>(*vp);
+        r0 += a0[t] * vf; r1 += a1[t] * vf; r2 += a2[t] * vf; r3 += a3[t] * vf;
+      }
+      o0[i] = r0; o1[i] = r1; o2[i] = r2; o3[i] = r3;
+    }
   }
-  for (; i < hd; ++i) {
-    float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
-    for (int t = 0; t < seq_len; ++t) {
-      const float vf = static_cast<float>(v_base[static_cast<size_t>(t) * hd + i]);
-      r0 += a0[t] * vf; r1 += a1[t] * vf; r2 += a2[t] * vf; r3 += a3[t] * vf;
+  if constexpr (kNormalize) {
+    ScaleVecInPlace(o0, hd, (l0 > 0.0f) ? (1.0f / l0) : 0.0f);
+    ScaleVecInPlace(o1, hd, (l1 > 0.0f) ? (1.0f / l1) : 0.0f);
+    ScaleVecInPlace(o2, hd, (l2 > 0.0f) ? (1.0f / l2) : 0.0f);
+    ScaleVecInPlace(o3, hd, (l3 > 0.0f) ? (1.0f / l3) : 0.0f);
+  }
+}
+
+void AttentionGqa4Q8Impl(const float* q4, const int8_t* k_base, const float* k_scales,
+                         const int8_t* v_base, const float* v_scales,
+                         int seq_len, int head_dim, float scale, float* att_buf4, float* out4) {
+  AttentionGqa4Q8Core<true>(q4, k_base, k_scales, v_base, v_scales,
+                            seq_len, head_dim, scale, att_buf4, out4, nullptr, nullptr);
+}
+
+void AttentionGqa4Q8PartialImpl(const float* q4, const int8_t* k_base, const float* k_scales,
+                                const int8_t* v_base, const float* v_scales,
+                                int chunk_len, int head_dim, float scale, float* att_buf4,
+                                float* out4, float* max4, float* sum4) {
+  AttentionGqa4Q8Core<false>(q4, k_base, k_scales, v_base, v_scales,
+                             chunk_len, head_dim, scale, att_buf4, out4, max4, sum4);
+}
+
+void AttentionGqa4MergeSplitsImpl(const float* partials, size_t slot_floats,
+                                  int num_splits, int head_dim, float* out4) {
+  const size_t hd = static_cast<size_t>(head_dim);
+  const size_t out_floats = 4 * hd;
+  if (num_splits <= 0) {
+    std::memset(out4, 0, out_floats * sizeof(float));
+    return;
+  }
+
+  const hn::ScalableTag<float> df;
+  const size_t N = hn::Lanes(df);
+  float w[64];
+  const int splits = std::min(num_splits, 64);
+
+  for (int h = 0; h < 4; ++h) {
+    float max_m = -std::numeric_limits<float>::infinity();
+    for (int s = 0; s < splits; ++s) {
+      const float* slot = partials + static_cast<size_t>(s) * slot_floats;
+      if (slot[out_floats + 4 + h] > 0.0f && slot[out_floats + h] > max_m) {
+        max_m = slot[out_floats + h];
+      }
     }
-    o0[i] = r0; o1[i] = r1; o2[i] = r2; o3[i] = r3;
+    float total_l = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+      const float* slot = partials + static_cast<size_t>(s) * slot_floats;
+      const float ls = slot[out_floats + 4 + h];
+      const float alpha = (ls > 0.0f) ? std::exp(slot[out_floats + h] - max_m) : 0.0f;
+      w[s] = alpha;
+      total_l += alpha * ls;
+    }
+    const float inv_l = (total_l > 0.0f) ? (1.0f / total_l) : 0.0f;
+    for (int s = 0; s < splits; ++s) w[s] *= inv_l;
+
+    float* dst = out4 + h * hd;
+    size_t i = 0;
+    for (; i + N <= hd; i += N) {
+      auto acc = hn::Mul(hn::Set(df, w[0]), hn::LoadU(df, partials + h * hd + i));
+      for (int s = 1; s < splits; ++s) {
+        const float* src = partials + static_cast<size_t>(s) * slot_floats + h * hd + i;
+        acc = hn::MulAdd(hn::Set(df, w[s]), hn::LoadU(df, src), acc);
+      }
+      hn::StoreU(acc, df, dst + i);
+    }
+    for (; i < hd; ++i) {
+      float acc = w[0] * partials[h * hd + i];
+      for (int s = 1; s < splits; ++s) {
+        acc += w[s] * partials[static_cast<size_t>(s) * slot_floats + h * hd + i];
+      }
+      dst[i] = acc;
+    }
   }
 }
 
@@ -629,6 +786,7 @@ HWY_EXPORT(RmsNormImpl);
 HWY_EXPORT(ArgMaxImpl);
 HWY_EXPORT(SwiGLUImpl);
 HWY_EXPORT(SwiGLUQ2Impl);
+HWY_EXPORT(SwiGLUQ8KImpl);
 HWY_EXPORT(SwiGLUVectorLanesImpl);
 HWY_EXPORT(VecAddImpl);
 HWY_EXPORT(DotF32Impl);
@@ -637,6 +795,8 @@ HWY_EXPORT(ApplyRopeNeoxPrecomputedImpl);
 HWY_EXPORT(QuantizeF32ToQ8Impl);
 HWY_EXPORT(AttentionHeadQ8Impl);
 HWY_EXPORT(AttentionGqa4Q8Impl);
+HWY_EXPORT(AttentionGqa4Q8PartialImpl);
+HWY_EXPORT(AttentionGqa4MergeSplitsImpl);
 
 const char* ActiveSimdTargetName() {
   return HWY_DYNAMIC_DISPATCH(TargetNameImpl)();
@@ -674,6 +834,10 @@ void SwiGLUQ2(float* gate, const float* up, ActQ2_0C* dst) {
   HWY_DYNAMIC_DISPATCH(SwiGLUQ2Impl)(gate, up, dst);
 }
 
+void SwiGLUQ8K(float* gate, const float* up, BlockQ8K* dst) {
+  HWY_DYNAMIC_DISPATCH(SwiGLUQ8KImpl)(gate, up, dst);
+}
+
 int SwiGLUVectorLanes() {
   return HWY_DYNAMIC_DISPATCH(SwiGLUVectorLanesImpl)();
 }
@@ -706,6 +870,21 @@ void AttentionGqa4Q8(const float* q4, const int8_t* k_base, const float* k_scale
                      int seq_len, int head_dim, float scale, float* att_buf4, float* out4) {
   HWY_DYNAMIC_DISPATCH(AttentionGqa4Q8Impl)(q4, k_base, k_scales, v_base, v_scales,
                                             seq_len, head_dim, scale, att_buf4, out4);
+}
+
+void AttentionGqa4Q8Partial(const float* q4, const int8_t* k_base, const float* k_scales,
+                            const int8_t* v_base, const float* v_scales,
+                            int chunk_len, int head_dim, float scale, float* att_buf4,
+                            float* out4, float* max4, float* sum4) {
+  HWY_DYNAMIC_DISPATCH(AttentionGqa4Q8PartialImpl)(q4, k_base, k_scales, v_base, v_scales,
+                                                   chunk_len, head_dim, scale, att_buf4,
+                                                   out4, max4, sum4);
+}
+
+void AttentionGqa4MergeSplits(const float* partials, size_t slot_floats,
+                              int num_splits, int head_dim, float* out4) {
+  HWY_DYNAMIC_DISPATCH(AttentionGqa4MergeSplitsImpl)(partials, slot_floats, num_splits,
+                                                     head_dim, out4);
 }
 
 }  // namespace kernels

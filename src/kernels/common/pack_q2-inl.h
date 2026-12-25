@@ -24,8 +24,32 @@ HWY_INLINE void PackQ2Activation(const float* xb, float amax, ActQ2_0C& dst) {
 
   // Deinterleave into 4 x 64-byte groups matching Q2_0C packed byte bit lanes,
   // and precompute sum(qs) once for the whole matmul.
+  size_t j = 0;
   int32_t sum = 0;
-  for (int j = 0; j < kActQ2_0CBlock / 4; ++j) {
+#if HWY_TARGET != HWY_SCALAR
+  const hn::CappedTag<int8_t, kActQ2_0CBlock / 4> d8;
+  const hn::Repartition<uint8_t, decltype(d8)> du8;
+  const hn::Repartition<int16_t, decltype(d8)> d16;
+  const hn::Repartition<int32_t, decltype(d8)> d32;
+  const size_t N8 = hn::Lanes(d8);
+  const auto ones_u8 = hn::Set(du8, static_cast<uint8_t>(1));
+  const auto ones_i16 = hn::Set(d16, static_cast<int16_t>(1));
+  auto vsum16 = hn::Zero(d16);
+  for (; j + N8 <= kActQ2_0CBlock / 4; j += N8) {
+    hn::Vec<decltype(d8)> v0, v1, v2, v3;
+    hn::LoadInterleaved4(d8, tmp + 4 * j, v0, v1, v2, v3);
+    hn::StoreU(v0, d8, dst.qs0 + j);
+    hn::StoreU(v1, d8, dst.qs1 + j);
+    hn::StoreU(v2, d8, dst.qs2 + j);
+    hn::StoreU(v3, d8, dst.qs3 + j);
+    vsum16 = hn::Add(vsum16, hn::SatWidenMulPairwiseAdd(d16, ones_u8, v0));
+    vsum16 = hn::Add(vsum16, hn::SatWidenMulPairwiseAdd(d16, ones_u8, v1));
+    vsum16 = hn::Add(vsum16, hn::SatWidenMulPairwiseAdd(d16, ones_u8, v2));
+    vsum16 = hn::Add(vsum16, hn::SatWidenMulPairwiseAdd(d16, ones_u8, v3));
+  }
+  sum = hn::ReduceSum(d32, hn::WidenMulPairwiseAdd(d32, vsum16, ones_i16));
+#endif
+  for (; j < kActQ2_0CBlock / 4; ++j) {
     const int8_t a0 = tmp[4 * j + 0];
     const int8_t a1 = tmp[4 * j + 1];
     const int8_t a2 = tmp[4 * j + 2];

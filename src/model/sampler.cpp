@@ -20,19 +20,29 @@ float Sampler::NextFloat01() {
   return static_cast<float>((x * 0x2545F4914F6CDD1DULL) >> 40) * (1.0f / 16777216.0f);
 }
 
-void Sampler::Penalize(float* logits, int vocab_size, const int32_t* vocab_to_row) const {
-  const float pen = opts_.repetition_penalty;
-  if (pen <= 1.0f || history_.empty()) return;
-  int32_t seen[128];
+size_t Sampler::CollectPenalizedRows(int vocab_size, const int32_t* vocab_to_row,
+                                     int32_t* out_rows) const {
+  if (opts_.repetition_penalty <= 1.0f || history_.empty()) return 0;
   const size_t n = std::min<size_t>(128, history_.size());
-  std::copy_n(history_.data() + history_.size() - n, n, seen);
-  std::sort(seen, seen + n);
-  const auto end = std::unique(seen, seen + n);
-  for (auto it = seen; it != end; ++it) {
-    if (*it < 0 || *it >= vocab_size) continue;
-    const int32_t idx = vocab_to_row ? vocab_to_row[*it] : *it;
+  const int32_t* tail = history_.data() + history_.size() - n;
+  size_t count = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const int32_t tok = tail[i];
+    if (tok < 0 || tok >= vocab_size) continue;
+    const int32_t idx = vocab_to_row ? vocab_to_row[tok] : tok;
     if (idx < 0 || idx >= vocab_size) continue;
-    float& value = logits[idx];
+    out_rows[count++] = idx;
+  }
+  std::sort(out_rows, out_rows + count);
+  return static_cast<size_t>(std::unique(out_rows, out_rows + count) - out_rows);
+}
+
+void Sampler::Penalize(float* logits, int vocab_size, const int32_t* vocab_to_row) const {
+  int32_t rows[128];
+  const size_t count = CollectPenalizedRows(vocab_size, vocab_to_row, rows);
+  const float pen = opts_.repetition_penalty;
+  for (size_t i = 0; i < count; ++i) {
+    float& value = logits[rows[i]];
     value = value > 0.0f ? value / pen : value * pen;
   }
 }

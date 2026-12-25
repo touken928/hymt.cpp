@@ -14,6 +14,10 @@ class Sampler {
   Sampler(const std::vector<int32_t>& history, const GenerateOptions& options);
 
   bool IsGreedy() const { return opts_.temperature <= 0.0f || opts_.top_k == 1; }
+  float RepetitionPenalty() const { return opts_.repetition_penalty; }
+  // Collects sorted unique penalized row indices into `out_rows` (capacity >= 128).
+  size_t CollectPenalizedRows(int vocab_size, const int32_t* vocab_to_row,
+                              int32_t* out_rows) const;
   void Penalize(float* logits, int vocab_size, const int32_t* vocab_to_row = nullptr) const;
 
   using Candidates = std::array<int32_t, 128>;

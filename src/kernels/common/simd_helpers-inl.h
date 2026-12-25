@@ -67,27 +67,13 @@ HWY_INLINE hn::Vec<hn::FixedTag<int32_t, 4>> SumBlocksI32x4(D32 d32, V32 v) {
   }
 }
 
-// Branchless 4-lane FP16 -> FP32 conversion (IEEE 754 binary16, exact for normal/subnormal/zero/inf/nan).
+// 4-lane FP16 -> FP32 conversion (hardware vcvtph2ps/fcvtl when available, exact fallback otherwise).
 template <class DF4>
 HWY_INLINE hn::Vec<DF4> Fp16x4ToFp32(DF4 df4, uint16_t h0, uint16_t h1, uint16_t h2, uint16_t h3) {
-  const hn::Rebind<uint32_t, DF4> du32;
-  HWY_ALIGN uint32_t raw[4] = {h0, h1, h2, h3};
-  const auto vh = hn::Load(du32, raw);
-  const auto sign = hn::ShiftLeft<16>(hn::And(vh, hn::Set(du32, 0x8000u)));
-  const auto exp_mant = hn::And(vh, hn::Set(du32, 0x7FFFu));
-  const auto exp = hn::ShiftRight<10>(exp_mant);
-  const auto is_exp0 = hn::Eq(exp, hn::Zero(du32));
-  const auto is_inf_nan = hn::Eq(exp, hn::Set(du32, 31u));
-
-  const auto normal_bits = hn::Or(sign, hn::Add(hn::ShiftLeft<13>(exp_mant), hn::Set(du32, 112u << 23)));
-  const auto inf_bits = hn::Or(normal_bits, hn::Set(du32, 0x7F800000u));
-  const auto norm_val = hn::BitCast(df4, hn::IfThenElse(is_inf_nan, inf_bits, normal_bits));
-
-  const auto bias14 = hn::Or(sign, hn::Set(du32, 113u << 23));
-  const auto sub_val =
-      hn::Sub(hn::BitCast(df4, hn::Or(bias14, hn::ShiftLeft<13>(exp_mant))), hn::BitCast(df4, bias14));
-
-  return hn::IfThenElse(hn::RebindMask(df4, is_exp0), sub_val, norm_val);
+  const hn::Rebind<hwy::float16_t, DF4> df16;
+  const hn::Rebind<uint16_t, DF4> du16;
+  const uint16_t bits[4] = {h0, h1, h2, h3};
+  return hn::PromoteTo(df4, hn::BitCast(df16, hn::LoadU(du16, bits)));
 }
 
 // 4-way horizontal sum of 4 x int16[N16] accumulators (N16 >= 16, |lane| <= 8191) -> int32[4].
@@ -112,10 +98,17 @@ HWY_INLINE hn::Vec<hn::FixedTag<int32_t, 4>> Hsum4I16ToI32x4(D16 d16, V16 a0, V1
 template <class D32, class V32>
 HWY_INLINE hn::Vec<hn::FixedTag<int32_t, 4>> Hsum4I32ToI32x4(D32 d32, V32 v0, V32 v1, V32 v2, V32 v3) {
   const hn::FixedTag<int32_t, 4> di4;
-  if constexpr (hn::MaxLanes(d32) == 4) {
+  if constexpr (!HWY_HAVE_SCALABLE && hn::MaxLanes(d32) == 4) {
     return Hsum4I32x4(d32, v0, v1, v2, v3);
-  } else if constexpr (hn::MaxLanes(d32) == 8) {
+  } else if constexpr (!HWY_HAVE_SCALABLE && hn::MaxLanes(d32) == 8) {
     return Hsum4I32x8(d32, v0, v1, v2, v3);
+  } else if constexpr (!HWY_HAVE_SCALABLE && hn::MaxLanes(d32) == 16) {
+    const hn::Half<D32> dh;
+    return Hsum4I32x8(dh,
+                      hn::Add(hn::LowerHalf(dh, v0), hn::UpperHalf(dh, v0)),
+                      hn::Add(hn::LowerHalf(dh, v1), hn::UpperHalf(dh, v1)),
+                      hn::Add(hn::LowerHalf(dh, v2), hn::UpperHalf(dh, v2)),
+                      hn::Add(hn::LowerHalf(dh, v3), hn::UpperHalf(dh, v3)));
   } else {
     HWY_ALIGN int32_t tmp[4] = {
         hn::ReduceSum(d32, v0),

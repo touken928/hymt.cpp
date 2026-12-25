@@ -20,19 +20,30 @@ void ApplyRopeNeoxPrecomputed(float* vec, const float* cos_tbl, const float* sin
 void SwiGLU(float* out, const float* gate, const float* up, int n);
 // Overwrites one 256-element gate block with SwiGLU and packs it for Down.
 void SwiGLUQ2(float* gate, const float* up, ActQ2_0C* dst);
+void SwiGLUQ8K(float* gate, const float* up, BlockQ8K* dst);
 int SwiGLUVectorLanes();
 void VecAdd(float* dst, const float* src, int n);
 float DotF32(const float* a, const float* b, int n);
 float DotF32F16(const float* a, const uint16_t* b, int n);
 float QuantizeF32ToQ8(int8_t* dst, const float* src, int n);
 
-// Single-dispatch fused Q8_0 attention kernels (INT8 Q*K^T dot product + register-blocked P*V)
+// Single-dispatch fused Q8_0 attention kernels (INT8 Q*K^T dot product + L1-tiled P*V)
 void AttentionHeadQ8(const float* q, const int8_t* k_base, const float* k_scales,
                      const int8_t* v_base, const float* v_scales,
                      int seq_len, int head_dim, float scale, float* att_buf, float* out);
 void AttentionGqa4Q8(const float* q4, const int8_t* k_base, const float* k_scales,
                      const int8_t* v_base, const float* v_scales,
                      int seq_len, int head_dim, float scale, float* att_buf4, float* out4);
+// Partial-range GQA4 Q8_0 attention for Split-K (FlashDecoding): writes unnormalized
+// weighted V sums to `out4`, per-head max logits to `max4`, and exp sums to `sum4`.
+void AttentionGqa4Q8Partial(const float* q4, const int8_t* k_base, const float* k_scales,
+                            const int8_t* v_base, const float* v_scales,
+                            int chunk_len, int head_dim, float scale, float* att_buf4,
+                            float* out4, float* max4, float* sum4);
+// Merges `num_splits` partial GQA4 results (each slot has stride `slot_floats`:
+// [0..4*head_dim-1] out4, [+0..+3] max4, [+4..+7] sum4) into normalized `out4`.
+void AttentionGqa4MergeSplits(const float* partials, size_t slot_floats,
+                              int num_splits, int head_dim, float* out4);
 
 // Online activation quantization & row dequantization
 void QuantizeInputFor(GgmlType weight_type, const float* x, int cols, void* q_scratch);
