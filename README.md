@@ -33,7 +33,7 @@ hymt.cpp/
 │   ├── hymt.h              # Public C99 binary ABI (sole exported boundary)
 │   └── hymt.hpp            # Header-only C++17 RAII wrapper over hymt.h
 ├── src/
-│   ├── c_api.cpp           # C99 ABI exports
+│   ├── hymt.cpp            # Public C99 ABI implementation
 │   ├── engine/             # Model loading, batch scheduling, KV pool and filters
 │   ├── gguf/               # Memory mapping and tensor views
 │   ├── tokenizer/          # BPE and chat templates

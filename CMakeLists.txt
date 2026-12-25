@@ -103,7 +103,7 @@ if(HYMT_BUILD_SHARED)
   set(HYMT_LIB_TYPE SHARED)
 endif()
 
-add_library(hymt ${HYMT_LIB_TYPE} src/c_api.cpp)
+add_library(hymt ${HYMT_LIB_TYPE} src/hymt.cpp)
 add_library(hymt::hymt ALIAS hymt)
 target_include_directories(hymt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(hymt PRIVATE hymt_internal hymt_options)
