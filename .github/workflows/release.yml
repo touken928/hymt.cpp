@@ -195,6 +195,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          submodules: true
 
       - name: Download built binaries
         uses: actions/download-artifact@v4
@@ -229,8 +231,10 @@ jobs:
             # Release archive (CLI, Server, C/C++ headers, shared lib)
             stage="stage-rel/hymt-${tag}-${os}-${arch}"
             rm -rf "$stage"
-            mkdir -p "$stage/lib" "$stage/include"
-            cp "${src_dir}/hymt_cli${ext}" "${src_dir}/hymt_server${ext}" LICENSE README.md apps/server/*.LICENSE "$stage/"
+            mkdir -p "$stage/lib" "$stage/include" "$stage/licenses"
+            cp "${src_dir}/hymt_cli${ext}" "${src_dir}/hymt_server${ext}" LICENSE README.md "$stage/"
+            cp apps/server/*.LICENSE "$stage/licenses/"
+            cp third_party/highway/LICENSE "$stage/licenses/highway.LICENSE"
             cp "${src_dir}/${lib_name}" "$stage/lib/"
             if [ "$os" = "windows" ]; then
               cp "${src_dir}/hymt.lib" "$stage/lib/"
