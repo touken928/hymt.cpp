@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -35,10 +36,13 @@ class Scheduler {
   void CompleteSlot(size_t idx, Completion reason);
 
   // Only the worker accesses batch state after startup.
+  using Clock = std::chrono::steady_clock;
   struct ActiveSlot {
     Request* req;
     std::unique_ptr<KvCache> kv;
     int logit_slot = -1;
+    Clock::time_point t_prefill_start{};
+    Clock::time_point t_decode_start{};
   };
   const ModelWeights& weights_;
   const BpeTokenizer& tokenizer_;

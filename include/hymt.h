@@ -152,12 +152,14 @@ HYMT_API hymt_status_t* HYMT_CALL hymt_generate(
 /* Results outlive the engine. Text is borrowed until release, always
  * non-NULL and NUL-terminated (empty text returns "" and zero length);
  * pass out_len to preserve any embedded NUL bytes. NULL results return "",
- * 0 tokens and HYMT_FINISH_UNKNOWN. Prompt tokens include template markers.
- * Generated tokens exclude the stop token. */
+ * 0 tokens, 0.0 ms and HYMT_FINISH_UNKNOWN. Prompt tokens include template
+ * markers. Generated tokens exclude the stop token. */
 HYMT_API void HYMT_CALL hymt_result_release(hymt_result_t* result);
 HYMT_API const char* HYMT_CALL hymt_result_text(const hymt_result_t* result, size_t* out_len);
 HYMT_API int32_t HYMT_CALL hymt_result_prompt_tokens(const hymt_result_t* result);
 HYMT_API int32_t HYMT_CALL hymt_result_generated_tokens(const hymt_result_t* result);
+HYMT_API double HYMT_CALL hymt_result_prefill_ms(const hymt_result_t* result);
+HYMT_API double HYMT_CALL hymt_result_decode_ms(const hymt_result_t* result);
 HYMT_API hymt_finish_reason_t HYMT_CALL hymt_result_finish_reason(const hymt_result_t* result);
 
 #ifdef __cplusplus

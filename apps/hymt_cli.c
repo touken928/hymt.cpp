@@ -1,7 +1,3 @@
-#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L
-#endif
-
 #include "hymt.h"
 
 #include <errno.h>
@@ -14,19 +10,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
-#else
-#include <time.h>
 #endif
-
-static double monotonic_ms(void) {
-#ifdef _WIN32
-  return (double)GetTickCount64();
-#else
-  struct timespec now;
-  clock_gettime(CLOCK_MONOTONIC, &now);
-  return now.tv_sec * 1000.0 + now.tv_nsec / 1e6;
-#endif
-}
 
 static const char usage[] =
     "Usage: hymt_cli -m MODEL -t TEXT [-l LANGUAGE] [options]\n"
@@ -118,7 +102,6 @@ static int run(int argc, char** argv) {
   status = hymt_engine_load(model, engine_opts, &engine);
   if (status) goto done;
   hymt_run_options_set_stream(run_opts, write_chunk, NULL);
-  const double start = monotonic_ms();
   status = hymt_translate(engine, text, strlen(text), lang, strlen(lang), gen_opts, run_opts,
                           &result);
   if (status) goto done;
@@ -126,9 +109,17 @@ static int run(int argc, char** argv) {
     fputs("Failed to write translation\n", stderr);
     goto done;
   }
-  fprintf(stderr, "[hymt] simd=%s | input=%d tokens | output=%d tokens | total=%.1f ms\n",
-          hymt_runtime_backend(), hymt_result_prompt_tokens(result), hymt_result_generated_tokens(result),
-          monotonic_ms() - start);
+  const int32_t prompt_tokens = hymt_result_prompt_tokens(result);
+  const int32_t gen_tokens = hymt_result_generated_tokens(result);
+  const double prefill_ms = hymt_result_prefill_ms(result);
+  const double decode_ms = hymt_result_decode_ms(result);
+  const double prefill_tps = prefill_ms > 0.0 ? prompt_tokens * 1000.0 / prefill_ms : 0.0;
+  const double decode_tps = decode_ms > 0.0 ? gen_tokens * 1000.0 / decode_ms : 0.0;
+  fprintf(stderr,
+          "[hymt] simd=%s | prefill: %d tok in %.1f ms (%.1f tok/s) | "
+          "decode: %d tok in %.1f ms (%.1f tok/s)\n",
+          hymt_runtime_backend(), prompt_tokens, prefill_ms, prefill_tps, gen_tokens, decode_ms,
+          decode_tps);
   rc = EXIT_SUCCESS;
 
 done:

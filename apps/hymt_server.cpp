@@ -540,9 +540,20 @@ std::string FormatUsageJson(const hymt_result_t* output) {
 
 using Clock = std::chrono::steady_clock;
 
-std::string FormatTimingsJson(Clock::time_point start) {
+std::string FormatTimingsJson(const hymt_result_t* output, Clock::time_point start) {
+  const double prefill_ms = hymt_result_prefill_ms(output);
+  const double decode_ms = hymt_result_decode_ms(output);
+  const double prefill_tps =
+      prefill_ms > 0.0 ? hymt_result_prompt_tokens(output) * 1000.0 / prefill_ms : 0.0;
+  const double decode_tps =
+      decode_ms > 0.0 ? hymt_result_generated_tokens(output) * 1000.0 / decode_ms : 0.0;
   const std::chrono::duration<double, std::milli> elapsed = Clock::now() - start;
-  return "{\"total_ms\":" + std::to_string(elapsed.count()) + "}";
+  char buf[256];
+  std::snprintf(buf, sizeof(buf),
+                "{\"prefill_ms\":%.2f,\"decode_ms\":%.2f,"
+                "\"prefill_tok_per_sec\":%.2f,\"decode_tok_per_sec\":%.2f,\"total_ms\":%.2f}",
+                prefill_ms, decode_ms, prefill_tps, decode_tps, elapsed.count());
+  return std::string(buf);
 }
 
 // Format OpenAI messages[] array using exact Hy-MT chat_template
@@ -666,7 +677,8 @@ void HandleInference(SocketFd fd, ServerContext& ctx, const hymt_json::Value& re
   }
   body += ",\"finish_reason\":" + Quote(reason == HYMT_FINISH_LENGTH ? "length" : "stop");
   if (chat) body += "}]";
-  body += ",\"usage\":" + FormatUsageJson(result) + ",\"timings\":" + FormatTimingsJson(start) + "}";
+  body += ",\"usage\":" + FormatUsageJson(result) +
+          ",\"timings\":" + FormatTimingsJson(result, start) + "}";
   if (!stream) return SendJsonResponse(fd, 200, "OK", body);
   if (SendSseData(fd, body)) SendSseData(fd, "[DONE]");
 }
@@ -690,7 +702,8 @@ void HandleClient(SocketFd fd, ServerContext& ctx) {
   }
 
   if (req.method == "GET" && req.path == "/health") {
-    std::string body = "{\"status\":\"ok\",\"model\":" + hymt_json::Quote(ctx.model_id) + "}";
+    std::string body = "{\"status\":\"ok\",\"model\":" + hymt_json::Quote(ctx.model_id) +
+                       ",\"simd\":" + hymt_json::Quote(hymt_runtime_backend()) + "}";
     SendJsonResponse(fd, 200, "OK", body);
     return;
   }

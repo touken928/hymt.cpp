@@ -304,7 +304,7 @@ footer{
       const r = await fetch('/health');
       const d = await r.json();
       statusDot.className = 'dot ok';
-      modelInfo.textContent = d.model || 'hy-mt';
+      modelInfo.textContent = (d.model || 'hy-mt') + (d.simd ? ' · ' + d.simd : '');
     } catch {
       statusDot.className = 'dot err';
       modelInfo.textContent = 'Offline';
@@ -370,9 +370,12 @@ footer{
         }
       }
       const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
-      if (finalInfo && finalInfo.usage) {
-        const u = finalInfo.usage;
-        stats.textContent = `In ${u.prompt_tokens} tok · Out ${u.completion_tokens} tok · ${elapsed}s`;
+      if (finalInfo && finalInfo.timings && finalInfo.usage) {
+        const u = finalInfo.usage, tm = finalInfo.timings;
+        stats.textContent =
+          `In ${u.prompt_tokens} tok · Out ${u.completion_tokens} tok · ` +
+          `Prefill ${tm.prefill_ms.toFixed(1)}ms (${tm.prefill_tok_per_sec.toFixed(1)} tok/s) · ` +
+          `Decode ${tm.decode_ms.toFixed(1)}ms (${tm.decode_tok_per_sec.toFixed(1)} tok/s) · ${elapsed}s`;
         if (finalInfo.finish_reason === 'length') {
           stats.className = 'stats error';
           stats.textContent = 'Length limit reached. Translation may be incomplete. ' + stats.textContent;

@@ -263,6 +263,14 @@ int32_t HYMT_CALL hymt_result_generated_tokens(const hymt_result_t* result) {
   return result ? result->output.generated_tokens : 0;
 }
 
+double HYMT_CALL hymt_result_prefill_ms(const hymt_result_t* result) {
+  return result ? result->output.prefill_ms : 0.0;
+}
+
+double HYMT_CALL hymt_result_decode_ms(const hymt_result_t* result) {
+  return result ? result->output.decode_ms : 0.0;
+}
+
 hymt_finish_reason_t HYMT_CALL hymt_result_finish_reason(const hymt_result_t* result) {
   return result ? result->finish_reason : HYMT_FINISH_UNKNOWN;
 }

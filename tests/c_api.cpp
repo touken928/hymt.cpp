@@ -71,6 +71,8 @@ TEST_CASE("C ABI scalar types, status and NULL handling") {
   CHECK(std::strcmp(hymt_result_text(nullptr, nullptr), "") == 0);
   CHECK(hymt_result_prompt_tokens(nullptr) == 0);
   CHECK(hymt_result_generated_tokens(nullptr) == 0);
+  CHECK(hymt_result_prefill_ms(nullptr) == 0.0);
+  CHECK(hymt_result_decode_ms(nullptr) == 0.0);
   CHECK(hymt_result_finish_reason(nullptr) == HYMT_FINISH_UNKNOWN);
 }
 
@@ -133,6 +135,8 @@ TEST_CASE("C ABI result ownership, byte spans and cancellation with live model")
   REQUIRE(hymt_generate(engine, text, sizeof(text) - 1, gen, nullptr, &full) == nullptr);
   CHECK(hymt_result_prompt_tokens(full) > hymt_result_prompt_tokens(prefix));
   CHECK(hymt_result_generated_tokens(full) == 0);
+  CHECK(hymt_result_prefill_ms(full) == 0.0);
+  CHECK(hymt_result_decode_ms(full) == 0.0);
   CHECK(hymt_result_finish_reason(full) == HYMT_FINISH_LENGTH);
   hymt_result_release(prefix);
   hymt_result_release(full);
@@ -179,7 +183,11 @@ TEST_CASE("C ABI result ownership, byte spans and cancellation with live model")
     CHECK(data[len] == '\0');
     CHECK(chunks == std::string(data, len));
     // A raw prompt can produce a stop token immediately.
-    if (translate) CHECK_FALSE(chunks.empty());
+    if (translate) {
+      CHECK_FALSE(chunks.empty());
+      CHECK(hymt_result_prefill_ms(out) > 0.0);
+      CHECK(hymt_result_decode_ms(out) >= 0.0);
+    }
     if (hymt_result_generated_tokens(out) == 0) {
       CHECK(hymt_result_finish_reason(out) == HYMT_FINISH_STOP);
       CHECK(std::strcmp(data, "") == 0);
@@ -211,6 +219,8 @@ TEST_CASE("C ABI result ownership, byte spans and cancellation with live model")
   CHECK(hymt_result_finish_reason(out) == HYMT_FINISH_CANCELLED);
   CHECK(std::strcmp(hymt_result_text(out, &len), "") == 0);
   CHECK(len == 0);
+  CHECK(hymt_result_prefill_ms(out) == 0.0);
+  CHECK(hymt_result_decode_ms(out) == 0.0);
   hymt_result_release(out);
   REQUIRE(hymt_generate(engine, "Hello", 5, gen, run, &out) == nullptr);
   REQUIRE(out != nullptr);

@@ -95,9 +95,14 @@ Completion Scheduler::Run(Request& request, const StreamCallback& callback, Gene
 void Scheduler::CompleteSlot(size_t idx, Completion reason) {
   auto& slot = active_[idx];
   Request* req = slot.req;
+  const auto now = Clock::now();
+  const auto split = req->InPrefill() ? now : slot.t_decode_start;
+  using Milliseconds = std::chrono::duration<double, std::milli>;
+  const double prefill_ms = Milliseconds(split - slot.t_prefill_start).count();
+  const double decode_ms = Milliseconds(now - split).count();
   kv_pool_.Release(std::move(slot.kv), req->History(), req->prompt_len);
   active_.erase(active_.begin() + static_cast<ptrdiff_t>(idx));
-  req->Finish(reason);  // Last access to the caller-owned request.
+  req->Finish(reason, prefill_ms, decode_ms);  // Last access to the caller-owned request.
 }
 
 // Returns false when the engine is shutting down and all queued work is drained.
@@ -118,6 +123,7 @@ bool Scheduler::WaitAndAdmit() {
     slot.req = pending_.front();
     pending_.pop_front();
     slot.kv = kv_pool_.Acquire(slot.req->History());
+    slot.t_prefill_start = Clock::now();
   }
   return true;
 }
@@ -174,6 +180,7 @@ void Scheduler::ProcessOutputs(const Sampler::Candidates* candidates) {
     }
 
     auto& req = *slot.req;
+    if (req.InPrefill()) slot.t_decode_start = Clock::now();
 
     float* logits =
         sp_.logits.get() + static_cast<size_t>(slot.logit_slot) * static_cast<size_t>(vocab_size);

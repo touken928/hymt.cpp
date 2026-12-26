@@ -37,7 +37,7 @@ class Request {
 
   // A token can count toward the budget even when it has no visible bytes.
   std::optional<Completion> Append(int32_t token, std::string_view bytes);
-  void Finish(Completion reason);
+  void Finish(Completion reason, double prefill_ms = 0.0, double decode_ms = 0.0);
   Completion Wait(const StreamCallback& callback, Generation& output);
 
  private:
@@ -46,6 +46,8 @@ class Request {
   std::mutex mu_;
   std::condition_variable cv_;
   std::deque<std::string_view> pieces_;
+  double prefill_ms_ = 0.0;
+  double decode_ms_ = 0.0;
   std::optional<Completion> reason_;
 };
 
