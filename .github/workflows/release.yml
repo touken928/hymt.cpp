@@ -109,8 +109,7 @@ jobs:
             mkdir -p "stage-bin/${arch}"
             cp "$bdir/hymt_cli$ext" "$bdir/hymt_server$ext" "$lib_path" "stage-bin/${arch}/"
             if [ "$os" = "windows" ]; then
-              dlltool_arch=$([ "$arch" = "amd64" ] && echo "i386:x86-64" || echo "arm64")
-              zig dlltool -m "$dlltool_arch" -D hymt.dll -d "$sdir/hymt.def" -l "stage-bin/${arch}/hymt.lib"
+              cp "$sdir/hymt.lib" "stage-bin/${arch}/"
             fi
           done
 
