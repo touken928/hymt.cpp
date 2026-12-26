@@ -212,6 +212,8 @@ TEST_CASE("C ABI result ownership, byte spans and cancellation with live model")
     REQUIRE(hymt_translate(engine, "Hello world!", 12, "Chinese", 7, gen, run, &out) == nullptr);
     CHECK(hymt_result_prefill_tokens(out) > 0);
     CHECK(hymt_result_prefill_tokens(out) <= hymt_result_prompt_tokens(out));
+    // An identical prompt reuses all but the four-token suffix for logits.
+    if (limit == 2) CHECK(hymt_result_prefill_tokens(out) == 4);
     CHECK(hymt_result_decode_steps(out) == limit - 1);
     if (limit == 1) CHECK(hymt_result_decode_ms(out) == 0.0);
     else CHECK(hymt_result_decode_ms(out) > 0.0);
