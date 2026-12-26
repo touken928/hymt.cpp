@@ -250,7 +250,7 @@ void Routes(httplib::Server& server, ServerContext& ctx) {
                 {"model", ctx.model_id},
                 {"version", hymt_version()},
                 {"max_context", hymt_engine_max_context(ctx.engine)},
-                {"simd", hymt_runtime_backend()}});
+                {"simd", hymt_simd_target()}});
   });
   server.Get("/v1/models", [&](const Request&, Response& res) {
     json model = {{"id", ctx.model_id}, {"object", "model"}, {"owned_by", "tencent-hunyuan"}};
@@ -373,7 +373,7 @@ int main(int argc, char** argv) {
 #endif
   std::signal(SIGINT, [](int) { stopping = true; });
   std::signal(SIGTERM, [](int) { stopping = true; });
-  std::cerr << "[hymt_server] Loaded " << ctx.model_id << " | simd=" << hymt_runtime_backend()
+  std::cerr << "[hymt_server] Loaded " << ctx.model_id << " | simd=" << hymt_simd_target()
             << "\n[hymt_server] Web UI: http://" << host << ":" << port << "/\n";
   std::thread shutdown([&] {
     while (!stopping) std::this_thread::sleep_for(std::chrono::milliseconds(50));

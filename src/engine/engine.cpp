@@ -35,8 +35,10 @@ LoadError EngineImpl::Load(const std::string& path, EngineConfig config, std::st
   model->buckets = ClassifyVocabBuckets(model->tokenizer, dims.vocab_size);
   const int context = config.max_context ? config.max_context : EngineConfig{}.max_context;
   max_context_ = std::clamp(context, 2, std::max(2, dims.max_position_embeddings));
-  scheduler_ = std::make_unique<Scheduler>(model->weights, model->tokenizer, model->buckets,
-                                           max_context_, config.num_threads);
+  auto scheduler = std::make_unique<Scheduler>(model->weights, model->tokenizer, model->buckets,
+                                               max_context_, config.num_threads);
+  if (!scheduler->Start()) return LoadError::OutOfMemory;
+  scheduler_ = std::move(scheduler);
   model_ = std::move(model);
   return LoadError::None;
 }

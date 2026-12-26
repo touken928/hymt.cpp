@@ -25,6 +25,7 @@ class Scheduler {
   Scheduler(const ModelWeights& weights, const BpeTokenizer& tokenizer,
             const std::vector<uint8_t>& buckets, int max_context, int threads);
   ~Scheduler();
+  bool Start();
 
   Completion Run(Request& request, const StreamCallback& callback, Generation& output);
 

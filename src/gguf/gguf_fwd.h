@@ -3,6 +3,6 @@
 namespace hymt {
 
 class GgufFile;
-enum class LoadError { None, Io, CorruptModel, Unsupported };
+enum class LoadError { None, Io, CorruptModel, Unsupported, OutOfMemory };
 
 }  // namespace hymt

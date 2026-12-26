@@ -41,7 +41,7 @@ void CheckType(GgmlType type, int cols, int batch) {
   cfg.vocab_size = rows;
   hwy::ThreadPool pool(1);
   Scratchpad sp;
-  sp.Init(cfg, 16, pool.NumWorkers());
+  REQUIRE(sp.Init(cfg, 16, pool.NumWorkers()));
   LmHead head;
   head.Init(w, pool);
   std::vector<int32_t> history(128);
@@ -86,7 +86,7 @@ TEST_CASE("LM head tie-breaking across worker ranges") {
   cfg.vocab_size = rows;
   hwy::ThreadPool pool(3);
   Scratchpad sp;
-  sp.Init(cfg, 16, pool.NumWorkers());
+  REQUIRE(sp.Init(cfg, 16, pool.NumWorkers()));
   LmHead head;
   head.Init(w, pool);
   std::vector<int32_t> history{0, 0, 1, 4095, 4096, 8193, rows - 1, -1, rows};
@@ -122,7 +122,7 @@ TEST_CASE("LM head vocabulary buckets, extra tokens, and tie-breaking") {
   cfg.vocab_size = rows;
   hwy::ThreadPool pool(2);
   Scratchpad sp;
-  sp.Init(cfg, 16, pool.NumWorkers());
+  REQUIRE(sp.Init(cfg, 16, pool.NumWorkers()));
   LmHead head;
   head.Init(w, pool, &buckets);
 
@@ -194,7 +194,7 @@ TEST_CASE("LM head fused online Top-K matches multi-token projection") {
   cfg.vocab_size = rows;
   hwy::ThreadPool pool(4);
   Scratchpad sp;
-  sp.Init(cfg, 16, pool.NumWorkers());
+  REQUIRE(sp.Init(cfg, 16, pool.NumWorkers()));
   LmHead head;
   head.Init(w, pool);
 

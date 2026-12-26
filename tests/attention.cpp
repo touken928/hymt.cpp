@@ -143,6 +143,25 @@ void CheckAttentionKernelsForTarget(int head_dim, float logit_boost, uint32_t se
 
 }  // namespace
 
+TEST_CASE("Scratchpad allocation failure preserves attention storage") {
+  // Force Highway's float byte-count overflow check without exhausting memory.
+  constexpr size_t slots = SIZE_MAX / (4 * sizeof(float)) + 1;
+  Scratchpad sp;
+  CHECK_FALSE(sp.Init(ModelConfig{}, 1, slots));
+  CHECK(sp.att_capacity == 0);
+  sp.att_slots = 1;
+  REQUIRE(sp.ResizeAtt(2));
+  auto* original = sp.att.get();
+  sp.att_slots = slots;
+  CHECK_FALSE(sp.ResizeAtt(3));
+  CHECK_FALSE(sp.ResizeAtt(1));
+  CHECK(sp.att.get() == original);
+  CHECK(sp.att_capacity == 2);
+  sp.att_slots = 1;
+  REQUIRE(sp.ResizeAtt(4));
+  CHECK(sp.att_capacity == 4);
+}
+
 TEST_CASE("Q8 attention kernels and Split-K merge across SIMD targets") {
   for (auto target : hwy::SupportedAndGeneratedTargets()) {
     hwy::SetSupportedTargetsForTest(target);
@@ -205,7 +224,7 @@ TEST_CASE("ForwardToken Split-K and prefill balance consistency (1T vs 4T)") {
     hwy::ThreadPool pool(worker_threads);
     Scratchpad sp;
     constexpr int max_seq = 320;
-    sp.Init(cfg, max_seq, pool.NumWorkers());
+    REQUIRE(sp.Init(cfg, max_seq, pool.NumWorkers()));
     KvCache kv;
     kv.Init(cfg, max_seq);
     REQUIRE(kv.Reserve(max_seq));

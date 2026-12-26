@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 
 namespace hymt {
 
@@ -37,23 +38,18 @@ struct Scratchpad {
   size_t attn_slot_floats = 0;
   int attn_max_splits = 1;
 
-  void EnsureAttCapacity(int required_len) {
-    if (required_len <= att_capacity) return;
-    att = hwy::AllocateAligned<float>(att_slots * 4 * static_cast<size_t>(required_len));
-    att_capacity = required_len;
+  bool ResizeAtt(int length) {
+    auto next = hwy::AllocateAligned<float>(att_slots * 4 * static_cast<size_t>(length));
+    if (!next) return false;
+    att = std::move(next);
+    att_capacity = length;
+    return true;
   }
 
-  void ShrinkAtt(int target_len) {
-    if (target_len >= att_capacity) return;
-    att.reset();
-    att_capacity = 0;
-    EnsureAttCapacity(target_len);
-  }
-
-  void Init(const ModelConfig& cfg, int initial_seq_len, size_t num_workers = 1) {
+  [[nodiscard]] bool Init(const ModelConfig& cfg, int initial_seq_len, size_t num_workers = 1) {
     constexpr size_t B = static_cast<size_t>(kPrefillBatch);
     att_slots = std::max<size_t>(1, num_workers);
-    att_capacity = 0;
+    if (!ResizeAtt(initial_seq_len)) return false;
     // After the last layer, x can hold zero-padded inputs for the Q2 output projection.
     const size_t padded = (cfg.hidden_size + kQk2_0C - 1) / kQk2_0C * kQk2_0C;
     x = hwy::AllocateAligned<float>(B * padded);
@@ -64,7 +60,6 @@ struct Scratchpad {
     v = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.kv_dim()));
     hb = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.intermediate_size));
     hb2 = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.intermediate_size));
-    EnsureAttCapacity(initial_seq_len);
     logits = hwy::AllocateAligned<float>(kDecodeSlots * static_cast<size_t>(cfg.vocab_size));
     rope_cos = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.head_dim / 2));
     rope_sin = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.head_dim / 2));
@@ -89,6 +84,8 @@ struct Scratchpad {
         1, 32);
     attn_partial = hwy::AllocateAligned<float>(
         static_cast<size_t>(n_kv) * static_cast<size_t>(attn_max_splits) * attn_slot_floats);
+    return x && xb && xb2 && q && k && v && hb && hb2 && logits && rope_cos && rope_sin &&
+           q_buf && attn_partial;
   }
 };
 

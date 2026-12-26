@@ -70,11 +70,16 @@ Scheduler::Scheduler(const ModelWeights& weights, const BpeTokenizer& tokenizer,
       pool_(ResolveWorkerThreads(threads)) {
   head_.Init(weights.output, pool_, &buckets);
   kv_pool_.Init(&weights.config, max_context);
-  sp_.Init(weights.config, kv_pool_.initial_cap(), pool_.NumWorkers());
+}
+
+bool Scheduler::Start() {
+  if (!sp_.Init(weights_.config, kv_pool_.initial_cap(), pool_.NumWorkers())) return false;
   thread_ = std::thread(&Scheduler::WorkerLoop, this);
+  return true;
 }
 
 Scheduler::~Scheduler() {
+  if (!thread_.joinable()) return;
   {
     std::lock_guard lock(mu_);
     stop_ = true;
@@ -113,7 +118,8 @@ bool Scheduler::WaitAndAdmit() {
       pool_.SetWaitMode(hwy::PoolWaitMode::kBlock);
       spinning_ = false;
     }
-    if (kv_pool_.TrimIdle()) sp_.ShrinkAtt(kv_pool_.initial_cap());
+    if (kv_pool_.TrimIdle() && sp_.att_capacity > kv_pool_.initial_cap())
+      sp_.ResizeAtt(kv_pool_.initial_cap());  // Best effort; keep the larger buffer on failure.
     cv_.wait(lk, [&]() { return stop_ || !pending_.empty(); });
     if (stop_ && pending_.empty()) return false;
   }
@@ -131,7 +137,6 @@ bool Scheduler::WaitAndAdmit() {
 void Scheduler::BuildBatch() {
   items_.clear();
   outputs_.clear();
-  int capacity = kv_pool_.initial_cap();
 
   int budget = Scratchpad::kPrefillBatch;
   for (bool prefill : {false, true}) {
@@ -152,11 +157,11 @@ void Scheduler::BuildBatch() {
       const auto& history = slot.req->History();
       const int size = static_cast<int>(history.size());
       const int end = std::min(size, begin + budget);
-      if (!slot.kv->Reserve(end)) {
+      if (!slot.kv->Reserve(end) ||
+          (slot.kv->capacity() > sp_.att_capacity && !sp_.ResizeAtt(slot.kv->capacity()))) {
         CompleteSlot(i, Completion::OutOfMemory);
         continue;
       }
-      capacity = std::max(capacity, slot.kv->capacity());
       for (int p = begin; p < end; ++p) items_.push_back({history[p], p, slot.kv.get()});
       if (end == size) {
         slot.logit_slot = static_cast<int>(outputs_.size());
@@ -169,7 +174,6 @@ void Scheduler::BuildBatch() {
       ++i;
     }
   }
-  if (!items_.empty()) sp_.EnsureAttCapacity(capacity);
 }
 
 void Scheduler::ProcessOutputs(const Sampler::Candidates* candidates) {

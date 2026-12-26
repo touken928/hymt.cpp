@@ -50,8 +50,8 @@ TEST_CASE("C ABI scalar types, status and NULL handling") {
   CHECK(hymt_engine_max_context(nullptr) == 0);
   CHECK(hymt_result_prefill_tokens(nullptr) == 0);
   CHECK(hymt_result_decode_steps(nullptr) == 0);
-  REQUIRE(hymt_runtime_backend() != nullptr);
-  CHECK(*hymt_runtime_backend() != '\0');
+  REQUIRE(hymt_simd_target() != nullptr);
+  CHECK(*hymt_simd_target() != '\0');
   CHECK(hymt_status_code(nullptr) == HYMT_OK);
   CHECK(std::strcmp(hymt_status_message(nullptr), "") == 0);
   hymt_status_release(nullptr);
@@ -278,7 +278,10 @@ TEST_CASE("C ABI result ownership, byte spans and cancellation with live model")
       const char* data = hymt_result_text(result, &out_len);
       done = !status && result && hymt_result_generated_tokens(result) > 0 &&
              hymt_result_generated_tokens(result) <= 2 &&
-             chunks == std::string(data, out_len);
+             hymt_result_prefill_tokens(result) > 0 &&
+             hymt_result_prefill_tokens(result) <= hymt_result_prompt_tokens(result) &&
+             hymt_result_prefill_ms(result) > 0.0 && hymt_result_decode_steps(result) == 1 &&
+             hymt_result_decode_ms(result) > 0.0 && chunks == std::string(data, out_len);
       hymt_run_options_release(call_run);
       hymt_result_release(result);
       hymt_status_release(status);
@@ -292,6 +295,43 @@ TEST_CASE("C ABI result ownership, byte spans and cancellation with live model")
   CHECK(hymt_result_text(partial, &len)[0] != '\0');
   CHECK(len > 0);
   hymt_result_release(partial);
+}
+
+TEST_CASE("C ABI minimum context, exact fit and capped generation") {
+  const char* path = std::getenv("HYMT_TEST_MODEL");
+  if (!path || !*path) return;
+  hymt_engine_options_t* opts = nullptr;
+  REQUIRE(hymt_engine_options_create(&opts) == nullptr);
+  hymt_engine_options_set_max_context(opts, 1);
+  hymt_engine_t* engine = nullptr;
+  REQUIRE(hymt_engine_load(path, opts, &engine) == nullptr);
+  hymt_engine_options_release(opts);
+  CHECK(hymt_engine_max_context(engine) == 2);
+
+  hymt_generate_options_t* gen = nullptr;
+  REQUIRE(hymt_generate_options_create(&gen) == nullptr);
+  hymt_generate_options_set_max_new_tokens(gen, 0);
+  hymt_result_t* out = nullptr;
+  REQUIRE(hymt_generate(engine, "a b", 3, gen, nullptr, &out) == nullptr);
+  CHECK(hymt_result_prompt_tokens(out) == 2);
+  CHECK(hymt_result_prefill_tokens(out) == 0);
+  CHECK(hymt_result_prefill_ms(out) == 0.0);
+  CHECK(hymt_result_finish_reason(out) == HYMT_FINISH_LENGTH);
+  hymt_result_release(out);
+  out = nullptr;
+  for (int limit : {-1, 10}) {
+    hymt_generate_options_set_max_new_tokens(gen, limit);
+    CheckError(hymt_generate(engine, "a b", 3, gen, nullptr, &out), HYMT_ERR_CONTEXT_FULL);
+    CHECK(out == nullptr);
+    REQUIRE(hymt_generate(engine, "a", 1, gen, nullptr, &out) == nullptr);
+    CHECK(hymt_result_prompt_tokens(out) == 1);
+    CHECK(hymt_result_generated_tokens(out) <= 1);
+    CHECK(hymt_result_decode_steps(out) == 0);
+    hymt_result_release(out);
+    out = nullptr;
+  }
+  hymt_generate_options_release(gen);
+  hymt_engine_release(engine);
 }
 
 TEST_CASE("C ABI distinguishes unsupported GGUF versions from malformed headers") {

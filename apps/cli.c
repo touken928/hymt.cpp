@@ -118,7 +118,7 @@ static int run(int argc, char** argv) {
   fprintf(stderr,
           "[hymt] simd=%s | prefill: %d tok in %.1f ms (%.1f tok/s) | "
           "decode: %d steps in %.1f ms (%.1f tok/s)\n",
-          hymt_runtime_backend(), prefill_tokens, prefill_ms, prefill_tps, decode_steps, decode_ms,
+          hymt_simd_target(), prefill_tokens, prefill_ms, prefill_tps, decode_steps, decode_ms,
           decode_tps);
   rc = EXIT_SUCCESS;
 

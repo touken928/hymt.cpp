@@ -83,10 +83,10 @@ typedef int32_t(HYMT_CALL* hymt_stream_cb)(const char* data, size_t len, void* u
 /* Build version ("dev" for unversioned builds), valid until library unload. */
 HYMT_API const char* HYMT_CALL hymt_version(void);
 
-/* Runtime backend name for diagnostics (currently the CPU SIMD target).
+/* CPU SIMD target selected at runtime, for diagnostics.
  * No engine required.
  * Nonempty string valid until library unload. Names may change across builds. */
-HYMT_API const char* HYMT_CALL hymt_runtime_backend(void);
+HYMT_API const char* HYMT_CALL hymt_simd_target(void);
 
 /* Message borrowed until release. NULL status yields HYMT_OK and "". */
 HYMT_API hymt_error_code_t HYMT_CALL hymt_status_code(const hymt_status_t* status);
@@ -95,7 +95,7 @@ HYMT_API void HYMT_CALL hymt_status_release(hymt_status_t* status);
 
 /* Engine defaults: threads 0 (auto), context 32768. Zero selects defaults.
  * Threads must be in [0, 128]. Context must be nonnegative and is clamped to
- * model limits. Values are validated at load. */
+ * at least 2 tokens and at most the model limit. Validated at load. */
 HYMT_API hymt_status_t* HYMT_CALL hymt_engine_options_create(hymt_engine_options_t** out);
 HYMT_API void HYMT_CALL hymt_engine_options_release(hymt_engine_options_t* object);
 HYMT_API void HYMT_CALL hymt_engine_options_set_num_threads(hymt_engine_options_t* options,
@@ -103,7 +103,10 @@ HYMT_API void HYMT_CALL hymt_engine_options_set_num_threads(hymt_engine_options_
 HYMT_API void HYMT_CALL hymt_engine_options_set_max_context(hymt_engine_options_t* options,
                                                             int32_t value);
 
-/* max_new_tokens defaults to -1 (remaining context). Zero generates nothing.
+/* max_new_tokens defaults to -1 (remaining context). Positive limits are
+ * capped at the remaining context. Zero only tokenizes and checks the prompt
+ * without prefill or KV cache updates. A prompt exactly filling the context
+ * is accepted with zero, otherwise generation returns HYMT_ERR_CONTEXT_FULL.
  * Temperature must be 0 (default, greedy decoding) or a finite positive
  * value whose reciprocal is finite (sampling). Values are validated at use. */
 HYMT_API hymt_status_t* HYMT_CALL hymt_generate_options_create(hymt_generate_options_t** out);
@@ -165,7 +168,9 @@ HYMT_API int32_t HYMT_CALL hymt_result_prompt_tokens(const hymt_result_t* result
 HYMT_API int32_t HYMT_CALL hymt_result_generated_tokens(const hymt_result_t* result);
 /* Prefill counts uncached prompt tokens through first logits. Decode counts
  * subsequent forward steps, including a step that predicts a stop token.
- * Times exclude queueing. With no decode steps, decode_ms is zero. */
+ * Times are per-request wall times after admission, including shared batch
+ * work. Concurrent intervals can overlap; do not sum per-request rates to
+ * measure throughput. With no decode steps, decode_ms is zero. */
 HYMT_API int32_t HYMT_CALL hymt_result_prefill_tokens(const hymt_result_t* result);
 HYMT_API int32_t HYMT_CALL hymt_result_decode_steps(const hymt_result_t* result);
 HYMT_API double HYMT_CALL hymt_result_prefill_ms(const hymt_result_t* result);

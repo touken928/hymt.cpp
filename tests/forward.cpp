@@ -35,7 +35,7 @@ void CheckSparseOutputSelection(int batch, int outputs) {
 
   hwy::ThreadPool pool(2);
   Scratchpad sp;
-  sp.Init(cfg, 32, pool.NumWorkers());
+  REQUIRE(sp.Init(cfg, 32, pool.NumWorkers()));
   auto run = [&](bool full) {
     KvCache kv[2];
     for (auto& cache : kv) {

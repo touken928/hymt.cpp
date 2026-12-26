@@ -131,7 +131,7 @@ hymt_status_t* Infer(const hymt_engine_t* engine, Span input, std::optional<Span
 extern "C" {
 const char* HYMT_CALL hymt_version(void) { return HYMT_VERSION; }
 
-const char* HYMT_CALL hymt_runtime_backend(void) { return hymt::kernels::ActiveSimdTargetName(); }
+const char* HYMT_CALL hymt_simd_target(void) { return hymt::kernels::ActiveSimdTargetName(); }
 
 hymt_error_code_t HYMT_CALL hymt_status_code(const hymt_status_t* status) {
   return status ? status->code : HYMT_OK;
@@ -212,6 +212,8 @@ hymt_status_t* HYMT_CALL hymt_engine_load(const char* path, const hymt_engine_op
   if (!engine) return &kOomStatus;
   std::string message;
   switch (engine->impl.Load(path, cfg, message)) {
+    case hymt::LoadError::OutOfMemory:
+      return &kOomStatus;
     case hymt::LoadError::Io:
       return MakeStatus(HYMT_ERR_IO, message);
     case hymt::LoadError::Unsupported:
