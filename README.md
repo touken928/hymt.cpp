@@ -28,7 +28,7 @@ Prompt → [Tokenizer](src/tokenizer/) → [Batch scheduler](src/engine/schedule
 
 ```text
 hymt.cpp/
-├── include/hymt/
+├── include/
 │   └── hymt.h              # Public C99 ABI
 ├── src/
 │   ├── hymt.cpp            # Public C99 ABI implementation
@@ -93,10 +93,10 @@ Build locally with `docker build -t hymt-server .`, or pass extra server flags (
 
 ## C API
 
-[include/hymt/hymt.h](include/hymt/hymt.h) provides a pure C99 ABI with opaque handles, NULL-as-success status codes, thread-safe engines, reusable generation options (`hymt_generate_options_t`), and per-call streaming/cancellation (`hymt_run_options_t`). See the header for the full ownership and concurrency contract.
+[include/hymt.h](include/hymt.h) provides a pure C99 ABI with opaque handles, NULL-as-success status codes, thread-safe engines, reusable generation options (`hymt_generate_options_t`), and per-call streaming/cancellation (`hymt_run_options_t`). See the header for the full ownership and concurrency contract.
 
 ```c
-#include "hymt/hymt.h"
+#include "hymt.h"
 #include <stdio.h>
 
 int main(void) {

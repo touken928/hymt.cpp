@@ -1,6 +1,6 @@
 #include "doctest.h"
 
-#include "hymt/hymt.h"
+#include "hymt.h"
 
 #include <chrono>
 #include <cstdio>

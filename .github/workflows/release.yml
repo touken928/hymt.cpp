@@ -229,13 +229,13 @@ jobs:
             # Release archive (CLI, Server, C/C++ headers, shared lib)
             stage="stage-rel/hymt-${tag}-${os}-${arch}"
             rm -rf "$stage"
-            mkdir -p "$stage/lib" "$stage/include/hymt"
+            mkdir -p "$stage/lib" "$stage/include"
             cp "${src_dir}/hymt_cli${ext}" "${src_dir}/hymt_server${ext}" LICENSE README.md "$stage/"
             cp "${src_dir}/${lib_name}" "$stage/lib/"
             if [ "$os" = "windows" ]; then
               cp "${src_dir}/hymt.lib" "$stage/lib/"
             fi
-            cp include/hymt/hymt.h "$stage/include/hymt/"
+            cp include/hymt.h "$stage/include/"
             if [ "$archive_ext" = "zip" ]; then
               (cd "$stage" && zip -q -r "${root}/dist/hymt-${tag}-${os}-${arch}.zip" .)
             else

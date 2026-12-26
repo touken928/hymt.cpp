@@ -2,7 +2,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "hymt/hymt.h"
+#include "hymt.h"
 
 #include <errno.h>
 #include <math.h>

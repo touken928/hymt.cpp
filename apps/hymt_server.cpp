@@ -1,4 +1,4 @@
-#include "hymt/hymt.h"
+#include "hymt.h"
 
 #include <algorithm>
 #include <atomic>
