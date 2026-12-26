@@ -7,22 +7,21 @@
 
 namespace hymt {
 
-struct SamplingParams {
-  int max_new_tokens = -1;
-  float temperature = 0.0f;
-  int top_k = 20;
-  float top_p = 0.8f;
-  float repetition_penalty = 1.05f;
-  uint64_t seed = 42;
+// 0 and ~0u enable all buckets. Extra IDs are scored even outside the active span.
+struct VocabFilter {
+  uint32_t bucket_mask = ~0u;
+  std::vector<int32_t> extra_tokens;
 };
 
 // One sampler per request. The history must outlive the sampler.
 class Sampler {
  public:
-  Sampler(const std::vector<int32_t>& history, const SamplingParams& options);
+  explicit Sampler(const std::vector<int32_t>& history, float temperature = 0.f,
+                   float repetition_penalty = 1.05f)
+      : history_(history), temperature_(temperature), repetition_penalty_(repetition_penalty) {}
 
-  bool IsGreedy() const { return opts_.temperature <= 0.0f || opts_.top_k == 1; }
-  float RepetitionPenalty() const { return opts_.repetition_penalty; }
+  bool IsGreedy() const { return temperature_ <= 0.0f; }
+  float RepetitionPenalty() const { return repetition_penalty_; }
   // Collects sorted unique penalized row indices into `out_rows` (capacity >= 128).
   size_t CollectPenalizedRows(int vocab_size, const int32_t* vocab_to_row,
                               int32_t* out_rows) const;
@@ -41,8 +40,9 @@ class Sampler {
  private:
   float NextFloat01();
   const std::vector<int32_t>& history_;
-  const SamplingParams opts_;
-  uint64_t rng_state_;
+  const float temperature_;
+  const float repetition_penalty_;
+  uint64_t rng_state_ = 42;
 };
 
 }  // namespace hymt

@@ -6,42 +6,17 @@
 
 namespace hymt {
 
-// GGML tensor quantization / data type IDs (GGUF v3 compatible + custom Q2_0C / STQ1_0)
+// GGML tensor quantization / data type IDs (GGUF v3 compatible + custom Q2_0C)
 enum class GgmlType : uint32_t {
   F32 = 0,
   F16 = 1,
-  Q4_0 = 2,
-  Q4_1 = 3,
-  Q5_0 = 6,
-  Q5_1 = 7,
   Q8_0 = 8,
-  Q8_1 = 9,
-  Q2_K = 10,
-  Q3_K = 11,
   Q4_K = 12,
-  Q5_K = 13,
   Q6_K = 14,
   Q8_K = 15,
   BF16 = 30,
   Q2_0C = 45,   // Hy-MT 2-bit per-channel symmetric quantization (512 weights / 130 bytes; llama.cpp PR #19357)
-  STQ1_0 = 41,  // Reserved for 1-bit / ternary extensions
 };
-
-inline const char* GgmlTypeName(GgmlType t) {
-  switch (t) {
-    case GgmlType::F32: return "F32";
-    case GgmlType::F16: return "F16";
-    case GgmlType::Q4_0: return "Q4_0";
-    case GgmlType::Q8_0: return "Q8_0";
-    case GgmlType::Q4_K: return "Q4_K";
-    case GgmlType::Q6_K: return "Q6_K";
-    case GgmlType::Q8_K: return "Q8_K";
-    case GgmlType::BF16: return "BF16";
-    case GgmlType::Q2_0C: return "Q2_0C";
-    case GgmlType::STQ1_0: return "STQ1_0";
-    default: return "UNKNOWN";
-  }
-}
 
 // IEEE 754 binary16 <-> binary32 scalar conversion helpers
 inline float Fp16ToFp32(uint16_t h) {
@@ -66,14 +41,14 @@ inline float Fp16ToFp32(uint16_t h) {
   } else {
     bits = sign | ((exp + 112u) << 23) | (mant << 13);
   }
-  float out = 0.0f;
-  std::memcpy(&out, &bits, sizeof(float));
-  return out;
+  float value;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
 }
 
 inline uint16_t Fp32ToFp16(float f) {
-  uint32_t bits = 0;
-  std::memcpy(&bits, &f, sizeof(uint32_t));
+  uint32_t bits;
+  std::memcpy(&bits, &f, sizeof(bits));
   const uint32_t sign = (bits >> 16) & 0x8000u;
   int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127 + 15;
   uint32_t mant = bits & 0x7FFFFFu;
@@ -169,31 +144,23 @@ struct alignas(64) ActQ2_0C {
 };
 static_assert(sizeof(ActQ2_0C) == 320, "ActQ2_0C alignment mismatch");
 
-inline size_t BlockSize(GgmlType t) {
-  switch (t) {
-    case GgmlType::F32: return 1;
-    case GgmlType::F16: return 1;
-    case GgmlType::BF16: return 1;
-    case GgmlType::Q8_0: return kQk8_0;
-    case GgmlType::Q4_K: return kQkK;
-    case GgmlType::Q6_K: return kQkK;
-    case GgmlType::Q8_K: return kQkK;
-    case GgmlType::Q2_0C: return kQk2_0C;
-    default: return 0;
-  }
-}
+struct TensorFormat {
+  const char* name;
+  size_t elements;
+  size_t bytes;
+};
 
-inline size_t TypeSizeBytes(GgmlType t) {
-  switch (t) {
-    case GgmlType::F32: return sizeof(float);
-    case GgmlType::F16: return sizeof(uint16_t);
-    case GgmlType::BF16: return sizeof(uint16_t);
-    case GgmlType::Q8_0: return sizeof(BlockQ8_0);
-    case GgmlType::Q4_K: return sizeof(BlockQ4K);
-    case GgmlType::Q6_K: return sizeof(BlockQ6K);
-    case GgmlType::Q8_K: return sizeof(BlockQ8K);
-    case GgmlType::Q2_0C: return sizeof(BlockQ2_0C);
-    default: return 0;
+constexpr TensorFormat FormatOf(GgmlType type) {
+  switch (type) {
+    case GgmlType::F32: return {"F32", 1, sizeof(float)};
+    case GgmlType::F16: return {"F16", 1, sizeof(uint16_t)};
+    case GgmlType::BF16: return {"BF16", 1, sizeof(uint16_t)};
+    case GgmlType::Q8_0: return {"Q8_0", kQk8_0, sizeof(BlockQ8_0)};
+    case GgmlType::Q4_K: return {"Q4_K", kQkK, sizeof(BlockQ4K)};
+    case GgmlType::Q6_K: return {"Q6_K", kQkK, sizeof(BlockQ6K)};
+    case GgmlType::Q8_K: return {"Q8_K", kQkK, sizeof(BlockQ8K)};
+    case GgmlType::Q2_0C: return {"Q2_0C", kQk2_0C, sizeof(BlockQ2_0C)};
+    default: return {"UNKNOWN", 0, 0};
   }
 }
 

@@ -13,6 +13,9 @@ namespace hymt {
 // Pre-allocated 64-byte aligned buffers for zero-allocation prefill & decode.
 struct Scratchpad {
   static constexpr int kPrefillBatch = 256;
+  // Each active request needs one logit row and at most one decode token per step.
+  static constexpr size_t kDecodeSlots = 8;
+  static_assert(kDecodeSlots <= kPrefillBatch);
 
   hwy::AlignedFreeUniquePtr<float[]> x;         // [kPrefillBatch * hidden_size]
   hwy::AlignedFreeUniquePtr<float[]> xb;        // [kPrefillBatch * hidden_size]
@@ -23,7 +26,7 @@ struct Scratchpad {
   hwy::AlignedFreeUniquePtr<float[]> hb;        // [kPrefillBatch * intermediate_size]
   hwy::AlignedFreeUniquePtr<float[]> hb2;       // [kPrefillBatch * intermediate_size]
   hwy::AlignedFreeUniquePtr<float[]> att;       // [att_slots * 4 * att_capacity]
-  hwy::AlignedFreeUniquePtr<float[]> logits;    // [max_logits * vocab_size]
+  hwy::AlignedFreeUniquePtr<float[]> logits;    // [kDecodeSlots * vocab_size]
   hwy::AlignedFreeUniquePtr<float[]> rope_cos;  // [kPrefillBatch * (head_dim / 2)]
   hwy::AlignedFreeUniquePtr<float[]> rope_sin;  // [kPrefillBatch * (head_dim / 2)]
   hwy::AlignedFreeUniquePtr<uint8_t[]> q_buf;       // [kPrefillBatch * q_stride] (token-major for B<=3, block-major for B>3)
@@ -47,7 +50,7 @@ struct Scratchpad {
     EnsureAttCapacity(target_len);
   }
 
-  void Init(const ModelConfig& cfg, int initial_seq_len, size_t num_workers = 1, int max_batch = 1) {
+  void Init(const ModelConfig& cfg, int initial_seq_len, size_t num_workers = 1) {
     constexpr size_t B = static_cast<size_t>(kPrefillBatch);
     att_slots = std::max<size_t>(1, num_workers);
     att_capacity = 0;
@@ -62,8 +65,7 @@ struct Scratchpad {
     hb = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.intermediate_size));
     hb2 = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.intermediate_size));
     EnsureAttCapacity(initial_seq_len);
-    logits = hwy::AllocateAligned<float>(
-        static_cast<size_t>(std::max(1, max_batch)) * static_cast<size_t>(cfg.vocab_size));
+    logits = hwy::AllocateAligned<float>(kDecodeSlots * static_cast<size_t>(cfg.vocab_size));
     rope_cos = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.head_dim / 2));
     rope_sin = hwy::AllocateAligned<float>(B * static_cast<size_t>(cfg.head_dim / 2));
 

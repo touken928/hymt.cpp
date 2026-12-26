@@ -35,10 +35,13 @@ void CheckSparseOutputSelection(int batch, int outputs) {
 
   hwy::ThreadPool pool(2);
   Scratchpad sp;
-  sp.Init(cfg, 32, pool.NumWorkers(), batch);
+  sp.Init(cfg, 32, pool.NumWorkers());
   auto run = [&](bool full) {
     KvCache kv[2];
-    for (auto& cache : kv) cache.Init(cfg, 32);
+    for (auto& cache : kv) {
+      cache.Init(cfg, 32);
+      REQUIRE(cache.Reserve(32));
+    }
     std::vector<BatchToken> items;
     for (int t = 0; t < batch; ++t) {
       const int slot = batch - t - 1;

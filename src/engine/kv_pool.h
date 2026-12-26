@@ -52,7 +52,7 @@ class KvPool {
     if (kv->capacity() > initial_cap_) {
       if (kv->current_len() <= initial_cap_) {
         if (++short_streak_ >= kShrinkAfterShortRuns) {
-          kv->ShrinkToInitial();
+          kv->DropExpandedBuffers();
           short_streak_ = 0;
         }
       } else {

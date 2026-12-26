@@ -6,6 +6,22 @@
 #include "tokenizer/template_expr.h"
 
 namespace hymt {
+namespace chat {
+struct Node {
+  enum class Kind { Text, Expr, Set, If, For };
+  Kind kind = Kind::Text;
+  std::string text;  // Literal, assignment target or loop variable
+  Expression expr;
+
+  struct Branch {
+    Expression cond;  // empty for else
+    std::vector<Node> body;
+  };
+  std::vector<Branch> branches;  // If
+  std::vector<Node> body;        // For
+};
+
+}  // namespace chat
 namespace {
 
 using namespace chat;
@@ -74,20 +90,6 @@ bool SplitTemplateChunks(std::string_view src, std::vector<Chunk>& out, std::str
   }
   return true;
 }
-
-struct Node {
-  enum class Kind { Text, Expr, Set, If, For };
-  Kind kind = Kind::Text;
-  std::string text;  // Literal, assignment target or loop variable
-  Expression expr;
-
-  struct Branch {
-    Expression cond;  // empty for else
-    std::vector<Node> body;
-  };
-  std::vector<Branch> branches;  // If
-  std::vector<Node> body;        // For
-};
 
 bool ParseBlock(const std::vector<Chunk>& chunks, size_t& pos, std::vector<Node>& out,
                 std::string* stop_tag, std::string* err) {
@@ -261,30 +263,27 @@ bool ExecNodes(const std::vector<Node>& nodes, ValueMap& env, std::string& out, 
 
 }  // namespace
 
-struct ChatTemplate::Program {
-  std::vector<Node> nodes;
-  std::string error;
-
-  explicit Program(std::string_view source) {
-    std::vector<Chunk> chunks;
-    if (!SplitTemplateChunks(source, chunks, &error)) return;
-    size_t pos = 0;
-    std::string stray;
-    if (!ParseBlock(chunks, pos, nodes, &stray, &error)) return;
-    if (!stray.empty()) error = "Unexpected closing tag in chat_template: " + stray;
+ChatTemplate::ChatTemplate(std::string_view source) {
+  if (source.empty()) {
+    error_ = "Empty chat_template";
+    return;
   }
-};
-
-ChatTemplate::ChatTemplate(std::string source) : source_(std::move(source)) {
-  if (!source_.empty()) program_ = std::make_shared<Program>(source_);
+  std::vector<Chunk> chunks;
+  if (!SplitTemplateChunks(source, chunks, &error_)) return;
+  size_t pos = 0;
+  std::string stray;
+  if (!ParseBlock(chunks, pos, nodes_, &stray, &error_)) return;
+  if (!stray.empty()) error_ = "Unexpected closing tag in chat_template: " + stray;
 }
+
+ChatTemplate::~ChatTemplate() = default;
 
 bool ChatTemplate::Render(const std::vector<ChatMessage>& messages, bool add_generation_prompt,
                           std::string* out, std::string* out_error) const {
   if (!out) return false;
   out->clear();
-  if (!program_ || !program_->error.empty()) {
-    if (out_error) *out_error = program_ ? program_->error : "Empty chat_template";
+  if (!error_.empty()) {
+    if (out_error) *out_error = error_;
     return false;
   }
 
@@ -301,31 +300,9 @@ bool ChatTemplate::Render(const std::vector<ChatMessage>& messages, bool add_gen
   env["messages"] = Value(std::move(msg_list));
   env["add_generation_prompt"] = Value(add_generation_prompt);
 
-  if (ExecNodes(program_->nodes, env, *out, out_error)) return true;
+  if (ExecNodes(nodes_, env, *out, out_error)) return true;
   out->clear();
   return false;
-}
-
-std::vector<std::string> ChatTemplate::ExtractMarkerLiterals() const {
-  std::vector<std::string> result;
-  size_t pos = 0;
-  while (pos < source_.size()) {
-    size_t open = source_.find('<', pos);
-    if (open == std::string::npos) break;
-    size_t close = source_.find('>', open + 1);
-    if (close == std::string::npos) break;
-    const size_t len = close - open + 1;
-    // Reasonable bound for a single special token marker (excludes Jinja blocks / long spans)
-    if (len >= 3 && len <= 64) {
-      std::string_view cand(source_.data() + open, len);
-      if (cand.find('{') == std::string_view::npos && cand.find('}') == std::string_view::npos &&
-          cand.find('\n') == std::string_view::npos) {
-        result.emplace_back(cand);
-      }
-    }
-    pos = open + 1;
-  }
-  return result;
 }
 
 }  // namespace hymt

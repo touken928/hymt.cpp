@@ -49,6 +49,7 @@ if(WIN32)
 endif()
 
 # Third-party: Google Highway (core + minimal thread_pool/topology)
+set(HWY_FORCE_STATIC_LIBS ON CACHE BOOL "" FORCE)
 set(HWY_ENABLE_CONTRIB OFF CACHE BOOL "" FORCE)
 set(HWY_ENABLE_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(HWY_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
@@ -56,23 +57,12 @@ set(HWY_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
 add_subdirectory(third_party/highway EXCLUDE_FROM_ALL)
 
 find_package(Threads REQUIRED)
-add_library(hwy_thread_pool STATIC
+target_compile_options(hwy PRIVATE ${HYMT_NO_EXCEPTIONS_FLAGS})
+
+# Compile the engine once for the public library and internal tests.
+add_library(hymt_internal OBJECT
   third_party/highway/hwy/contrib/thread_pool/thread_pool.cc
   third_party/highway/hwy/contrib/thread_pool/topology.cc
-)
-target_link_libraries(hwy_thread_pool PUBLIC hwy Threads::Threads)
-target_compile_options(hwy PRIVATE ${HYMT_NO_EXCEPTIONS_FLAGS})
-target_compile_options(hwy_thread_pool PRIVATE ${HYMT_NO_EXCEPTIONS_FLAGS})
-if(MINGW)
-  if(HWY_HAVE_WIN32_SYNCHRONIZATION_LIB)
-    target_link_libraries(hwy_thread_pool PUBLIC synchronization)
-  else()
-    target_link_libraries(hwy_thread_pool PUBLIC api-ms-win-core-synch-l1-2-0)
-  endif()
-endif()
-
-# Internal inference engine (decoupled from public headers)
-add_library(hymt_internal STATIC
   src/gguf/mmap_file.cpp
   src/gguf/gguf_parser.cpp
   src/tokenizer/bpe_tokenizer.cpp
@@ -91,13 +81,21 @@ add_library(hymt_internal STATIC
   src/model/lm_head.cpp
   src/model/sampler.cpp
   src/engine/engine.cpp
+  src/engine/scheduler.cpp
   src/engine/request.cpp
   src/engine/translation.cpp
 )
 target_include_directories(hymt_internal PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(hymt_internal PUBLIC hwy hwy_thread_pool PRIVATE hymt_options)
+target_link_libraries(hymt_internal PUBLIC hwy Threads::Threads PRIVATE hymt_options)
+if(MINGW)
+  if(HWY_HAVE_WIN32_SYNCHRONIZATION_LIB)
+    target_link_libraries(hymt_internal PUBLIC synchronization)
+  else()
+    target_link_libraries(hymt_internal PUBLIC api-ms-win-core-synch-l1-2-0)
+  endif()
+endif()
 
-# Public C99 ABI library (sole binary boundary; C++17 hymt.hpp is header-only over hymt.h)
+# Public C99 ABI library
 set(HYMT_LIB_TYPE STATIC)
 if(HYMT_BUILD_SHARED)
   set(HYMT_LIB_TYPE SHARED)
@@ -121,6 +119,9 @@ if(HYMT_BUILD_SHARED)
   elseif(UNIX)
     target_link_options(hymt PRIVATE "-Wl,--exclude-libs,ALL")
   endif()
+else()
+  # Installed static archives must also contain Highway's compiled objects.
+  target_sources(hymt PRIVATE $<TARGET_OBJECTS:hwy>)
 endif()
 
 install(TARGETS hymt
@@ -128,17 +129,24 @@ install(TARGETS hymt
   RUNTIME DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT runtime
   ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}" COMPONENT development
 )
-install(FILES include/hymt/hymt.h include/hymt/hymt.hpp
+install(FILES include/hymt/hymt.h
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/hymt"
   COMPONENT development
 )
 
-# Applications: C99 CLI (dogfoods hymt.h) and C++17 HTTP server (dogfoods hymt.hpp)
+# Both applications use the C ABI.
 if(HYMT_BUILD_APPS)
   add_executable(hymt_cli apps/hymt_cli.c)
   target_link_libraries(hymt_cli PRIVATE hymt hymt_options)
 
+  # Embed the UI in the executable. Split at the script for MSVC's literal size limit.
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS apps/index.html)
+  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/apps/index.html" web_ui)
+  string(REPLACE "<script>" ")HTML\"\nR\"HTML(<script>" web_ui "${web_ui}")
+  file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/web_ui.h"
+       CONTENT "constexpr char kWebUiHtml[] = R\"HTML(${web_ui})HTML\";\n")
   add_executable(hymt_server apps/hymt_server.cpp)
+  target_include_directories(hymt_server PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
   target_link_libraries(hymt_server PRIVATE hymt hymt_options Threads::Threads)
   if(WIN32)
     target_link_libraries(hymt_server PRIVATE ws2_32)
@@ -148,6 +156,23 @@ endif()
 # Regression test suite (doctest): internal unit tests + strict public ABI tests
 if(HYMT_BUILD_TESTS)
   enable_testing()
+
+  if(TARGET hymt_cli)
+    add_test(NAME cli_help COMMAND hymt_cli --help)
+    set_tests_properties(cli_help PROPERTIES PASS_REGULAR_EXPRESSION "--text" FAIL_REGULAR_EXPRESSION "--prompt")
+    add_test(NAME cli_missing_text COMMAND hymt_cli -m missing.gguf)
+    set_tests_properties(cli_missing_text PROPERTIES PASS_REGULAR_EXPRESSION "Usage: hymt_cli")
+    add_test(NAME cli_reject_prompt COMMAND hymt_cli --prompt hello)
+    set_tests_properties(cli_reject_prompt PROPERTIES PASS_REGULAR_EXPRESSION "Unknown option.*--prompt")
+    add_test(NAME cli_invalid_number COMMAND hymt_cli -m missing.gguf -t hello --threads 2x)
+    set_tests_properties(cli_invalid_number PROPERTIES PASS_REGULAR_EXPRESSION "invalid value for --threads")
+    add_test(NAME server_help COMMAND hymt_server --help)
+    set_tests_properties(server_help PROPERTIES PASS_REGULAR_EXPRESSION "--port")
+    add_test(NAME server_invalid_number COMMAND hymt_server -m missing.gguf --threads 2x)
+    set_tests_properties(server_invalid_number PROPERTIES PASS_REGULAR_EXPRESSION "invalid value for --threads")
+    add_test(NAME server_invalid_port COMMAND hymt_server -m missing.gguf --port 65536)
+    set_tests_properties(server_invalid_port PROPERTIES PASS_REGULAR_EXPRESSION "invalid value for --port")
+  endif()
 
   add_library(hymt_test_main OBJECT tests/main.cpp)
   target_include_directories(hymt_test_main PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tests)
@@ -169,10 +194,7 @@ if(HYMT_BUILD_TESTS)
   target_link_libraries(hymt_unit_tests PRIVATE hymt_test_main hymt_internal hymt_options)
   add_test(NAME unit COMMAND hymt_unit_tests)
 
-  add_executable(hymt_api_tests
-    tests/c_api.cpp
-    tests/cpp_api.cpp
-  )
+  add_executable(hymt_api_tests tests/c_api.cpp)
   target_link_libraries(hymt_api_tests PRIVATE hymt_test_main hymt hymt_options)
   add_test(NAME api COMMAND hymt_api_tests)
 endif()

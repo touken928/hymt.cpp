@@ -2,259 +2,284 @@
 
 #include "hymt/hymt.h"
 
+#include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <limits>
+#include <string>
+#include <thread>
+#include <vector>
 
 namespace {
 
-struct FutureEngineOptions {
-  hymt_engine_options_t base;
-  uint64_t future_field;
+void CheckError(hymt_status_t* status, hymt_error_code_t code) {
+  REQUIRE(status != nullptr);
+  CHECK(hymt_status_code(status) == code);
+  CHECK(hymt_status_message(status)[0] != '\0');
+  hymt_status_release(status);
+}
+
+struct Stream {
+  std::thread::id caller = std::this_thread::get_id();
+  int calls = 0;
 };
 
-struct SmallModelInfo {
-  uint32_t struct_size;
-  const char* architecture;
-  const char* name;
-};
+int32_t HYMT_CALL Stop(const char* data, size_t len, void* user_data) {
+  auto& stream = *static_cast<Stream*>(user_data);
+  CHECK(stream.caller == std::this_thread::get_id());
+  CHECK(data != nullptr);
+  CHECK(len > 0);
+  ++stream.calls;
+  return 0;
+}
 
-struct StreamState {
-  size_t chunks = 0;
-  size_t bytes = 0;
-  size_t cancel_after = 0;
-};
-
-int OnChunk(const char* chunk, size_t len, void* user_data) {
-  auto* st = static_cast<StreamState*>(user_data);
-  (void)chunk;
-  st->chunks += 1;
-  st->bytes += len;
-  if (st->cancel_after > 0 && st->chunks >= st->cancel_after) return 0;
+int32_t HYMT_CALL Collect(const char* data, size_t len, void* user_data) {
+  static_cast<std::string*>(user_data)->append(data, len);
   return 1;
 }
 
 }  // namespace
 
-TEST_CASE("C ABI version, status helpers, and null-safe release") {
-  CHECK(hymt_abi_version() == HYMT_ABI_VERSION);
+TEST_CASE("C ABI scalar types, status and NULL handling") {
+  static_assert(sizeof(hymt_error_code_t) == 4);
+  static_assert(sizeof(hymt_finish_reason_t) == 4);
+  REQUIRE(hymt_runtime_backend() != nullptr);
+  CHECK(*hymt_runtime_backend() != '\0');
   CHECK(hymt_status_code(nullptr) == HYMT_OK);
   CHECK(std::strcmp(hymt_status_message(nullptr), "") == 0);
   hymt_status_release(nullptr);
-  CHECK(std::strcmp(hymt_error_code_name(HYMT_OK), "HYMT_OK") == 0);
-  CHECK(std::strcmp(hymt_error_code_name(HYMT_ERR_CANCELLED), "HYMT_ERR_CANCELLED") == 0);
+  hymt_result_release(nullptr);
+  hymt_engine_release(nullptr);
+  hymt_cancel_release(nullptr);
+  hymt_engine_options_release(nullptr);
+  hymt_generate_options_release(nullptr);
+  hymt_run_options_release(nullptr);
 
-  const char* simd = hymt_simd_target_name(nullptr);
-  REQUIRE(simd != nullptr);
-  CHECK(simd[0] != '\0');
+  hymt_engine_options_set_num_threads(nullptr, 4);
+  hymt_engine_options_set_max_context(nullptr, 512);
+  hymt_generate_options_set_max_new_tokens(nullptr, 16);
+  hymt_generate_options_set_temperature(nullptr, 0.5f);
+  hymt_run_options_set_cancel(nullptr, nullptr);
+  hymt_run_options_set_stream(nullptr, Collect, nullptr);
+  hymt_cancel_request(nullptr);
 
-  hymt_buffer_t empty_buf{nullptr, 0};
-  hymt_tokens_t empty_toks{nullptr, 0};
-  hymt_buffer_free(nullptr);
-  hymt_buffer_free(&empty_buf);
-  hymt_tokens_free(nullptr);
-  hymt_tokens_free(&empty_toks);
-  hymt_engine_destroy(nullptr);
+  size_t len = 99;
+  CHECK(std::strcmp(hymt_result_text(nullptr, &len), "") == 0);
+  CHECK(len == 0);
+  CHECK(std::strcmp(hymt_result_text(nullptr, nullptr), "") == 0);
+  CHECK(hymt_result_prompt_tokens(nullptr) == 0);
+  CHECK(hymt_result_generated_tokens(nullptr) == 0);
+  CHECK(hymt_result_finish_reason(nullptr) == HYMT_FINISH_UNKNOWN);
 }
 
-TEST_CASE("C ABI cancellation token lifecycle") {
-  hymt_status_t* st = hymt_cancel_token_create(nullptr);
-  REQUIRE(st != nullptr);
-  CHECK(hymt_status_code(st) == HYMT_ERR_INVALID_ARG);
-  CHECK(hymt_status_message(st)[0] != '\0');
-  hymt_status_release(st);
+TEST_CASE("C ABI validates options at use and clears outputs on failure") {
+  CheckError(hymt_cancel_create(nullptr), HYMT_ERR_INVALID_ARG);
+  CheckError(hymt_engine_options_create(nullptr), HYMT_ERR_INVALID_ARG);
+  CheckError(hymt_generate_options_create(nullptr), HYMT_ERR_INVALID_ARG);
+  CheckError(hymt_run_options_create(nullptr), HYMT_ERR_INVALID_ARG);
+  CheckError(hymt_engine_load("missing", nullptr, nullptr), HYMT_ERR_INVALID_ARG);
+  hymt_engine_options_t* opts = nullptr;
+  REQUIRE(hymt_engine_options_create(&opts) == nullptr);
+  hymt_engine_options_set_num_threads(opts, -1);
+  auto* engine = reinterpret_cast<hymt_engine_t*>(1);
+  CheckError(hymt_engine_load("missing", opts, &engine), HYMT_ERR_INVALID_ARG);
+  CHECK(engine == nullptr);
+  hymt_engine_options_set_num_threads(opts, 129);
+  CheckError(hymt_engine_load("missing", opts, &engine), HYMT_ERR_INVALID_ARG);
+  CHECK(engine == nullptr);
+  hymt_engine_options_set_num_threads(opts, 0);
+  hymt_engine_options_set_max_context(opts, -1);
+  CheckError(hymt_engine_load("missing", opts, &engine), HYMT_ERR_INVALID_ARG);
+  CHECK(engine == nullptr);
+  hymt_engine_options_release(opts);
+  CheckError(hymt_engine_load("/definitely/missing/model.gguf", nullptr, &engine), HYMT_ERR_IO);
 
-  hymt_cancel_token_t* tok = nullptr;
-  st = hymt_cancel_token_create(&tok);
-  REQUIRE(st == nullptr);
-  REQUIRE(tok != nullptr);
-  CHECK(hymt_cancel_token_is_cancelled(tok) == 0);
-
-  hymt_cancel_token_cancel(tok);
-  CHECK(hymt_cancel_token_is_cancelled(tok) == 1);
-
-  hymt_cancel_token_reset(tok);
-  CHECK(hymt_cancel_token_is_cancelled(tok) == 0);
-
-  hymt_cancel_token_destroy(tok);
-  hymt_cancel_token_destroy(nullptr);
+  auto* out = reinterpret_cast<hymt_result_t*>(1);
+  CheckError(hymt_translate(nullptr, "x", 1, "y", 1, nullptr, nullptr, &out),
+             HYMT_ERR_INVALID_ARG);
+  CHECK(out == nullptr);
+  CheckError(hymt_generate(nullptr, nullptr, 0, nullptr, nullptr, &out), HYMT_ERR_INVALID_ARG);
+  CHECK(out == nullptr);
 }
 
-TEST_CASE("C ABI load validation and bidirectional struct_size compatibility") {
-  hymt_engine_t* eng = nullptr;
-  hymt_status_t* st = nullptr;
-
-  st = hymt_engine_load("nonexistent.gguf", nullptr, nullptr);
-  CHECK(hymt_status_code(st) == HYMT_ERR_INVALID_ARG);
-  hymt_status_release(st);
-
-  st = hymt_engine_load("", nullptr, &eng);
-  CHECK(hymt_status_code(st) == HYMT_ERR_INVALID_ARG);
-  CHECK(eng == nullptr);
-  hymt_status_release(st);
-
-  hymt_engine_options_t bad_opts{};
-  st = hymt_engine_load("nonexistent.gguf", &bad_opts, &eng);
-  CHECK(hymt_status_code(st) == HYMT_ERR_INVALID_ARG);
-  hymt_status_release(st);
-
-  hymt_engine_options_t neg_opts = hymt_engine_options_default();
-  neg_opts.num_threads = -1;
-  st = hymt_engine_load("nonexistent.gguf", &neg_opts, &eng);
-  CHECK(hymt_status_code(st) == HYMT_ERR_INVALID_ARG);
-  hymt_status_release(st);
-
-  // Larger struct with zero trailing bytes accepted (proceeds to IO error).
-  FutureEngineOptions fut{};
-  fut.base = hymt_engine_options_default();
-  fut.base.struct_size = static_cast<uint32_t>(sizeof(FutureEngineOptions));
-  fut.future_field = 0;
-  st = hymt_engine_load("/definitely/missing/model.gguf", &fut.base, &eng);
-  CHECK(hymt_status_code(st) == HYMT_ERR_IO);
-  CHECK(eng == nullptr);
-  hymt_status_release(st);
-
-  // Larger struct with non-zero trailing bytes rejected as UNSUPPORTED.
-  fut.future_field = 42;
-  st = hymt_engine_load("/definitely/missing/model.gguf", &fut.base, &eng);
-  CHECK(hymt_status_code(st) == HYMT_ERR_UNSUPPORTED);
-  CHECK(eng == nullptr);
-  hymt_status_release(st);
-
-  // NULL engine rejected across all inference and tokenizer entry points.
-  hymt_buffer_t buf{nullptr, 0};
-  hymt_tokens_t toks{nullptr, 0};
-  hymt_model_info_t info = HYMT_MODEL_INFO_INIT;
-  const char* piece = nullptr;
-  size_t piece_len = 0;
-
-  st = hymt_translate(nullptr, "hi", HYMT_NTS, "Chinese", HYMT_NTS, nullptr, nullptr, nullptr, &buf,
-                      nullptr);
-  CHECK(hymt_status_code(st) == HYMT_ERR_INVALID_ARG);
-  hymt_status_release(st);
-
-  st = hymt_chat(nullptr, "hi", HYMT_NTS, nullptr, 0, nullptr, nullptr, nullptr, &buf, nullptr);
-  CHECK(hymt_status_code(st) == HYMT_ERR_INVALID_ARG);
-  hymt_status_release(st);
-
-  st = hymt_generate_tokens(nullptr, nullptr, 0, nullptr, nullptr, nullptr, &toks, nullptr);
-  CHECK(hymt_status_code(st) == HYMT_ERR_INVALID_ARG);
-  hymt_status_release(st);
-
-  st = hymt_engine_info(nullptr, &info);
-  CHECK(hymt_status_code(st) == HYMT_ERR_INVALID_ARG);
-  hymt_status_release(st);
-
-  st = hymt_encode(nullptr, "hi", HYMT_NTS, 1, &toks);
-  CHECK(hymt_status_code(st) == HYMT_ERR_INVALID_ARG);
-  hymt_status_release(st);
-
-  st = hymt_decode(nullptr, nullptr, 0, &buf);
-  CHECK(hymt_status_code(st) == HYMT_ERR_INVALID_ARG);
-  hymt_status_release(st);
-
-  st = hymt_decode_token(nullptr, 0, &piece, &piece_len);
-  CHECK(hymt_status_code(st) == HYMT_ERR_INVALID_ARG);
-  hymt_status_release(st);
+TEST_CASE("C ABI one-shot cancellation") {
+  hymt_cancel_t* cancel = nullptr;
+  REQUIRE(hymt_cancel_create(&cancel) == nullptr);
+  hymt_cancel_request(cancel);
+  hymt_cancel_request(cancel);
+  hymt_cancel_release(cancel);
 }
 
-TEST_CASE("C ABI live model inference, streaming cancel, and truncated output struct") {
-  const char* model_path = std::getenv("HYMT_TEST_MODEL");
-  if (!model_path || model_path[0] == '\0') return;
+TEST_CASE("C ABI result ownership, byte spans and cancellation with live model") {
+  const char* path = std::getenv("HYMT_TEST_MODEL");
+  if (!path || !*path) return;
+  hymt_engine_options_t* opts = nullptr;
+  REQUIRE(hymt_engine_options_create(&opts) == nullptr);
+  hymt_engine_options_set_num_threads(opts, 4);
+  hymt_engine_options_set_max_context(opts, 512);
+  hymt_engine_t* engine = nullptr;
+  REQUIRE(hymt_engine_load(path, opts, &engine) == nullptr);
+  hymt_engine_options_release(opts);
 
-  hymt_engine_options_t eopts = hymt_engine_options_default();
-  eopts.num_threads = 4;
-  eopts.max_context = 512;
-  eopts.max_batch = 2;
+  hymt_generate_options_t* gen = nullptr;
+  REQUIRE(hymt_generate_options_create(&gen) == nullptr);
+  hymt_generate_options_set_max_new_tokens(gen, 0);
+  const char text[] = "Hello\0world";
+  hymt_result_t* prefix = nullptr;
+  REQUIRE(hymt_generate(engine, text, 5, gen, nullptr, &prefix) == nullptr);
+  hymt_result_t* full = nullptr;
+  REQUIRE(hymt_generate(engine, text, sizeof(text) - 1, gen, nullptr, &full) == nullptr);
+  CHECK(hymt_result_prompt_tokens(full) > hymt_result_prompt_tokens(prefix));
+  CHECK(hymt_result_generated_tokens(full) == 0);
+  CHECK(hymt_result_finish_reason(full) == HYMT_FINISH_LENGTH);
+  hymt_result_release(prefix);
+  hymt_result_release(full);
 
-  hymt_engine_t* eng = nullptr;
-  hymt_status_t* st = hymt_engine_load(model_path, &eopts, &eng);
-  REQUIRE_MESSAGE(st == nullptr, hymt_status_message(st));
-  REQUIRE(eng != nullptr);
+  hymt_generate_options_set_temperature(gen, std::numeric_limits<float>::infinity());
+  hymt_result_t* out = nullptr;
+  CheckError(hymt_generate(engine, "x", 1, gen, nullptr, &out), HYMT_ERR_INVALID_ARG);
+  CHECK(out == nullptr);
+  hymt_generate_options_set_temperature(gen, std::numeric_limits<float>::denorm_min());
+  CheckError(hymt_generate(engine, "x", 1, gen, nullptr, &out), HYMT_ERR_INVALID_ARG);
+  CHECK(out == nullptr);
+  hymt_generate_options_set_temperature(gen, 0);
+  hymt_generate_options_set_max_new_tokens(gen, 16);
+  std::string oversized;
+  for (int i = 0; i < 600; ++i) oversized += " Hello";
+  CheckError(hymt_generate(engine, oversized.data(), oversized.size(), gen, nullptr, &out),
+             HYMT_ERR_CONTEXT_FULL);
+  CHECK(out == nullptr);
+  CheckError(hymt_generate(engine, nullptr, 1, gen, nullptr, &out), HYMT_ERR_INVALID_ARG);
+  CheckError(hymt_generate(engine, "", 0, gen, nullptr, &out), HYMT_ERR_INVALID_ARG);
+  CheckError(hymt_translate(engine, "", 0, "Chinese", 7, gen, nullptr, &out), HYMT_ERR_INVALID_ARG);
+  CheckError(hymt_translate(engine, nullptr, 0, "Chinese", 7, gen, nullptr, &out),
+             HYMT_ERR_INVALID_ARG);
+  CheckError(hymt_translate(engine, nullptr, 1, "Chinese", 7, gen, nullptr, &out),
+             HYMT_ERR_INVALID_ARG);
+  CheckError(hymt_translate(engine, "x", 1, "", 0, gen, nullptr, &out), HYMT_ERR_INVALID_ARG);
+  CheckError(hymt_translate(engine, "x", 1, nullptr, 0, gen, nullptr, &out), HYMT_ERR_INVALID_ARG);
+  CHECK(out == nullptr);
 
-  // Full info + backward-compatible truncated info struct.
-  hymt_model_info_t info = HYMT_MODEL_INFO_INIT;
-  st = hymt_engine_info(eng, &info);
-  REQUIRE(st == nullptr);
-  REQUIRE(info.architecture != nullptr);
-  CHECK(info.architecture[0] != '\0');
-  REQUIRE(info.simd_target != nullptr);
-  CHECK(info.simd_target[0] != '\0');
-  CHECK(info.num_layers > 0);
-  CHECK(info.vocab_size > 0);
+  hymt_run_options_t* run = nullptr;
+  REQUIRE(hymt_run_options_create(&run) == nullptr);
 
-  SmallModelInfo small_info{};
-  small_info.struct_size = static_cast<uint32_t>(sizeof(SmallModelInfo));
-  st = hymt_engine_info(eng, reinterpret_cast<hymt_model_info_t*>(&small_info));
-  REQUIRE(st == nullptr);
-  CHECK(small_info.struct_size == static_cast<uint32_t>(sizeof(SmallModelInfo)));
-  REQUIRE(small_info.architecture != nullptr);
-  CHECK(std::strcmp(small_info.architecture, info.architecture) == 0);
+  size_t len = 0;
+  int32_t raw_tokens = 0;
+  for (bool translate : {false, true}) {
+    std::string chunks;
+    hymt_run_options_set_stream(run, Collect, &chunks);
+    auto* status = translate
+        ? hymt_translate(engine, "Hello", 5, "Chinese", 7, gen, run, &out)
+        : hymt_generate(engine, "Hello", 5, gen, run, &out);
+    REQUIRE(status == nullptr);
+    const char* data = hymt_result_text(out, &len);
+    REQUIRE(data != nullptr);
+    CHECK(data[len] == '\0');
+    CHECK(chunks == std::string(data, len));
+    // A raw prompt can produce a stop token immediately.
+    if (translate) CHECK_FALSE(chunks.empty());
+    if (hymt_result_generated_tokens(out) == 0) {
+      CHECK(hymt_result_finish_reason(out) == HYMT_FINISH_STOP);
+      CHECK(std::strcmp(data, "") == 0);
+      CHECK(len == 0);
+    }
+    const int32_t count = hymt_result_prompt_tokens(out);
+    CHECK(count > raw_tokens);
+    raw_tokens = count;
+    hymt_result_release(out);
+    out = nullptr;
+  }
 
-  // Tokenizer round-trip + borrowed decode_token.
-  hymt_tokens_t toks{nullptr, 0};
-  st = hymt_encode(eng, "Hello world!", HYMT_NTS, 1, &toks);
-  REQUIRE(st == nullptr);
-  REQUIRE(toks.len > 0);
-  REQUIRE(toks.data != nullptr);
+  Stream stream;
+  hymt_run_options_set_stream(run, Stop, &stream);
+  REQUIRE(hymt_translate(engine, "Hello", 5, "Chinese", 7, gen, run, &out) == nullptr);
+  REQUIRE(out != nullptr);
+  CHECK(stream.calls == 1);
+  CHECK(hymt_result_finish_reason(out) == HYMT_FINISH_CANCELLED);
+  CHECK(hymt_result_generated_tokens(out) > 0);
+  CHECK(hymt_result_text(out, &len)[0] != '\0');
+  hymt_result_t* partial = out;
 
-  const char* tok_ptr = nullptr;
-  size_t tok_len = 0;
-  st = hymt_decode_token(eng, toks.data[0], &tok_ptr, &tok_len);
-  REQUIRE(st == nullptr);
-  CHECK(tok_ptr != nullptr);
-  CHECK(tok_len > 0);
+  hymt_cancel_t* cancel = nullptr;
+  REQUIRE(hymt_cancel_create(&cancel) == nullptr);
+  hymt_run_options_set_cancel(run, cancel);
+  hymt_cancel_request(cancel);
+  REQUIRE(hymt_translate(engine, "Hello", 5, "Chinese", 7, gen, run, &out) == nullptr);
+  CHECK(stream.calls == 1);
+  CHECK(hymt_result_finish_reason(out) == HYMT_FINISH_CANCELLED);
+  CHECK(std::strcmp(hymt_result_text(out, &len), "") == 0);
+  CHECK(len == 0);
+  hymt_result_release(out);
+  REQUIRE(hymt_generate(engine, "Hello", 5, gen, run, &out) == nullptr);
+  REQUIRE(out != nullptr);
+  CHECK(stream.calls == 1);
+  CHECK(hymt_result_finish_reason(out) == HYMT_FINISH_CANCELLED);
+  CHECK(hymt_result_generated_tokens(out) == 0);
+  hymt_result_release(out);
 
-  hymt_buffer_t decoded{nullptr, 0};
-  st = hymt_decode(eng, toks.data, toks.len, &decoded);
-  REQUIRE(st == nullptr);
-  REQUIRE(decoded.data != nullptr);
-  CHECK(std::strcmp(decoded.data, "Hello world!") == 0);
-  hymt_buffer_free(&decoded);
-  hymt_tokens_free(&toks);
+  hymt_run_options_set_cancel(run, nullptr);
+  hymt_cancel_release(cancel);
+  hymt_run_options_set_stream(run, nullptr, &stream);
+  REQUIRE(hymt_translate(engine, "Hello", 5, "Chinese", 7, gen, run, &out) == nullptr);
+  CHECK(hymt_result_finish_reason(out) != HYMT_FINISH_CANCELLED);
+  CHECK(stream.calls == 1);
+  hymt_result_release(out);
+  hymt_run_options_release(run);
 
-  // Non-streaming translate.
-  hymt_generate_options_t gopts = hymt_generate_options_default();
-  gopts.max_new_tokens = 16;
-  hymt_buffer_t out{nullptr, 0};
-  hymt_generate_stats_t stats = HYMT_GENERATE_STATS_INIT;
-  st = hymt_translate(eng, "Hello world!", HYMT_NTS, "Chinese", HYMT_NTS, &gopts, nullptr, nullptr,
-                      &out, &stats);
-  REQUIRE(st == nullptr);
-  REQUIRE(out.data != nullptr);
-  CHECK(out.len > 0);
-  CHECK(out.data[out.len] == '\0');
-  CHECK(stats.prompt_tokens > 0);
-  CHECK(stats.generated_tokens > 0);
-  CHECK((stats.finish_reason == HYMT_FINISH_STOP || stats.finish_reason == HYMT_FINISH_LENGTH));
-  hymt_buffer_free(&out);
+  // Share the same read-only generate options across more callers than available decode slots,
+  // each with its own per-call run options and streaming sink.
+  hymt_generate_options_set_max_new_tokens(gen, 2);
+  std::vector<int> completed(12);
+  std::vector<std::thread> callers;
+  for (auto& done : completed) {
+    callers.emplace_back([engine, gen, &done] {
+      hymt_run_options_t* call_run = nullptr;
+      auto* status = hymt_run_options_create(&call_run);
+      std::string chunks;
+      hymt_result_t* result = nullptr;
+      if (!status) {
+        hymt_run_options_set_stream(call_run, Collect, &chunks);
+        status = hymt_translate(engine, "Hello world!", 12, "Chinese", 7, gen, call_run, &result);
+      }
+      size_t out_len = 0;
+      const char* data = hymt_result_text(result, &out_len);
+      done = !status && result && hymt_result_generated_tokens(result) > 0 &&
+             hymt_result_generated_tokens(result) <= 2 &&
+             chunks == std::string(data, out_len);
+      hymt_run_options_release(call_run);
+      hymt_result_release(result);
+      hymt_status_release(status);
+    });
+  }
+  for (auto& caller : callers) caller.join();
+  for (int done : completed) CHECK(done == 1);
+  hymt_generate_options_release(gen);
+  hymt_engine_release(engine);
 
-  // Stream-only (out_text == nullptr) with callback cancel.
-  StreamState sstate{0, 0, 1};
-  stats = HYMT_GENERATE_STATS_INIT;
-  st = hymt_translate(eng, "Hello world! This is a streaming cancel test.", HYMT_NTS, "Chinese",
-                      HYMT_NTS, &gopts, OnChunk, &sstate, nullptr, &stats);
-  REQUIRE(st != nullptr);
-  CHECK(hymt_status_code(st) == HYMT_ERR_CANCELLED);
-  CHECK(sstate.chunks == 1);
-  CHECK(stats.finish_reason == HYMT_FINISH_CANCELLED);
-  hymt_status_release(st);
+  CHECK(hymt_result_text(partial, &len)[0] != '\0');
+  CHECK(len > 0);
+  hymt_result_release(partial);
+}
 
-  // Pre-cancelled external cancel token.
-  hymt_cancel_token_t* cancel_tok = nullptr;
-  st = hymt_cancel_token_create(&cancel_tok);
-  REQUIRE(st == nullptr);
-  hymt_cancel_token_cancel(cancel_tok);
-  gopts.cancel_token = cancel_tok;
-  stats = HYMT_GENERATE_STATS_INIT;
-  st = hymt_translate(eng, "Hello", HYMT_NTS, "Chinese", HYMT_NTS, &gopts, nullptr, nullptr, &out,
-                      &stats);
-  REQUIRE(st != nullptr);
-  CHECK(hymt_status_code(st) == HYMT_ERR_CANCELLED);
-  CHECK(stats.finish_reason == HYMT_FINISH_CANCELLED);
-  CHECK(stats.generated_tokens == 0);
-  hymt_status_release(st);
-  hymt_buffer_free(&out);
-  hymt_cancel_token_destroy(cancel_tok);
-
-  hymt_engine_destroy(eng);
+TEST_CASE("C ABI distinguishes unsupported GGUF versions from malformed headers") {
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  const std::string path = "load-" + std::to_string(stamp) + ".gguf";
+  auto check = [&](const char* data, size_t size, hymt_error_code_t code) {
+    {
+      std::ofstream file(path, std::ios::binary);
+      file.write(data, size);
+      REQUIRE(file.good());
+    }
+    hymt_engine_t* engine = nullptr;
+    auto* status = hymt_engine_load(path.c_str(), nullptr, &engine);
+    std::remove(path.c_str());
+    CHECK(engine == nullptr);
+    CheckError(status, code);
+  };
+  const char unsupported[24] = "GGUF\x04";
+  check(unsupported, sizeof(unsupported), HYMT_ERR_UNSUPPORTED);
+  check("GGUF", 4, HYMT_ERR_CORRUPT_MODEL);
+  check("BAD!", 4, HYMT_ERR_CORRUPT_MODEL);
 }

@@ -89,8 +89,7 @@ void RmsNormImpl(float* out, const float* x, const float* weight, int n, float e
   }
 }
 
-#include "kernels/common/pack_q2-inl.h"
-#include "kernels/common/pack_q8k-inl.h"
+#include "kernels/common/quantize-inl.h"
 
 enum class SwiGLUQuantMode { kNone, kQ2, kQ8K };
 
@@ -235,37 +234,8 @@ void ApplyRopeNeoxPrecomputedImpl(float* vec, const float* cos_tbl, const float*
 }
 
 float QuantizeF32ToQ8Impl(int8_t* dst, const float* src, int n) {
-  const hn::ScalableTag<float> df;
-  const hn::Rebind<int8_t, decltype(df)> di8;
-  const size_t N = hn::Lanes(df);
-  const size_t un = static_cast<size_t>(n);
-
-  auto vmax = hn::Zero(df);
-  size_t i = 0;
-  for (; i + N <= un; i += N) {
-    vmax = hn::Max(vmax, hn::Abs(hn::LoadU(df, src + i)));
-  }
-  float max_abs = hn::ReduceMax(df, vmax);
-  for (; i < un; ++i) {
-    const float a = std::fabs(src[i]);
-    if (a > max_abs) max_abs = a;
-  }
-
-  const float scale = max_abs / 127.0f;
-  const float inv_scale = (scale != 0.0f) ? (1.0f / scale) : 0.0f;
-  const auto vinv = hn::Set(df, inv_scale);
-  i = 0;
-  for (; i + N <= un; i += N) {
-    const auto q32 = hn::NearestInt(hn::Mul(hn::LoadU(df, src + i), vinv));
-    hn::StoreU(hn::DemoteTo(di8, q32), di8, dst + i);
-  }
-  for (; i < un; ++i) {
-    int v = static_cast<int>(std::lrintf(src[i] * inv_scale));
-    if (v > 127) v = 127;
-    if (v < -127) v = -127;
-    dst[i] = static_cast<int8_t>(v);
-  }
-  return scale;
+  const size_t count = static_cast<size_t>(n);
+  return QuantizeSymmetric(dst, src, count, MaxAbs(src, count));
 }
 
 // Signed int8 x int8 -> int32 dot product:

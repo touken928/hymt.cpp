@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gguf/mmap_file.h"
+#include "gguf/gguf_fwd.h"
 #include "gguf/tensor_types.h"
 
 #include <cstdint>
@@ -42,7 +42,11 @@ struct GgufValue {
 
 class GgufFile {
  public:
-  bool Load(const std::string& path, std::string* out_error = nullptr);
+  GgufFile() = default;
+  ~GgufFile();
+  GgufFile(const GgufFile&) = delete;
+  GgufFile& operator=(const GgufFile&) = delete;
+  LoadError Load(const std::string& path, std::string& error);
 
   std::string GetString(const std::string& key, const std::string& def = "") const;
   uint64_t GetUInt(const std::string& key, uint64_t def = 0) const;
@@ -55,9 +59,11 @@ class GgufFile {
   const TensorView* FindTensor(const std::string& name) const;
 
  private:
-  MmapFile mmap_;
-  uint32_t version_ = 0;
-  uint64_t data_offset_ = 0;
+  bool Map(const std::string& path, std::string& error);
+  void Unmap();
+
+  const uint8_t* data_ = nullptr;
+  size_t size_ = 0;
   std::unordered_map<std::string, GgufValue> kv_;
   std::unordered_map<std::string, TensorView> tensors_;
 };

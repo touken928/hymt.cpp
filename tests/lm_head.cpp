@@ -14,12 +14,13 @@ using namespace hymt;
 
 void CheckType(GgmlType type, int cols, int batch) {
   constexpr int rows = 259;
-  const size_t bytes = cols / BlockSize(type) * TypeSizeBytes(type);
+  const auto format = FormatOf(type);
+  const size_t bytes = cols / format.elements * format.bytes;
   std::vector<uint8_t> weights(rows * bytes, 1);
   for (int r = 0; r < rows; ++r) {
     const float scale = (r + 1) / 512.f;
     const uint16_t d = Fp32ToFp16(scale);
-    for (size_t j = 0; j < bytes; j += TypeSizeBytes(type)) {
+    for (size_t j = 0; j < bytes; j += format.bytes) {
       uint8_t* block = weights.data() + r * bytes + j;
       if (type == GgmlType::F32) {
         std::memcpy(block, &scale, sizeof(scale));
@@ -40,18 +41,16 @@ void CheckType(GgmlType type, int cols, int batch) {
   cfg.vocab_size = rows;
   hwy::ThreadPool pool(1);
   Scratchpad sp;
-  sp.Init(cfg, 16, pool.NumWorkers(), batch);
+  sp.Init(cfg, 16, pool.NumWorkers());
   LmHead head;
   head.Init(w, pool);
   std::vector<int32_t> history(128);
   std::iota(history.begin(), history.end(), rows - 128);
-  SamplingParams opts;
-  opts.repetition_penalty = 4.f;
-  Sampler sampler(history, opts);
+  Sampler sampler(history, 0.f, 4.f);
   std::vector<LmHeadInput> req(batch, {sampler});
   for (int t = 0; t < batch; ++t) std::fill_n(sp.xb.get() + t * cols, cols, t % 2 ? -1.f : 1.f);
 
-  const char* type_name = GgmlTypeName(type);
+  const char* type_name = FormatOf(type).name;
   CAPTURE(type_name);
   CAPTURE(cols);
   CAPTURE(batch);
@@ -68,8 +67,7 @@ void CheckType(GgmlType type, int cols, int batch) {
     }
     REQUIRE(sampler.Sample(scores, rows, ids) == (t % 2 ? 0 : rows - 129));
   }
-  opts.temperature = 0.8f;
-  Sampler stochastic(history, opts);
+  Sampler stochastic(history, 0.8f, 4.f);
   req.pop_back();
   req.push_back({stochastic});
   REQUIRE(head.Run(pool, sp, req) == nullptr);
@@ -88,11 +86,11 @@ TEST_CASE("LM head tie-breaking across worker ranges") {
   cfg.vocab_size = rows;
   hwy::ThreadPool pool(3);
   Scratchpad sp;
-  sp.Init(cfg, 16, pool.NumWorkers(), 2);
+  sp.Init(cfg, 16, pool.NumWorkers());
   LmHead head;
   head.Init(w, pool);
   std::vector<int32_t> history{0, 0, 1, 4095, 4096, 8193, rows - 1, -1, rows};
-  Sampler sampler(history, {});
+  Sampler sampler(history);
   std::fill_n(sp.xb.get(), 2 * cols, 1.f);
 
   for (int batch : {1, 2}) {
@@ -124,14 +122,12 @@ TEST_CASE("LM head vocabulary buckets, extra tokens, and tie-breaking") {
   cfg.vocab_size = rows;
   hwy::ThreadPool pool(2);
   Scratchpad sp;
-  sp.Init(cfg, 16, pool.NumWorkers(), 2);
+  sp.Init(cfg, 16, pool.NumWorkers());
   LmHead head;
   head.Init(w, pool, &buckets);
 
   std::vector<int32_t> history{399};
-  SamplingParams opts;
-  opts.repetition_penalty = 4.f;
-  Sampler sampler(history, opts);
+  Sampler sampler(history, 0.f, 4.f);
   std::fill_n(sp.xb.get(), cols, 1.f);
 
   // 1. Active = buckets 0|1 -> rows [0..399]; 399 is penalized so winner must be 398.
@@ -155,7 +151,7 @@ TEST_CASE("LM head vocabulary buckets, extra tokens, and tie-breaking") {
 
   // 4. Penalized extra_token outside active buckets + batch isolation.
   std::vector<int32_t> history_extra{399, 599};
-  Sampler sampler_extra(history_extra, opts);
+  Sampler sampler_extra(history_extra, 0.f, 4.f);
   filter = {(1u << 0) | (1u << 1), {599, 598}};
   cands = head.Run(pool, sp, {{sampler_extra, &filter}});
   REQUIRE(cands != nullptr);
@@ -175,7 +171,7 @@ TEST_CASE("LM head vocabulary buckets, extra tokens, and tie-breaking") {
   LmHead rev_head;
   rev_head.Init(w, pool, &rev_buckets);
   const std::vector<int32_t> empty;
-  Sampler no_pen(empty, {});
+  Sampler no_pen(empty);
   cands = rev_head.Run(pool, sp, {{no_pen}});
   REQUIRE(cands != nullptr);
   auto ids = cands[0];
@@ -198,15 +194,13 @@ TEST_CASE("LM head fused online Top-K matches multi-token projection") {
   cfg.vocab_size = rows;
   hwy::ThreadPool pool(4);
   Scratchpad sp;
-  sp.Init(cfg, 16, pool.NumWorkers(), 2);
+  sp.Init(cfg, 16, pool.NumWorkers());
   LmHead head;
   head.Init(w, pool);
 
   std::vector<int32_t> history;
   for (int i = 0; i < 128; ++i) history.push_back((i * 157) % rows);
-  SamplingParams opts;
-  opts.repetition_penalty = 2.5f;
-  Sampler sampler(history, opts);
+  Sampler sampler(history, 0.f, 2.5f);
 
   for (int sign : {1, -1}) {
     std::fill_n(sp.xb.get(), 2 * cols, static_cast<float>(sign));

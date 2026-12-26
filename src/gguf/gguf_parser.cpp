@@ -61,52 +61,49 @@ size_t FixedValueSize(GgufValueType type) {
   }
 }
 
-bool SkipValue(Cursor& cur, GgufValueType type);
-
-bool SkipArrayPayload(Cursor& cur, GgufValueType elem_type, uint64_t len) {
-  if (const size_t elem_size = FixedValueSize(elem_type); elem_size > 0) {
-    return cur.Skip(static_cast<size_t>(len) * elem_size);
+bool SkipArrayPayload(Cursor& cur, GgufValueType type, uint64_t count) {
+  if (const size_t width = FixedValueSize(type)) {
+    return count <= cur.remaining() / width && cur.Skip(static_cast<size_t>(count) * width);
   }
-  for (uint64_t i = 0; i < len; ++i) {
-    if (!SkipValue(cur, elem_type)) return false;
+  if (type != GgufValueType::STRING && type != GgufValueType::ARRAY) return false;
+  for (uint64_t i = 0; i < count; ++i) {
+    if (type == GgufValueType::STRING) {
+      std::string_view ignored;
+      if (!cur.ReadStringView(ignored)) return false;
+    } else {
+      uint32_t nested;
+      uint64_t len;
+      if (!cur.Read(nested) || !cur.Read(len) ||
+          !SkipArrayPayload(cur, static_cast<GgufValueType>(nested), len)) return false;
+    }
   }
   return true;
 }
 
-bool SkipValue(Cursor& cur, GgufValueType type) {
-  if (const size_t sz = FixedValueSize(type); sz > 0) {
-    return cur.Skip(sz);
-  }
-  switch (type) {
-    case GgufValueType::STRING: {
-      std::string_view sv;
-      return cur.ReadStringView(sv);
-    }
-    case GgufValueType::ARRAY: {
-      uint32_t et = 0;
-      uint64_t len = 0;
-      if (!cur.Read(et) || !cur.Read(len)) return false;
-      return SkipArrayPayload(cur, static_cast<GgufValueType>(et), len);
-    }
-    default:
-      return false;
-  }
-}
-
 bool ReadValue(Cursor& cur, GgufValueType type, GgufValue& out) {
-  out = GgufValue{};
   out.type = type;
+  auto integer = [&](auto value) {
+    if (!cur.Read(value)) return false;
+    out.u64 = static_cast<uint64_t>(value);
+    out.i64 = static_cast<int64_t>(value);
+    return true;
+  };
   switch (type) {
-    case GgufValueType::UINT8: { uint8_t v = 0; if (!cur.Read(v)) return false; out.u64 = v; out.i64 = v; return true; }
-    case GgufValueType::INT8: { int8_t v = 0; if (!cur.Read(v)) return false; out.i64 = v; out.u64 = static_cast<uint64_t>(v); return true; }
-    case GgufValueType::UINT16: { uint16_t v = 0; if (!cur.Read(v)) return false; out.u64 = v; out.i64 = v; return true; }
-    case GgufValueType::INT16: { int16_t v = 0; if (!cur.Read(v)) return false; out.i64 = v; out.u64 = static_cast<uint64_t>(v); return true; }
-    case GgufValueType::UINT32: { uint32_t v = 0; if (!cur.Read(v)) return false; out.u64 = v; out.i64 = v; return true; }
-    case GgufValueType::INT32: { int32_t v = 0; if (!cur.Read(v)) return false; out.i64 = v; out.u64 = static_cast<uint64_t>(v); return true; }
-    case GgufValueType::UINT64: { uint64_t v = 0; if (!cur.Read(v)) return false; out.u64 = v; out.i64 = static_cast<int64_t>(v); return true; }
-    case GgufValueType::INT64: { int64_t v = 0; if (!cur.Read(v)) return false; out.i64 = v; out.u64 = static_cast<uint64_t>(v); return true; }
-    case GgufValueType::FLOAT32: { float v = 0.0f; if (!cur.Read(v)) return false; out.f64 = v; return true; }
-    case GgufValueType::FLOAT64: { double v = 0.0; if (!cur.Read(v)) return false; out.f64 = v; return true; }
+    case GgufValueType::UINT8: return integer(uint8_t{});
+    case GgufValueType::INT8: return integer(int8_t{});
+    case GgufValueType::UINT16: return integer(uint16_t{});
+    case GgufValueType::INT16: return integer(int16_t{});
+    case GgufValueType::UINT32: return integer(uint32_t{});
+    case GgufValueType::INT32: return integer(int32_t{});
+    case GgufValueType::UINT64: return integer(uint64_t{});
+    case GgufValueType::INT64: return integer(int64_t{});
+    case GgufValueType::FLOAT32: {
+      float value;
+      if (!cur.Read(value)) return false;
+      out.f64 = value;
+      return true;
+    }
+    case GgufValueType::FLOAT64: return cur.Read(out.f64);
     case GgufValueType::BOOL: return cur.Skip(1);
     case GgufValueType::STRING:
       return cur.ReadStringView(out.str);
@@ -126,43 +123,48 @@ bool ReadValue(Cursor& cur, GgufValueType type, GgufValue& out) {
 
 }  // namespace
 
-bool GgufFile::Load(const std::string& path, std::string* out_error) {
+LoadError GgufFile::Load(const std::string& path, std::string& error) {
   kv_.clear();
   tensors_.clear();
-  if (!mmap_.Open(path, out_error)) {
-    return false;
-  }
+  Unmap();
+  if (!Map(path, error)) return LoadError::Io;
 
-  Cursor cur(mmap_.data(), mmap_.size());
+  Cursor cur(data_, size_);
   char magic[4] = {};
   if (!cur.Read(magic) || std::memcmp(magic, "GGUF", 4) != 0) {
-    if (out_error) *out_error = "Invalid GGUF magic header";
-    return false;
+    error = "Invalid GGUF magic header";
+    return LoadError::CorruptModel;
   }
 
+  uint32_t version = 0;
   uint64_t n_tensors = 0;
   uint64_t n_kv = 0;
-  if (!cur.Read(version_) || !cur.Read(n_tensors) || !cur.Read(n_kv)) {
-    if (out_error) *out_error = "Truncated GGUF header";
-    return false;
+  if (!cur.Read(version) || !cur.Read(n_tensors) || !cur.Read(n_kv)) {
+    error = "Truncated GGUF header";
+    return LoadError::CorruptModel;
   }
-  if (version_ < 2 || version_ > 3) {
-    if (out_error) *out_error = "Unsupported GGUF version: " + std::to_string(version_);
-    return false;
+  if (version < 2 || version > 3) {
+    error = "Unsupported GGUF version: " + std::to_string(version);
+    return LoadError::Unsupported;
   }
 
+  // A metadata entry needs at least a length, type and one value byte.
+  if (n_kv > cur.remaining() / 13) {
+    error = "Invalid GGUF metadata count";
+    return LoadError::CorruptModel;
+  }
   kv_.reserve(static_cast<size_t>(n_kv));
   for (uint64_t i = 0; i < n_kv; ++i) {
     std::string_view key;
     uint32_t vtype = 0;
     if (!cur.ReadStringView(key) || !cur.Read(vtype)) {
-      if (out_error) *out_error = "Truncated GGUF metadata key/type";
-      return false;
+      error = "Truncated GGUF metadata key/type";
+      return LoadError::CorruptModel;
     }
     GgufValue val;
     if (!ReadValue(cur, static_cast<GgufValueType>(vtype), val)) {
-      if (out_error) *out_error = "Failed to parse GGUF metadata value for key: " + std::string(key);
-      return false;
+      error = "Failed to parse GGUF metadata value for key: " + std::string(key);
+      return LoadError::CorruptModel;
     }
     kv_.emplace(std::string(key), val);
   }
@@ -175,22 +177,27 @@ bool GgufFile::Load(const std::string& path, std::string* out_error) {
     uint64_t offset = 0;
   };
   std::vector<RawTensorDesc> descs;
+  // Even an unnamed one-dimensional tensor needs 32 descriptor bytes.
+  if (n_tensors > cur.remaining() / 32) {
+    error = "Invalid GGUF tensor count";
+    return LoadError::CorruptModel;
+  }
   descs.reserve(static_cast<size_t>(n_tensors));
 
   for (uint64_t i = 0; i < n_tensors; ++i) {
     std::string_view name;
     uint32_t ndims = 0;
     if (!cur.ReadStringView(name) || !cur.Read(ndims) || ndims == 0 || ndims > 4) {
-      if (out_error) *out_error = "Invalid tensor header in GGUF";
-      return false;
+      error = "Invalid tensor header in GGUF";
+      return LoadError::CorruptModel;
     }
     RawTensorDesc d;
     d.name = std::string(name);
     for (uint32_t dim = 0; dim < ndims; ++dim) {
       uint64_t ne = 0;
-      if (!cur.Read(ne)) {
-        if (out_error) *out_error = "Truncated tensor dimensions";
-        return false;
+      if (!cur.Read(ne) || !ne || ne > SIZE_MAX / d.rows) {
+        error = "Invalid or truncated tensor dimensions";
+        return LoadError::CorruptModel;
       }
       if (dim == 0) {
         d.cols = ne;
@@ -200,8 +207,8 @@ bool GgufFile::Load(const std::string& path, std::string* out_error) {
     }
     uint32_t ttype = 0;
     if (!cur.Read(ttype) || !cur.Read(d.offset)) {
-      if (out_error) *out_error = "Truncated tensor type/offset";
-      return false;
+      error = "Truncated tensor type/offset";
+      return LoadError::CorruptModel;
     }
     // Temporary compatibility for legacy Hy-MT2 2-bit exports using Q2_0C type ID 40.
     d.type = (ttype == 40) ? GgmlType::Q2_0C : static_cast<GgmlType>(ttype);
@@ -210,39 +217,42 @@ bool GgufFile::Load(const std::string& path, std::string* out_error) {
 
   const uint64_t alignment = GetUInt("general.alignment", 32);
   const uint64_t pos = static_cast<uint64_t>(cur.pos());
-  data_offset_ = (pos + alignment - 1) / alignment * alignment;
-  if (data_offset_ > mmap_.size()) {
-    if (out_error) *out_error = "GGUF data offset exceeds file size";
-    return false;
+  if (!alignment || alignment > UINT64_MAX - pos) {
+    error = "Invalid GGUF alignment";
+    return LoadError::CorruptModel;
+  }
+  const uint64_t data_offset = (pos + alignment - 1) / alignment * alignment;
+  if (data_offset > size_) {
+    error = "GGUF data offset exceeds file size";
+    return LoadError::CorruptModel;
   }
 
   tensors_.reserve(descs.size());
   for (const auto& d : descs) {
-    const size_t blk = BlockSize(d.type);
-    const size_t tsz = TypeSizeBytes(d.type);
-    if (blk == 0 || tsz == 0 || (d.cols % blk) != 0) {
-      if (out_error) {
-        *out_error = "Unsupported tensor type (" + std::to_string(static_cast<uint32_t>(d.type)) +
-                     ") or misaligned cols for tensor: " + d.name;
-      }
-      return false;
+    const auto format = FormatOf(d.type);
+    if (!format.elements) {
+      error = "Unsupported tensor type (" + std::to_string(static_cast<uint32_t>(d.type)) +
+              ") for tensor: " + d.name;
+      return LoadError::Unsupported;
     }
-    const size_t row_bytes = (static_cast<size_t>(d.cols) / blk) * tsz;
-    const uint64_t byte_start = data_offset_ + d.offset;
-    const uint64_t byte_end = byte_start + static_cast<uint64_t>(row_bytes) * d.rows;
-    if (byte_end > mmap_.size()) {
-      if (out_error) *out_error = "Tensor out of file bounds: " + d.name;
-      return false;
+    if (d.cols % format.elements) {
+      error = "Misaligned columns for tensor: " + d.name;
+      return LoadError::CorruptModel;
+    }
+    const size_t available = size_ - static_cast<size_t>(data_offset);
+    if (d.offset > available || d.cols / format.elements > (available - d.offset) / format.bytes / d.rows) {
+      error = "Tensor out of file bounds: " + d.name;
+      return LoadError::CorruptModel;
     }
     TensorView tv;
-    tv.data = mmap_.data() + byte_start;
+    tv.data = data_ + data_offset + d.offset;
     tv.cols = d.cols;
     tv.rows = d.rows;
     tv.type = d.type;
-    tv.row_bytes = row_bytes;
+    tv.row_bytes = (static_cast<size_t>(d.cols) / format.elements) * format.bytes;
     tensors_.emplace(d.name, tv);
   }
-  return true;
+  return LoadError::None;
 }
 
 std::string GgufFile::GetString(const std::string& key, const std::string& def) const {
@@ -275,7 +285,7 @@ bool GgufFile::GetStringArray(const std::string& key, std::vector<std::string_vi
   out.clear();
   out.reserve(static_cast<size_t>(it->second.array_len));
   const uint8_t* base = it->second.array_data;
-  const size_t max_bytes = static_cast<size_t>((mmap_.data() + mmap_.size()) - base);
+  const size_t max_bytes = static_cast<size_t>((data_ + size_) - base);
   Cursor cur(base, max_bytes);
   for (uint64_t i = 0; i < it->second.array_len; ++i) {
     std::string_view sv;

@@ -1,80 +1,52 @@
 #pragma once
 
-#include "model/sampler.h"
-#include "model/vocab_filter.h"
-
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
-#include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
+
+#include "engine/engine.h"
+#include "model/sampler.h"
 
 namespace hymt {
 
-enum class RequestFinishReason : uint8_t {
-  None = 0,
-  Stop = 1,
-  Length = 2,
-  Cancelled = 3,
-  OutOfMemory = 4,
-};
+// The synchronous caller owns the request. Only the worker touches the sampling
+// state between submission and Finish. Token bytes borrow the engine's vocabulary.
+class Request {
+  // The sampler borrows this vector for the lifetime of the request.
+  std::vector<int32_t> history_;
+  const int max_tokens_;
 
-struct RequestStats {
-  int prompt_tokens = 0;
-  int generated_tokens = 0;
-  double prefill_ms = 0.0;
-  double decode_ms = 0.0;
-  RequestFinishReason finish_reason = RequestFinishReason::None;
-};
+ public:
+  Request(std::vector<int32_t> prompt, float temperature, int budget, VocabFilter vocab,
+          const std::atomic<bool>* cancel);
 
-// Per-request channel between caller thread and batch worker.
-// Stream callbacks always execute on the caller thread so slow I/O or host runtimes
-// never stall other concurrent requests in the batch.
-struct Request {
-  using StreamFn = bool (*)(std::string_view chunk, void* user_data);
+  const std::vector<int32_t>& History() const { return history_; }
 
-  Request(std::vector<int32_t> prompt, const SamplingParams& opts, int budget, bool stream,
-          VocabFilter vocab, std::shared_ptr<std::atomic<bool>> ext_cancel = nullptr)
-      : history(std::move(prompt)),
-        sampler(history, opts),
-        prompt_len(static_cast<int>(history.size())),
-        max_tokens(prompt_len + budget),
-        filter(std::move(vocab)),
-        want_stream(stream),
-        external_cancel(std::move(ext_cancel)) {}
-
-  std::vector<int32_t> history;
   Sampler sampler;
   const int prompt_len;
-  const int max_tokens;  // Prompt and generation together.
   const VocabFilter filter;
 
-  bool InPrefill() const { return static_cast<int>(history.size()) == prompt_len; }
-  bool IsCancelled() const {
-    return cancelled.load(std::memory_order_relaxed) ||
-           (external_cancel && external_cancel->load(std::memory_order_relaxed));
-  }
+  bool InPrefill() const { return static_cast<int>(history_.size()) == prompt_len; }
+  bool IsCancelled() const;
 
-  bool Streaming() const { return want_stream && !IsCancelled(); }
-  void EmitBytes(std::string_view bytes);
-  void Finish(const RequestStats& st);
-  std::vector<int32_t> Wait(StreamFn stream_cb, void* user_data, RequestStats* out_stats);
+  // A token can count toward the budget even when it has no visible bytes.
+  std::optional<Completion> Append(int32_t token, std::string_view bytes);
+  void Finish(Completion reason);
+  Completion Wait(const StreamCallback& callback, Generation& output);
 
  private:
-  const bool want_stream;
-  std::shared_ptr<std::atomic<bool>> external_cancel;
-  std::string utf8_pending;
-  std::mutex mu;
-  std::condition_variable cv;
-  std::deque<std::string> chunks;
-  RequestStats stats;
-  std::atomic<bool> cancelled{false};
-  bool done = false;
+  const std::atomic<bool>* external_cancel_;
+  std::atomic<bool> cancelled_{false};
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::string_view> pieces_;
+  std::optional<Completion> reason_;
 };
 
 }  // namespace hymt

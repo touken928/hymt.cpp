@@ -205,9 +205,10 @@ TEST_CASE("ForwardToken Split-K and prefill balance consistency (1T vs 4T)") {
     hwy::ThreadPool pool(worker_threads);
     Scratchpad sp;
     constexpr int max_seq = 320;
-    sp.Init(cfg, max_seq, pool.NumWorkers(), 1);
+    sp.Init(cfg, max_seq, pool.NumWorkers());
     KvCache kv;
     kv.Init(cfg, max_seq);
+    REQUIRE(kv.Reserve(max_seq));
 
     std::vector<BatchToken> items;
     for (int start = 0; start < 270; start += 135) {

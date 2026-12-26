@@ -322,7 +322,7 @@ const Sampler::Candidates* LmHead::Run(hwy::ThreadPool& pool, Scratchpad& sp,
     ProjectLogits(coarse_, input, sp, pool, count, row_begin, row_end);
 
     extra_rows_.clear();
-    size_t extra_off[Scratchpad::kPrefillBatch + 1] = {};
+    size_t extra_off[Scratchpad::kDecodeSlots + 1] = {};
     if (v2r && active_rows < full_.rows) {
       const size_t q_blocks = coarse_.cols / kActQ2_0CBlock;
       if (q_extra_.size() < q_blocks) q_extra_.resize(q_blocks);

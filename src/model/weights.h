@@ -1,6 +1,6 @@
 #pragma once
 
-#include "gguf/gguf_parser.h"
+#include "gguf/gguf_fwd.h"
 #include "gguf/tensor_types.h"
 #include "model/config.h"
 
@@ -31,7 +31,7 @@ struct ModelWeights {
   TensorView output;  // Tied to token_embd when output.weight is absent
   std::vector<LayerWeights> layers;
 
-  bool LoadFromGguf(const GgufFile& gguf, std::string* out_error = nullptr);
+  LoadError LoadFromGguf(const GgufFile& gguf, std::string& error);
 };
 
 }  // namespace hymt

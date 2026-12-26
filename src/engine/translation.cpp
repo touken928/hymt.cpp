@@ -16,7 +16,7 @@ namespace {
 //   1 Common       : special/stop, partial UTF-8 bytes, short/non-alpha ASCII, common punctuation
 //   2 OtherScripts : all other non-ASCII scripts (Kana, Hangul, LatinExt, Cyrillic, Arabic, etc.)
 //   3 AsciiWord    : multi-letter pure-ASCII words (len >= 3, >= 2 letters)
-// Spans: ZH=[0..1], JA=[0..2], RU/KO/AR/TH=[1..2], EN/FR/DE/ES=[1..3], Chat=[0..3].
+// Spans: ZH=[0..1], JA=[0..2], RU/KO/AR/TH=[1..2], EN/FR/DE/ES=[1..3], raw=[0..3].
 enum ScriptBucket : uint8_t {
   kBucketCjk = 0,
   kBucketCommon = 1,
@@ -44,7 +44,7 @@ bool NextUtf8Codepoint(std::string_view s, size_t& i, uint32_t& cp) {
   return cp >= kMinCp[len] && cp <= 0x10FFFF;
 }
 
-uint32_t TargetLangBucketMask(const std::string& target_lang) {
+uint32_t TargetLangBucketMask(std::string_view target_lang) {
   std::string key;
   key.reserve(target_lang.size());
   for (unsigned char c : target_lang) {
@@ -86,6 +86,41 @@ uint32_t TargetLangBucketMask(const std::string& target_lang) {
 }
 
 }  // namespace
+
+std::string TranslationPrompt(const BpeTokenizer& tokenizer, std::string_view text,
+                              std::string_view target_lang) {
+  std::string lang_lower(target_lang);
+  for (char& c : lang_lower) {
+    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
+  }
+
+  std::string user_msg;
+  if (lang_lower == "zh" || lang_lower == "chinese" || target_lang == "中文" ||
+      lang_lower == "zh-cn" || lang_lower == "zh-hans") {
+    user_msg = "将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\n";
+  } else {
+    static constexpr struct {
+      const char* alias;
+      const char* display;
+    } kLangAliases[] = {
+        {"en", "English"}, {"ja", "Japanese"}, {"jp", "Japanese"},
+        {"ko", "Korean"},  {"kr", "Korean"},   {"fr", "French"},
+        {"de", "German"},  {"es", "Spanish"},  {"ru", "Russian"},
+    };
+    std::string lang_display(target_lang);
+    for (const auto& entry : kLangAliases) {
+      if (lang_lower == entry.alias) {
+        lang_display = entry.display;
+        break;
+      }
+    }
+    user_msg = "Translate the following segment into " + lang_display +
+               ", without additional explanation.\n\n";
+  }
+
+  user_msg.append(text);
+  return tokenizer.FormatUserPrompt(std::move(user_msg));
+}
 
 std::vector<uint8_t> ClassifyVocabBuckets(const BpeTokenizer& tokenizer, int vocab_size) {
   std::vector<uint8_t> buckets(static_cast<size_t>(vocab_size), kBucketCommon);
@@ -133,8 +168,8 @@ std::vector<uint8_t> ClassifyVocabBuckets(const BpeTokenizer& tokenizer, int voc
 }
 
 VocabFilter TranslationFilter(const BpeTokenizer& tokenizer, const std::vector<uint8_t>& vocab_buckets,
-                              const std::vector<int32_t>& prompt_ids, const std::string& source_text,
-                              const std::string& target_lang) {
+                              const std::vector<int32_t>& prompt_ids, std::string_view source_text,
+                              std::string_view target_lang) {
   const uint32_t bucket_mask = TargetLangBucketMask(target_lang);
   if (bucket_mask == ~0u || vocab_buckets.empty()) return {};
 
@@ -163,7 +198,7 @@ VocabFilter TranslationFilter(const BpeTokenizer& tokenizer, const std::vector<u
         ++i;
       }
       if (letters >= 2 && i - start >= 3) {
-        std::string word = source_text.substr(start, i - start);
+        std::string word(source_text.substr(start, i - start));
         if (seen.insert(word).second) {
           for (int32_t id : tokenizer.Encode(word, false)) add_id(id);
           for (int32_t id : tokenizer.Encode(" " + word, false)) add_id(id);

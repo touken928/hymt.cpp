@@ -8,9 +8,6 @@
 
 namespace hymt {
 
-Sampler::Sampler(const std::vector<int32_t>& history, const SamplingParams& options)
-    : history_(history), opts_(options), rng_state_(options.seed ? options.seed : 0x9E3779B97F4A7C15ULL) {}
-
 float Sampler::NextFloat01() {
   uint64_t x = rng_state_;
   x ^= x >> 12;
@@ -22,7 +19,7 @@ float Sampler::NextFloat01() {
 
 size_t Sampler::CollectPenalizedRows(int vocab_size, const int32_t* vocab_to_row,
                                      int32_t* out_rows) const {
-  if (opts_.repetition_penalty <= 1.0f || history_.empty()) return 0;
+  if (repetition_penalty_ <= 1.0f || history_.empty()) return 0;
   const size_t n = std::min<size_t>(128, history_.size());
   const int32_t* tail = history_.data() + history_.size() - n;
   size_t count = 0;
@@ -40,7 +37,7 @@ size_t Sampler::CollectPenalizedRows(int vocab_size, const int32_t* vocab_to_row
 void Sampler::Penalize(float* logits, int vocab_size, const int32_t* vocab_to_row) const {
   int32_t rows[128];
   const size_t count = CollectPenalizedRows(vocab_size, vocab_to_row, rows);
-  const float pen = opts_.repetition_penalty;
+  const float pen = repetition_penalty_;
   for (size_t i = 0; i < count; ++i) {
     float& value = logits[rows[i]];
     value = value > 0.0f ? value / pen : value * pen;
@@ -53,7 +50,8 @@ int32_t Sampler::Sample(float* logits, int vocab_size, const Candidates* ids) {
   if (IsGreedy()) return kernels::ArgMax(logits, vocab_size);
 
   // Top-K selection
-  const int k = (opts_.top_k > 0 && opts_.top_k < vocab_size) ? opts_.top_k : vocab_size;
+  constexpr int kTopK = 20;
+  const int k = std::min(kTopK, vocab_size);
   std::vector<std::pair<float, int32_t>> cand;
   cand.reserve(static_cast<size_t>(vocab_size));
   for (int i = 0; i < vocab_size; ++i) {
@@ -68,7 +66,7 @@ int32_t Sampler::Sample(float* logits, int vocab_size, const Candidates* ids) {
   std::sort(cand.begin(), cand.end(), cmp);
 
   // Temperature-scaled softmax
-  const float inv_temp = 1.0f / opts_.temperature;
+  const float inv_temp = 1.0f / temperature_;
   const float max_logit = cand[0].first;
   float sum = 0.0f;
   for (auto& c : cand) {
@@ -79,19 +77,10 @@ int32_t Sampler::Sample(float* logits, int vocab_size, const Candidates* ids) {
   for (auto& c : cand) c.first *= inv_sum;
 
   // Top-P (nucleus) truncation
+  constexpr float kTopP = 0.8f;
   float cum = 0.0f;
-  size_t cutoff = cand.size();
-  if (opts_.top_p > 0.0f && opts_.top_p < 1.0f) {
-    for (size_t i = 0; i < cand.size(); ++i) {
-      cum += cand[i].first;
-      if (cum >= opts_.top_p) {
-        cutoff = i + 1;
-        break;
-      }
-    }
-  } else {
-    cum = 1.0f;
-  }
+  size_t cutoff = 0;
+  while (cutoff < cand.size() && cum < kTopP) cum += cand[cutoff++].first;
 
   // Sample from truncated distribution
   const float r = NextFloat01() * cum;

@@ -17,71 +17,23 @@ namespace HWY_NAMESPACE {
 
 namespace hn = hwy::HWY_NAMESPACE;
 
+#include "kernels/common/quantize-inl.h"
+
 void QuantizeRowActQ8_0Impl(const float* x, ActQ8_0* out, int k, size_t block_stride) {
-  const hn::ScalableTag<float> df;
-  const hn::Rebind<int8_t, decltype(df)> di8;
-  const size_t N = hn::Lanes(df);
-  const int nb = k / kQk8_0;
-
-  for (int b = 0; b < nb; ++b) {
+  for (int b = 0; b < k / kQk8_0; ++b) {
     const float* xb = x + b * kQk8_0;
-    ActQ8_0& dst = out[static_cast<size_t>(b) * block_stride];
-    auto vmax = hn::Zero(df);
-    int i = 0;
-    for (; i + static_cast<int>(N) <= kQk8_0; i += static_cast<int>(N)) {
-      vmax = hn::Max(vmax, hn::Abs(hn::LoadU(df, xb + i)));
-    }
-    float amax = hn::ReduceMax(df, vmax);
-    for (; i < kQk8_0; ++i) {
-      float av = std::fabs(xb[i]);
-      if (av > amax) amax = av;
-    }
-
-    const float d = amax / 127.0f;
-    const float id = (d != 0.0f) ? (1.0f / d) : 0.0f;
-    dst.d = d;
-
-    const auto vid = hn::Set(df, id);
-    i = 0;
-    for (; i + static_cast<int>(N) <= kQk8_0; i += static_cast<int>(N)) {
-      const auto v = hn::NearestInt(hn::Mul(hn::LoadU(df, xb + i), vid));
-      hn::StoreU(hn::DemoteTo(di8, v), di8, dst.qs + i);
-    }
-    for (; i < kQk8_0; ++i) {
-      int32_t q = static_cast<int32_t>(std::lrintf(xb[i] * id));
-      if (q > 127) q = 127;
-      if (q < -127) q = -127;
-      dst.qs[i] = static_cast<int8_t>(q);
-    }
+    auto& dst = out[static_cast<size_t>(b) * block_stride];
+    dst.d = QuantizeSymmetric(dst.qs, xb, kQk8_0, MaxAbs(xb, kQk8_0));
   }
 }
-
-#include "kernels/common/pack_q2-inl.h"
 
 void QuantizeRowActQ2_0CImpl(const float* x, ActQ2_0C* out, int k, size_t block_stride) {
-  const hn::ScalableTag<float> df;
-  const size_t N = hn::Lanes(df);
-  const int nb = k / kActQ2_0CBlock;
-
-  for (int b = 0; b < nb; ++b) {
+  for (int b = 0; b < k / kActQ2_0CBlock; ++b) {
     const float* xb = x + b * kActQ2_0CBlock;
-    ActQ2_0C& dst = out[static_cast<size_t>(b) * block_stride];
-    auto vmax = hn::Zero(df);
-    int i = 0;
-    for (; i + static_cast<int>(N) <= kActQ2_0CBlock; i += static_cast<int>(N)) {
-      vmax = hn::Max(vmax, hn::Abs(hn::LoadU(df, xb + i)));
-    }
-    float amax = hn::ReduceMax(df, vmax);
-    for (; i < kActQ2_0CBlock; ++i) {
-      float av = std::fabs(xb[i]);
-      if (av > amax) amax = av;
-    }
-
-    PackQ2Activation(xb, amax, dst);
+    auto& dst = out[static_cast<size_t>(b) * block_stride];
+    PackQ2Activation(xb, MaxAbs(xb, kActQ2_0CBlock), dst);
   }
 }
-
-#include "kernels/common/pack_q8k-inl.h"
 
 void QuantizeRowQ8KImpl(const float* x, BlockQ8K* out, int k, size_t block_stride) {
   const hn::ScalableTag<float> df;

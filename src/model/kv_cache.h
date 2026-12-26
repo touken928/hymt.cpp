@@ -16,18 +16,17 @@ class KvCache {
  public:
   static constexpr int kInitialCapacity = 4096;
 
+  // Configure dimensions. Reserve storage before accessing any token.
   void Init(const ModelConfig& cfg, int max_seq_len);
-  void Reset();
 
-  // Ensures allocated capacity >= required_len (clamped to max_seq_len_).
+  // Ensures allocated capacity >= required_len.
   // Preserves existing [0..current_len_-1] entries when growing.
-  // Returns false only if required_len > max_seq_len_.
+  // Returns false on allocation failure or if required_len exceeds the limit.
   bool Reserve(int required_len);
 
-  // Clears state and shrinks capacity back to min(kInitialCapacity, max_seq_len_).
-  void ShrinkToInitial();
+  // Drop expanded buffers. The next Reserve starts at the initial capacity.
+  void DropExpandedBuffers();
 
-  int max_seq_len() const { return max_seq_len_; }
   int capacity() const { return capacity_; }
   int current_len() const { return current_len_; }
   void set_current_len(int len) { current_len_ = len; }
@@ -57,7 +56,7 @@ class KvCache {
   hwy::AlignedFreeUniquePtr<T[]> AllocAndCopy(const hwy::AlignedFreeUniquePtr<T[]>& src,
                                               int new_cap,
                                               int elem_dim) const;
-  void Reallocate(int new_cap);
+  bool Reallocate(int new_cap);
 
   int num_layers_ = 0;
   int num_kv_heads_ = 0;

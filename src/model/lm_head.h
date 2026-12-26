@@ -6,7 +6,6 @@
 #include "hwy/contrib/thread_pool/thread_pool.h"
 #include "model/sampler.h"
 #include "model/scratchpad.h"
-#include "model/vocab_filter.h"
 
 namespace hymt {
 
@@ -46,7 +45,7 @@ class LmHead {
   std::vector<int32_t> extra_rows_;
   std::vector<ActQ2_0C> q_extra_;
   size_t bucket_begin_[kMaxBuckets + 1] = {};
-  Sampler::Candidates candidates_[Scratchpad::kPrefillBatch];
+  Sampler::Candidates candidates_[Scratchpad::kDecodeSlots];
   TensorView full_, coarse_;
   hwy::AlignedFreeUniquePtr<BlockQ2_0C[]> packed_;
   hwy::AlignedFreeUniquePtr<uint8_t[]> gathered_;

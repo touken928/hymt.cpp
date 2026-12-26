@@ -1,5 +1,6 @@
 #include "doctest.h"
 
+#include "gguf/gguf_parser.h"
 #include "tokenizer/bpe_tokenizer.h"
 #include "tokenizer/chat_template.h"
 
@@ -118,15 +119,18 @@ TEST_CASE("BpeTokenizer GGUF metadata loading, merges, and special tokens") {
     file.write("GGUF", 4);
     write(uint32_t{3});
     write(uint64_t{0});
-    write(uint64_t{3});
+    write(uint64_t{4});
     array("tokenizer.ggml.tokens",
-          {"a", "b", "c", "ab", "aa", "abc", "Ġ", "d", "bcd", "<x>", "<x><y>"});
+          {"a", "b", "c", "ab", "aa", "abc", "Ġ", "d", "bcd", "<x>", "<x><y>", "<m>"});
     array("tokenizer.ggml.merges", {"b c", "a b", "a a", "a bc", "bc d"});
     string("tokenizer.ggml.token_type");
     write(hymt::GgufValueType::ARRAY);
     write(hymt::GgufValueType::INT32);
-    write(uint64_t{11});
-    for (int id = 0; id < 11; ++id) write(int32_t{id < 9 ? 1 : 3});
+    write(uint64_t{12});
+    for (int id = 0; id < 12; ++id) write(int32_t{id == 9 || id == 10 ? 3 : 1});
+    string("tokenizer.chat_template");
+    write(hymt::GgufValueType::STRING);
+    string("<m>{{ messages[0].content }}");
     file << std::string(32, '\0');
     REQUIRE(static_cast<bool>(file));
   }
@@ -135,19 +139,23 @@ TEST_CASE("BpeTokenizer GGUF metadata loading, merges, and special tokens") {
   bool loaded = false;
   {
     hymt::GgufFile gguf;
-    loaded = gguf.Load(path) && tok.LoadFromGguf(gguf);
+    std::string error;
+    loaded = gguf.Load(path, error) == hymt::LoadError::None &&
+             tok.LoadFromGguf(gguf, error) == hymt::LoadError::None;
   }
   std::remove(path.c_str());
   REQUIRE(loaded);
 
   using Ids = std::vector<int32_t>;
+  CHECK(tok.FormatUserPrompt("abc") == "<m>abc");
+  CHECK(tok.Encode("<m>abc") == Ids{11, 5});
   CHECK(tok.Encode("a<x><y>b<x>") == Ids{0, 10, 1, 9});
-  CHECK(tok.Decode({0, 10, 1, 9}) == "ab");
-  CHECK(tok.Decode({10}, false) == "<x><y>");
+  CHECK(tok.DecodeToken(10).empty());
+  CHECK(tok.DecodeToken(10, false) == "<x><y>");
   CHECK(tok.Encode("abca") == Ids{5, 0});
   CHECK(tok.Encode("bcda") == Ids{8, 0});
   CHECK(tok.Encode("aaa") == Ids{4, 0});
   CHECK(tok.Encode("bc") == Ids{1, 2});
   CHECK(tok.Encode("ab abc") == Ids{3, 6, 5});
-  CHECK(tok.Decode({3, 6, 5}) == "ab abc");
+  CHECK(tok.DecodeToken(5) == "abc");
 }

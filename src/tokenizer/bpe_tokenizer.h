@@ -1,10 +1,11 @@
 #pragma once
 
-#include "gguf/gguf_parser.h"
+#include "gguf/gguf_fwd.h"
 #include "tokenizer/chat_template.h"
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -14,24 +15,18 @@ namespace hymt {
 
 class BpeTokenizer {
  public:
-  bool LoadFromGguf(const GgufFile& gguf, std::string* out_error = nullptr);
+  LoadError LoadFromGguf(const GgufFile& gguf, std::string& error);
 
   bool IsSpecialToken(int32_t id) const;
   bool IsStopToken(int32_t id) const;
 
   // Encode text into token IDs (zero-regex UTF-8 pre-tokenization + BPE)
-  std::vector<int32_t> Encode(const std::string& text, bool parse_special = true) const;
+  std::vector<int32_t> Encode(std::string_view text, bool parse_special = true) const;
 
-  // Decode token IDs back to UTF-8 string
-  std::string Decode(const std::vector<int32_t>& ids, bool skip_special = true) const;
   // Borrowed until the tokenizer is reloaded or destroyed.
   std::string_view DecodeToken(int32_t id, bool skip_special = true) const;
 
-  // Format Hy-MT chat / translation prompts matching tokenizer.chat_template
-  std::string FormatChatPrompt(const std::string& user_prompt,
-                               const std::string& system_prompt = "") const;
-  std::string FormatTranslatePrompt(const std::string& text,
-                                    const std::string& target_lang) const;
+  std::string FormatUserPrompt(std::string user_msg) const;
 
  private:
   void InitByteTables();
@@ -63,7 +58,7 @@ class BpeTokenizer {
   int32_t eos_id_ = -1;
   int32_t eot_id_ = -1;
   int32_t pad_id_ = -1;
-  ChatTemplate chat_template_;
+  std::optional<ChatTemplate> chat_template_;
 
   // GPT-2 byte-level BPE lookup tables
   std::string byte_to_unicode_[256];

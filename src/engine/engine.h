@@ -1,90 +1,56 @@
 #pragma once
 
-#include "engine/request.h"
-#include "model/config.h"
-#include "model/sampler.h"
-
 #include <atomic>
-#include <cstddef>
-#include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
-#include <vector>
+
+#include "gguf/gguf_fwd.h"
 
 namespace hymt {
 
+class Scheduler;
+
 struct EngineConfig {
+  static constexpr int kMaxThreads = 128;
+
   int num_threads = 0;
   int max_context = 32768;
-  int max_batch = 8;
 };
 
-enum class LoadErrorKind : uint8_t {
-  None = 0,
-  Io = 1,
-  CorruptModel = 2,
+struct GenerationConfig {
+  int max_new_tokens = -1;
+  float temperature = 0;
 };
 
-enum class RequestOutcome : uint8_t {
-  Ok = 0,
-  InvalidArg = 1,
-  ContextFull = 2,
-  Cancelled = 3,
-  OutOfMemory = 4,
+using StreamCallback = std::function<bool(std::string_view)>;
+
+enum class Completion { Stop, Length, Cancelled, InvalidPrompt, ContextFull, OutOfMemory };
+
+struct Generation {
+  std::string text;
+  int prompt_tokens = 0;
+  int generated_tokens = 0;
 };
 
-// Pure internal C++ engine implementation decoupled from public C/C++ headers.
 class EngineImpl {
  public:
+  EngineImpl();
   ~EngineImpl();
-  EngineImpl(const EngineImpl&) = delete;
-  EngineImpl& operator=(const EngineImpl&) = delete;
 
-  static std::unique_ptr<EngineImpl> Load(std::string_view gguf_path,
-                                          const EngineConfig& opts,
-                                          LoadErrorKind* out_kind,
-                                          std::string* out_error);
-
-  RequestOutcome Translate(std::string_view text,
-                           std::string_view target_lang,
-                           const SamplingParams& params,
-                           std::shared_ptr<std::atomic<bool>> cancel_flag,
-                           Request::StreamFn stream_cb,
-                           void* user_data,
-                           std::string* out_text,
-                           RequestStats* out_stats) const;
-
-  RequestOutcome Chat(std::string_view user_prompt,
-                      std::string_view system_prompt,
-                      const SamplingParams& params,
-                      std::shared_ptr<std::atomic<bool>> cancel_flag,
-                      Request::StreamFn stream_cb,
-                      void* user_data,
-                      std::string* out_text,
-                      RequestStats* out_stats) const;
-
-  RequestOutcome GenerateTokens(const int32_t* prompt_tokens,
-                                size_t prompt_len,
-                                const SamplingParams& params,
-                                std::shared_ptr<std::atomic<bool>> cancel_flag,
-                                Request::StreamFn stream_cb,
-                                void* user_data,
-                                std::vector<int32_t>* out_tokens,
-                                RequestStats* out_stats) const;
-
-  const ModelConfig& Config() const;
-  const char* SimdTargetName() const;
-  static const char* ActiveSimdTargetName();
-
-  std::vector<int32_t> Encode(std::string_view text, bool parse_special) const;
-  std::string Decode(const int32_t* tokens, size_t len) const;
-  std::string_view DecodeToken(int32_t token_id) const;
+  LoadError Load(const std::string& path, EngineConfig config, std::string& error);
+  // An empty target selects raw generation. Translation requires a nonempty target.
+  Completion Infer(std::string_view text, std::string_view target, GenerationConfig config,
+                   const std::atomic<bool>* cancel, const StreamCallback& callback,
+                   Generation& output) const;
 
  private:
-  struct State;
-  std::unique_ptr<State> state_;
-  explicit EngineImpl(std::unique_ptr<State> state);
+  // Declaration order keeps mapped weights and token bytes alive until the worker joins.
+  struct LoadedModel;
+  std::unique_ptr<const LoadedModel> model_;
+  int max_context_ = 0;
+  std::unique_ptr<Scheduler> scheduler_;
 };
 
 }  // namespace hymt

@@ -1,18 +1,24 @@
-#include "hymt/hymt.hpp"
+#include "hymt/hymt.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
+#include <charconv>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <ctime>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -43,30 +49,20 @@ struct Value {
     return it == obj.end() ? nullptr : &it->second;
   }
 
-  std::string GetString(const std::string& key, const std::string& def = "") const {
+  std::string_view GetString(const std::string& key, std::string_view def = {}) const {
     const Value* v = Find(key);
     return (v && v->is_string()) ? v->str : def;
   }
 
-  bool GetBool(const std::string& key, bool def = false) const {
+  bool GetBool(const std::string& key) const {
     const Value* v = Find(key);
-    return (v && v->is_bool()) ? v->b : def;
-  }
-
-  double GetDouble(const std::string& key, double def = 0.0) const {
-    const Value* v = Find(key);
-    return (v && v->is_number()) ? v->num : def;
-  }
-
-  int GetInt(const std::string& key, int def = 0) const {
-    const Value* v = Find(key);
-    return (v && v->is_number()) ? static_cast<int>(v->num) : def;
+    return v && v->is_bool() && v->b;
   }
 };
 
 class Parser {
  public:
-  Parser(const char* s, size_t len) : s_(s), len_(len) {}
+  explicit Parser(std::string_view text) : s_(text.data()), len_(text.size()) {}
 
   bool Parse(Value& out) {
     // Strip optional UTF-8 BOM (common on Windows PowerShell pipes)
@@ -163,6 +159,7 @@ class Parser {
               if (!ParseHex4(lo) || lo < 0xDC00 || lo > 0xDFFF) return false;
               cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
             }
+            if (cp >= 0xD800 && cp <= 0xDFFF) return false;
             AppendUtf8(out, cp);
             break;
           }
@@ -199,7 +196,7 @@ class Parser {
     std::string tmp(s_ + start, pos_ - start);
     char* endp = nullptr;
     out = std::strtod(tmp.c_str(), &endp);
-    return endp != tmp.c_str();
+    return endp == tmp.c_str() + tmp.size() && std::isfinite(out);
   }
 
   bool ParseValue(Value& out, int depth) {
@@ -284,14 +281,10 @@ class Parser {
   size_t pos_ = 0;
 };
 
-inline bool Parse(const std::string& text, Value& out) {
-  Parser p(text.data(), text.size());
-  return p.Parse(out);
-}
-
-inline std::string Escape(std::string_view s) {
+inline std::string Quote(std::string_view s) {
   std::string out;
   out.reserve(s.size() + 8);
+  out.push_back('"');
   for (unsigned char c : s) {
     switch (c) {
       case '"': out.append("\\\""); break;
@@ -312,11 +305,8 @@ inline std::string Escape(std::string_view s) {
         break;
     }
   }
+  out.push_back('"');
   return out;
-}
-
-inline std::string Quote(std::string_view s) {
-  return "\"" + Escape(s) + "\"";
 }
 
 }  // namespace hymt_json
@@ -346,500 +336,60 @@ static void CloseSocket(SocketFd fd) {
 }
 #endif
 
+#include "web_ui.h"
+
 namespace {
 
-std::atomic<bool> g_running{true};
 std::atomic<SocketFd> g_listen_fd{kInvalidSocket};
 
 void HandleSignal(int) {
-  g_running.store(false);
-  SocketFd fd = g_listen_fd.exchange(kInvalidSocket);
-  if (fd != kInvalidSocket) CloseSocket(fd);
+  const SocketFd fd = g_listen_fd.exchange(kInvalidSocket);
+  if (fd == kInvalidSocket) return;
+#ifndef _WIN32
+  // Wake accept even if another thread received the signal.
+  ::shutdown(fd, SHUT_RDWR);
+#endif
+  CloseSocket(fd);
 }
 
-bool SendAll(SocketFd fd, const char* data, size_t len) {
-  size_t sent = 0;
-  while (sent < len) {
-    int flags = 0;
-#ifdef MSG_NOSIGNAL
-    flags = MSG_NOSIGNAL;
-#endif
-    auto n = ::send(fd, data + sent, static_cast<int>(len - sent), flags);
+bool SendAll(SocketFd fd, std::string_view bytes) {
+  while (!bytes.empty()) {
+    auto n = ::send(fd, bytes.data(), static_cast<int>(bytes.size()), 0);
     if (n <= 0) return false;
-    sent += static_cast<size_t>(n);
+    bytes.remove_prefix(static_cast<size_t>(n));
   }
   return true;
 }
 
-bool SendStr(SocketFd fd, const std::string& s) {
-  return SendAll(fd, s.data(), s.size());
+constexpr char kCors[] =
+    "Access-Control-Allow-Origin: *\r\n"
+    "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+    "Access-Control-Allow-Headers: Content-Type, Authorization\r\n";
+
+void SendJsonResponse(SocketFd fd, int status, const char* status_text, std::string_view body) {
+  std::ostringstream header;
+  header << "HTTP/1.1 " << status << " " << status_text << "\r\n"
+         << "Content-Type: application/json; charset=utf-8\r\n"
+         << "Content-Length: " << body.size() << "\r\n"
+         << kCors << "Connection: close\r\n\r\n";
+  if (SendAll(fd, header.str())) SendAll(fd, body);
 }
 
-void SendJsonResponse(SocketFd fd, int status, const char* status_text, const std::string& body) {
-  std::ostringstream oss;
-  oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
-      << "Content-Type: application/json; charset=utf-8\r\n"
-      << "Content-Length: " << body.size() << "\r\n"
-      << "Access-Control-Allow-Origin: *\r\n"
-      << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-      << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-      << "Connection: close\r\n\r\n"
-      << body;
-  SendStr(fd, oss.str());
-}
-
-// Embedded single-file minimal modern streaming translation UI (zero external dependencies).
-// Split into adjacent raw string literals to stay well below MSVC's 16,380-byte literal limit.
-constexpr const char kWebUiHtml[] =
-R"HYMT_HTML(<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>hymt.cpp — Local Translation</title>
-<style>
-:root{
-  --bg:#f8f9fb;--surface:#ffffff;--surface-2:#f1f3f6;--border:#e2e6ec;
-  --text:#111827;--muted:#6b7280;--accent:#2563eb;--accent-hover:#1d4ed8;
-  --danger:#dc2626;--ok:#16a34a;--shadow:0 1px 2px rgba(0,0,0,.04),0 8px 24px rgba(15,23,42,.05);
-  --radius:14px;
-}
-:root[data-theme="dark"]{
-  --bg:#0b0e14;--surface:#121722;--surface-2:#192030;--border:#242d3f;
-  --text:#f3f4f6;--muted:#94a3b8;--accent:#3b82f6;--accent-hover:#60a5fa;
-  --danger:#ef4444;--ok:#22c55e;--shadow:0 1px 2px rgba(0,0,0,.25),0 10px 30px rgba(0,0,0,.35);
-}
-*{box-sizing:border-box;margin:0;padding:0}
-html,body{height:100%;overflow:hidden}
-body{
-  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
-  background:var(--bg);color:var(--text);line-height:1.6;
-  height:100dvh;overflow:hidden;
-  display:flex;flex-direction:column;align-items:center;padding:20px 16px;
-  transition:background .2s,color .2s;
-}
-.shell{width:100%;max-width:1080px;height:100%;min-height:0;display:flex;flex-direction:column;gap:14px;overflow:hidden}
-header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;flex-shrink:0}
-.brand{display:flex;align-items:center;gap:10px}
-.logo{
-  width:32px;height:32px;border-radius:9px;background:var(--accent);color:#fff;
-  display:grid;place-items:center;font-weight:700;font-size:14px;letter-spacing:-.02em;
-}
-.title{font-size:17px;font-weight:650;letter-spacing:-.02em}
-.subtitle{font-size:12px;color:var(--muted)}
-.header-right{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-.pill{
-  display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:999px;
-  background:var(--surface);border:1px solid var(--border);font-size:12px;color:var(--muted);
-  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
-}
-.dot{width:7px;height:7px;border-radius:50%;background:var(--muted)}
-.dot.ok{background:var(--ok)}
-.dot.err{background:var(--danger)}
-.icon-btn{
-  border:1px solid var(--border);background:var(--surface);color:var(--text);
-  border-radius:9px;padding:6px 10px;font-size:12px;cursor:pointer;
-  display:inline-flex;align-items:center;gap:5px;transition:background .15s,border-color .15s;
-}
-.icon-btn:hover{background:var(--surface-2)}
-.toolbar{
-  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;flex-shrink:0;
-  background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);
-  padding:10px 14px;box-shadow:var(--shadow);
-}
-.lang-group{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
-.lang-label{font-size:12px;color:var(--muted);margin-right:2px}
-.lang-chip{
-  border:1px solid var(--border);background:transparent;color:var(--text);
-  border-radius:8px;padding:5px 10px;font-size:13px;cursor:pointer;transition:all .15s;
-}
-.lang-chip:hover{background:var(--surface-2)}
-.lang-chip.active{background:var(--accent);border-color:var(--accent);color:#fff}
-select.lang-select{
-  border:1px solid var(--border);background:var(--surface-2);color:var(--text);
-  border-radius:8px;padding:5px 10px;font-size:13px;outline:none;cursor:pointer;
-}
-.actions{display:flex;align-items:center;gap:8px}
-.btn-primary{
-  border:none;background:var(--accent);color:#fff;border-radius:9px;
-  padding:7px 16px;font-size:13px;font-weight:600;cursor:pointer;
-  display:inline-flex;align-items:center;gap:6px;transition:background .15s,opacity .15s;
-}
-.btn-primary:hover{background:var(--accent-hover)}
-.btn-primary:disabled{opacity:.55;cursor:not-allowed}
-.btn-stop{
-  border:1px solid var(--danger);background:transparent;color:var(--danger);
-  border-radius:9px;padding:6px 14px;font-size:13px;font-weight:600;cursor:pointer;display:none;
-}
-.btn-stop.show{display:inline-flex;align-items:center;gap:5px}
-.grid{
-  display:grid;grid-template-columns:1fr 1fr;grid-template-rows:minmax(0,1fr);
-  gap:14px;flex:1;min-height:0;overflow:hidden;
-}
-@media(max-width:760px){.grid{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr) minmax(0,1fr)}}
-.card{
-  background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);
-  box-shadow:var(--shadow);display:flex;flex-direction:column;min-height:0;overflow:hidden;
-}
-.card-head{
-  display:flex;align-items:center;justify-content:space-between;flex-shrink:0;
-  padding:10px 14px;border-bottom:1px solid var(--border);font-size:12px;color:var(--muted);
-}
-.card-tools{display:flex;align-items:center;gap:6px}
-.mini-btn{
-  border:none;background:transparent;color:var(--muted);font-size:12px;
-  padding:3px 7px;border-radius:6px;cursor:pointer;transition:background .15s,color .15s;
-}
-.mini-btn:hover{background:var(--surface-2);color:var(--text)}
-textarea{
-  flex:1;width:100%;height:100%;min-height:0;border:none;outline:none;resize:none;
-  background:transparent;color:var(--text);padding:16px;font:inherit;font-size:15px;line-height:1.7;
-  overflow-y:auto;scrollbar-width:thin;scrollbar-color:var(--border) transparent;
-}
-textarea::placeholder{color:var(--muted);opacity:.7}
-.output{
-  flex:1;min-height:0;padding:16px;font-size:15px;line-height:1.7;
-  white-space:pre-wrap;word-break:break-word;overflow-y:auto;
-  scrollbar-width:thin;scrollbar-color:var(--border) transparent;
-}
-textarea::-webkit-scrollbar,.output::-webkit-scrollbar{width:6px}
-textarea::-webkit-scrollbar-track,.output::-webkit-scrollbar-track{background:transparent}
-textarea::-webkit-scrollbar-thumb,.output::-webkit-scrollbar-thumb{background:var(--border);border-radius:999px}
-.output:not(.streaming) #result:empty::before{
-  content:"Translation will stream here…";color:var(--muted);opacity:.65;
-}
-.output.streaming #result::after{
-  content:"";
-  display:inline-block;width:2px;height:1.05em;background:var(--accent);
-  vertical-align:-.15em;margin-left:2px;animation:blink .9s steps(1) infinite;
-}
-@keyframes blink{50%{opacity:0}}
-footer{
-  display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;flex-shrink:0;
-  font-size:12px;color:var(--muted);padding:0 4px;
-}
-.stats{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
-.error{color:var(--danger)}
-.kbd{
-  font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;
-  padding:1px 5px;border-radius:5px;border:1px solid var(--border);background:var(--surface);
-}
-</style>
-</head>
-<body>
-<div class="shell">
-  <header>
-    <div class="brand">
-      <div class="logo">MT</div>
-      <div>
-        <div class="title">hymt.cpp</div>
-        <div class="subtitle">Local Streaming Translation</div>
-      </div>
-    </div>
-    <div class="header-right">
-      <span class="pill"><span id="statusDot" class="dot"></span><span id="modelInfo">Connecting…</span></span>
-      <button id="themeBtn" class="icon-btn" type="button" title="Toggle theme">Theme</button>
-    </div>
-  </header>
-
-  <div class="toolbar">
-    <div class="lang-group">
-      <span class="lang-label">Target</span>
-      <button class="lang-chip active" data-lang="English" type="button">English</button>
-      <button class="lang-chip" data-lang="Chinese" type="button">中文</button>
-      <button class="lang-chip" data-lang="Japanese" type="button">日本語</button>
-      <button class="lang-chip" data-lang="Korean" type="button">한국어</button>
-      <select id="langSelect" class="lang-select" aria-label="More languages">
-        <option value="Arabic">Arabic (العربية)</option>
-        <option value="Bengali">Bengali (বাংলা)</option>
-        <option value="Chinese">Chinese (中文)</option>
-        <option value="Dutch">Dutch (Nederlands)</option>
-        <option value="English" selected>English</option>
-        <option value="French">French (Français)</option>
-        <option value="German">German (Deutsch)</option>
-        <option value="Hindi">Hindi (हिन्दी)</option>
-        <option value="Indonesian">Indonesian (Bahasa Indonesia)</option>
-        <option value="Italian">Italian (Italiano)</option>
-        <option value="Japanese">Japanese (日本語)</option>
-        <option value="Korean">Korean (한국어)</option>
-        <option value="Malay">Malay (Bahasa Melayu)</option>
-        <option value="Persian">Persian (فارسی)</option>
-        <option value="Polish">Polish (Polski)</option>
-        <option value="Portuguese">Portuguese (Português)</option>
-        <option value="Russian">Russian (Русский)</option>
-        <option value="Spanish">Spanish (Español)</option>
-        <option value="Thai">Thai (ไทย)</option>
-        <option value="Turkish">Turkish (Türkçe)</option>
-        <option value="Urdu">Urdu (اردو)</option>
-        <option value="Vietnamese">Vietnamese (Tiếng Việt)</option>
-      </select>
-    </div>
-    <div class="actions">
-      <button id="stopBtn" class="btn-stop" type="button">Stop</button>
-      <button id="goBtn" class="btn-primary" type="button">Translate</button>
-    </div>
-  </div>
-
-  <main class="grid">
-    <section class="card">
-      <div class="card-head">
-        <span>Source</span>
-        <div class="card-tools">
-          <span id="charCount">0 chars</span>
-          <button id="clearBtn" class="mini-btn" type="button">Clear</button>
-        </div>
-      </div>
-      <textarea id="src" placeholder="Enter text to translate… (Ctrl+Enter)" autofocus></textarea>
-    </section>
-
-    <section class="card">
-      <div class="card-head">
-        <span id="outLabel">Translation · English</span>
-        <div class="card-tools">
-          <button id="swapBtn" class="mini-btn" type="button" title="Use translation as source">Use as Source</button>
-          <button id="copyBtn" class="mini-btn" type="button">Copy</button>
-        </div>
-      </div>
-      <div id="out" class="output"><div id="result" dir="auto"></div></div>
-    </section>
-  </main>
-
-  <footer>
-    <div id="stats" class="stats">Ready · Press <span class="kbd">Ctrl</span>+<span class="kbd">Enter</span> to translate</div>
-    <div class="stats">POST /v1/translate · SSE</div>
-  </footer>
-</div>
-)HYMT_HTML"
-R"HYMT_JS(<script>
-(() => {
-  const $ = id => document.getElementById(id);
-  const src = $('src'), out = $('out'), goBtn = $('goBtn'), stopBtn = $('stopBtn');
-  const langSelect = $('langSelect'), outLabel = $('outLabel'), stats = $('stats');
-  const charCount = $('charCount'), copyBtn = $('copyBtn'), clearBtn = $('clearBtn');
-  const swapBtn = $('swapBtn'), statusDot = $('statusDot'), modelInfo = $('modelInfo');
-  const themeBtn = $('themeBtn');
-  const chips = [...document.querySelectorAll('.lang-chip')];
-
-  let controller = null;
-  const result = $('result');
-  const outputText = document.createTextNode('');
-  result.appendChild(outputText);
-  let pending = '', frame = 0, follow = true;
-
-  // Follow new lines after layout, without forcing layout on every delta.
-  out.onscroll = () => { follow = out.scrollHeight - out.scrollTop - out.clientHeight < 60; };
-  new ResizeObserver(() => {
-    if (follow) out.scrollTop = out.scrollHeight;
-  }).observe(result);
-
-  function flushOutput() {
-    frame = 0;
-    if (pending) outputText.appendData(pending);
-    pending = '';
-  }
-
-  function resetOutput() {
-    controller?.abort();
-    controller = null;
-    cancelAnimationFrame(frame);
-    frame = 0;
-    pending = outputText.data = '';
-    follow = true;
-  }
-
-  function applyTheme(t) {
-    document.documentElement.dataset.theme = t;
-    themeBtn.textContent = t === 'dark' ? 'Light' : 'Dark';
-    localStorage.setItem('hymt_theme', t);
-  }
-  const initTheme = localStorage.getItem('hymt_theme') ||
-    (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
-  applyTheme(initTheme);
-  themeBtn.onclick = () => applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
-
-  function setLang(lang) {
-    langSelect.value = lang;
-    if (!langSelect.value) langSelect.value = 'English';
-    lang = langSelect.value;
-    localStorage.setItem('hymt_lang', lang);
-    outLabel.textContent = 'Translation · ' + lang;
-    chips.forEach(c => c.classList.toggle('active', c.dataset.lang === lang));
-  }
-  setLang(localStorage.getItem('hymt_lang') || 'English');
-  chips.forEach(c => c.onclick = () => setLang(c.dataset.lang));
-  langSelect.onchange = () => setLang(langSelect.value);
-
-  src.oninput = () => { charCount.textContent = src.value.length + ' chars'; };
-  clearBtn.onclick = () => {
-    src.value = ''; charCount.textContent = '0 chars';
-    if (controller) stats.textContent = 'Stopped';
-    resetOutput();
-    setBusy(false);
-    src.focus();
-  };
-  swapBtn.onclick = () => {
-    const lastResult = outputText.data + pending;
-    if (!lastResult) return;
-    src.value = lastResult; charCount.textContent = src.value.length + ' chars';
-    src.focus();
-  };
-  copyBtn.onclick = async () => {
-    const lastResult = outputText.data + pending;
-    if (!lastResult) return;
-    try {
-      await navigator.clipboard.writeText(lastResult);
-      copyBtn.textContent = 'Copied';
-      setTimeout(() => copyBtn.textContent = 'Copy', 1200);
-    } catch {}
-  };
-
-  async function loadHealth() {
-    try {
-      const r = await fetch('/health');
-      const d = await r.json();
-      statusDot.className = 'dot ok';
-      modelInfo.textContent = (d.model || 'hy-mt') + (d.simd ? ' · ' + d.simd : '');
-    } catch {
-      statusDot.className = 'dot err';
-      modelInfo.textContent = 'Offline';
-    }
-  }
-  loadHealth();
-
-  function setBusy(busy) {
-    out.classList.toggle('streaming', busy);
-    goBtn.disabled = busy;
-    stopBtn.classList.toggle('show', busy);
-  }
-
-  async function translate() {
-    const text = src.value.trim();
-    if (!text) { src.focus(); return; }
-    resetOutput();
-    const request = new AbortController();
-    controller = request;
-    setBusy(true);
-    stats.className = 'stats';
-    stats.textContent = 'Translating…';
-    const t0 = performance.now();
-
-    try {
-      const resp = await fetch('/v1/translate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, target_lang: langSelect.value, stream: true }),
-        signal: request.signal
-      });
-      if (!resp.ok) {
-        const errText = await resp.text();
-        throw new Error(errText || ('HTTP ' + resp.status));
-      }
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder('utf-8');
-      let buf = '';
-      let finalInfo = null;
-
-      while (true) {
-        const { value, done } = await reader.read();
-        if (controller !== request) return;
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        let idx;
-        while ((idx = buf.indexOf('\n\n')) !== -1) {
-          const block = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          for (const line of block.split('\n')) {
-            if (!line.startsWith('data: ')) continue;
-            const payload = line.slice(6).trim();
-            if (!payload || payload === '[DONE]') continue;
-            try {
-              const obj = JSON.parse(payload);
-              if (obj.delta) {
-                pending += obj.delta;
-                if (!frame) frame = requestAnimationFrame(flushOutput);
-              }
-              if (obj.done) finalInfo = obj;
-            } catch {}
-          }
-        }
-      }
-      const elapsed = ((performance.now() - t0) / 1000).toFixed(2);
-      if (finalInfo && finalInfo.timings && finalInfo.usage) {
-        const u = finalInfo.usage, tm = finalInfo.timings;
-        stats.textContent =
-          `In ${u.prompt_tokens} tok · Out ${u.completion_tokens} tok · ` +
-          `Prefill ${tm.prefill_tok_per_sec.toFixed(1)} tok/s · ` +
-          `Decode ${tm.decode_tok_per_sec.toFixed(1)} tok/s · ${elapsed}s`;
-        if (finalInfo.finish_reason === 'length') {
-          stats.className = 'stats error';
-          stats.textContent = 'Length limit reached. Translation may be incomplete. ' + stats.textContent;
-        }
-      } else {
-        stats.textContent = `Done in ${elapsed}s`;
-      }
-    } catch (e) {
-      if (controller !== request) return;
-      if (e.name === 'AbortError') {
-        stats.textContent = 'Stopped';
-      } else {
-        stats.className = 'stats error';
-        stats.textContent = 'Error: ' + (e.message || e);
-      }
-    } finally {
-      if (controller === request) {
-        cancelAnimationFrame(frame);
-        flushOutput();
-        controller = null;
-        setBusy(false);
-      }
-    }
-  }
-
-  goBtn.onclick = translate;
-  stopBtn.onclick = () => { if (controller) controller.abort(); };
-  src.addEventListener('keydown', e => {
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); translate(); }
-  });
-})();
-</script>
-</body>
-</html>
-)HYMT_JS";
-
-void SendHtmlResponse(SocketFd fd, const char* html, size_t len) {
-  std::ostringstream oss;
-  oss << "HTTP/1.1 200 OK\r\n"
-      << "Content-Type: text/html; charset=utf-8\r\n"
-      << "Content-Length: " << len << "\r\n"
-      << "Cache-Control: no-cache\r\n"
-      << "Connection: close\r\n\r\n";
-  std::string hdr = oss.str();
-  if (SendStr(fd, hdr)) {
-    SendAll(fd, html, len);
-  }
-}
-
-void SendError(SocketFd fd, int status, const char* status_text, const std::string& msg) {
+void SendError(SocketFd fd, int status, const char* status_text, std::string_view msg) {
   std::string body = "{\"error\":{\"message\":" + hymt_json::Quote(msg) +
                      ",\"type\":\"invalid_request_error\"}}";
   SendJsonResponse(fd, status, status_text, body);
 }
 
 bool SendSseHeaders(SocketFd fd) {
-  static const char kHeaders[] =
-      "HTTP/1.1 200 OK\r\n"
-      "Content-Type: text/event-stream; charset=utf-8\r\n"
-      "Cache-Control: no-cache\r\n"
-      "Access-Control-Allow-Origin: *\r\n"
-      "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-      "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-      "Connection: close\r\n\r\n";
-  return SendAll(fd, kHeaders, sizeof(kHeaders) - 1);
+  return SendAll(fd, std::string("HTTP/1.1 200 OK\r\n"
+                                 "Content-Type: text/event-stream; charset=utf-8\r\n"
+                                 "Cache-Control: no-cache\r\n") +
+                         kCors + "Connection: close\r\n\r\n");
 }
 
 bool SendSseData(SocketFd fd, const std::string& payload) {
-  std::string frame = "data: " + payload + "\n\n";
-  return SendStr(fd, frame);
+  return SendAll(fd, "data: " + payload + "\n\n");
 }
 
 struct HttpRequest {
@@ -848,160 +398,151 @@ struct HttpRequest {
   std::string body;
 };
 
-static std::string ToLowerAscii(std::string s) {
-  for (char& c : s) {
-    if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
-  }
-  return s;
-}
-
 bool ReadHttpRequest(SocketFd fd, HttpRequest& req) {
   constexpr size_t kMaxHeaderBytes = 64 * 1024;
   constexpr size_t kMaxBodyBytes = 4 * 1024 * 1024;
   std::string buf;
-  buf.reserve(4096);
-  char tmp[4096];
-
-  size_t header_end = std::string::npos;
-  while (header_end == std::string::npos) {
+  auto receive = [&] {
+    char tmp[4096];
     auto n = ::recv(fd, tmp, sizeof(tmp), 0);
     if (n <= 0) return false;
     buf.append(tmp, static_cast<size_t>(n));
-    header_end = buf.find("\r\n\r\n");
-    if (buf.size() > kMaxHeaderBytes && header_end == std::string::npos) return false;
+    return buf.size() <= kMaxBodyBytes + kMaxHeaderBytes;
+  };
+
+  size_t end;
+  while ((end = buf.find("\r\n\r\n")) == std::string::npos) {
+    if (buf.size() > kMaxHeaderBytes || !receive()) return false;
   }
+  if (end > kMaxHeaderBytes) return false;
 
-  std::string header_part = buf.substr(0, header_end);
-  size_t line_end = header_part.find("\r\n");
-  std::string req_line = (line_end == std::string::npos) ? header_part : header_part.substr(0, line_end);
+  std::istringstream headers(buf.substr(0, end));
+  std::string line;
+  if (!std::getline(headers, line)) return false;
+  std::istringstream request_line(line);
+  if (!(request_line >> req.method >> req.path)) return false;
+  if (auto q = req.path.find('?'); q != std::string::npos) req.path.resize(q);
 
-  std::istringstream rl(req_line);
-  if (!(rl >> req.method >> req.path)) return false;
-  // Strip query string if present
-  size_t qpos = req.path.find('?');
-  if (qpos != std::string::npos) req.path.resize(qpos);
+  auto parse_size = [](std::string_view text, int base, size_t& size) {
+    const char* last = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), last, size, base);
+    return ec == std::errc{} && ptr == last;
+  };
 
-  size_t content_length = 0;
-  bool has_content_length = false;
-  bool is_chunked = false;
-  bool expect_continue = false;
-  size_t pos = (line_end == std::string::npos) ? header_part.size() : line_end + 2;
-  while (pos < header_part.size()) {
-    size_t next = header_part.find("\r\n", pos);
-    std::string line = (next == std::string::npos)
-                           ? header_part.substr(pos)
-                           : header_part.substr(pos, next - pos);
-    pos = (next == std::string::npos) ? header_part.size() : next + 2;
-    size_t colon = line.find(':');
-    if (colon != std::string::npos) {
-      std::string k = ToLowerAscii(line.substr(0, colon));
-      std::string v = ToLowerAscii(line.substr(colon + 1));
-      if (k == "content-length") {
-        content_length = static_cast<size_t>(std::strtoull(v.c_str(), nullptr, 10));
-        has_content_length = true;
-      } else if (k == "transfer-encoding" && v.find("chunked") != std::string::npos) {
-        is_chunked = true;
-      } else if (k == "expect" && v.find("100-continue") != std::string::npos) {
-        expect_continue = true;
-      }
+  size_t length = 0;
+  bool has_length = false, chunked = false, expect_continue = false;
+  while (std::getline(headers, line)) {
+    const size_t colon = line.find(':');
+    if (colon == std::string::npos) return false;
+    for (char& c : line) {
+      if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    }
+    std::string_view key(line.data(), colon);
+    std::string_view value(line);
+    value.remove_prefix(colon + 1);
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+      value.remove_prefix(1);
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t' || value.back() == '\r'))
+      value.remove_suffix(1);
+    if (key == "content-length") {
+      if (has_length || !parse_size(value, 10, length) || length > kMaxBodyBytes) return false;
+      has_length = true;
+    } else if (key == "transfer-encoding") {
+      if (chunked || value != "chunked") return false;
+      chunked = true;
+    } else if (key == "expect") {
+      expect_continue = value == "100-continue";
     }
   }
+  if (chunked && has_length) return false;
+  if (expect_continue && !SendAll(fd, "HTTP/1.1 100 Continue\r\n\r\n")) return false;
 
-  if (expect_continue) {
-    static const char kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
-    SendAll(fd, kContinue, sizeof(kContinue) - 1);
-  }
-
-  std::string raw = buf.substr(header_end + 4);
-  if (is_chunked) {
-    req.body.clear();
-    size_t cursor = 0;
-    auto ensure = [&](size_t need) -> bool {
-      while (raw.size() - cursor < need) {
-        auto n = ::recv(fd, tmp, sizeof(tmp), 0);
-        if (n <= 0) return false;
-        raw.append(tmp, static_cast<size_t>(n));
-        if (raw.size() > kMaxBodyBytes + 65536) return false;
-      }
-      return true;
-    };
-    while (true) {
-      size_t crlf = raw.find("\r\n", cursor);
-      while (crlf == std::string::npos) {
-        auto n = ::recv(fd, tmp, sizeof(tmp), 0);
-        if (n <= 0) return false;
-        raw.append(tmp, static_cast<size_t>(n));
-        if (raw.size() > kMaxBodyBytes + 65536) return false;
-        crlf = raw.find("\r\n", cursor);
-      }
-      std::string hex_len = raw.substr(cursor, crlf - cursor);
-      size_t chunk_len = static_cast<size_t>(std::strtoull(hex_len.c_str(), nullptr, 16));
-      cursor = crlf + 2;
-      if (chunk_len == 0) break;
-      if (req.body.size() + chunk_len > kMaxBodyBytes) return false;
-      if (!ensure(chunk_len + 2)) return false;
-      req.body.append(raw, cursor, chunk_len);
-      cursor += chunk_len + 2;
+  buf.erase(0, end + 4);
+  if (!chunked) {
+    while (buf.size() < length) {
+      if (!receive()) return false;
     }
+    buf.resize(length);
+    req.body = std::move(buf);
     return true;
   }
 
-  if (content_length > kMaxBodyBytes) return false;
-  if (!has_content_length) {
-    req.body.clear();
-    return true;
+  for (size_t cursor = 0;;) {
+    while ((end = buf.find("\r\n", cursor)) == std::string::npos) {
+      if (buf.size() - cursor > kMaxHeaderBytes || !receive()) return false;
+    }
+    const std::string_view size_line(buf.data() + cursor, end - cursor);
+    size_t chunk;
+    if (!parse_size(size_line.substr(0, size_line.find(';')), 16, chunk)) return false;
+    if (!chunk) return true;
+    if (chunk > kMaxBodyBytes - req.body.size()) return false;
+    cursor = end + 2;
+    while (buf.size() - cursor < chunk + 2) {
+      if (!receive()) return false;
+    }
+    if (buf.compare(cursor + chunk, 2, "\r\n") != 0) return false;
+    req.body.append(buf, cursor, chunk);
+    cursor += chunk + 2;
   }
-
-  req.body = std::move(raw);
-  while (req.body.size() < content_length) {
-    size_t need = std::min<size_t>(sizeof(tmp), content_length - req.body.size());
-    auto n = ::recv(fd, tmp, static_cast<int>(need), 0);
-    if (n <= 0) return false;
-    req.body.append(tmp, static_cast<size_t>(n));
-  }
-  if (req.body.size() > content_length) req.body.resize(content_length);
-  return true;
 }
 
 struct ServerContext {
-  hymt::Engine engine;
-  hymt::ModelInfo info;
+  hymt_engine_t* engine = nullptr;
+  hymt_cancel_t* shutdown = nullptr;
   std::string model_id;
-
-  const char* FinishReason(const hymt::GenerateStats& stats) const {
-    return stats.finish_reason == hymt::FinishReason::Length ? "length" : "stop";
-  }
-
   std::atomic<uint64_t> req_counter{0};
+
+  ~ServerContext() {
+    hymt_cancel_release(shutdown);
+    hymt_engine_release(engine);
+  }
 };
 
-hymt::GenerateOptions ParseGenOptions(const hymt_json::Value& j) {
-  hymt::GenerateOptions opts;
-  opts.max_new_tokens = j.GetInt("max_tokens", opts.max_new_tokens);
-  opts.temperature = static_cast<float>(j.GetDouble("temperature", 0.0));
-  opts.top_k = j.GetInt("top_k", 20);
-  opts.top_p = static_cast<float>(j.GetDouble("top_p", 0.8));
-  opts.repetition_penalty = static_cast<float>(j.GetDouble("repetition_penalty", 1.05));
-  opts.seed = static_cast<uint64_t>(j.GetInt("seed", 42));
-  return opts;
+int StartupError(hymt_status_t* status) {
+  std::cerr << hymt_status_message(status) << "\n";
+  hymt_status_release(status);
+  return 1;
 }
 
-std::string FormatUsageJson(const hymt::GenerateStats& st) {
+struct Stream {
+  SocketFd fd;
+  std::string_view chat_prefix;
+};
+
+int32_t HYMT_CALL SendChunk(const char* data, size_t len, void* user) {
+  const auto& stream = *static_cast<Stream*>(user);
+  const auto piece = hymt_json::Quote({data, len});
+  if (stream.chat_prefix.empty()) return SendSseData(stream.fd, "{\"delta\":" + piece + "}");
+  return SendSseData(stream.fd, std::string(stream.chat_prefix) + "\"delta\":{\"content\":" +
+                                piece + "},\"finish_reason\":null}]}");
+}
+
+void SendInferenceError(SocketFd fd, bool stream, hymt_status_t* status) {
+  const char* message = hymt_status_message(status);
+  if (stream) {
+    SendSseData(fd, "{\"error\":{\"message\":" + hymt_json::Quote(message) + "}}");
+    SendSseData(fd, "[DONE]");
+  } else {
+    const bool invalid = hymt_status_code(status) == HYMT_ERR_INVALID_ARG;
+    SendError(fd, invalid ? 400 : 500, invalid ? "Bad Request" : "Internal Server Error", message);
+  }
+  hymt_status_release(status);
+}
+
+std::string FormatUsageJson(const hymt_result_t* output) {
+  const int prompt = hymt_result_prompt_tokens(output);
+  const int generated = hymt_result_generated_tokens(output);
   std::ostringstream oss;
-  oss << "{\"prompt_tokens\":" << st.prompt_tokens
-      << ",\"completion_tokens\":" << st.generated_tokens
-      << ",\"total_tokens\":" << (st.prompt_tokens + st.generated_tokens) << "}";
+  oss << "{\"prompt_tokens\":" << prompt << ",\"completion_tokens\":" << generated
+      << ",\"total_tokens\":" << (prompt + generated) << "}";
   return oss.str();
 }
 
-std::string FormatTimingsJson(const hymt::GenerateStats& st) {
-  char buf[256];
-  std::snprintf(buf, sizeof(buf),
-                "{\"prefill_ms\":%.2f,\"decode_ms\":%.2f,"
-                "\"prefill_tok_per_sec\":%.2f,\"decode_tok_per_sec\":%.2f}",
-                st.prefill_ms, st.decode_ms,
-                st.prefill_tok_per_sec(), st.decode_tok_per_sec());
-  return std::string(buf);
+using Clock = std::chrono::steady_clock;
+
+std::string FormatTimingsJson(Clock::time_point start) {
+  const std::chrono::duration<double, std::milli> elapsed = Clock::now() - start;
+  return "{\"total_ms\":" + std::to_string(elapsed.count()) + "}";
 }
 
 // Format OpenAI messages[] array using exact Hy-MT chat_template
@@ -1015,8 +556,8 @@ std::string FormatOpenAiMessages(const std::vector<hymt_json::Value>& messages) 
     idx = 1;
   }
   for (; idx < messages.size(); ++idx) {
-    const std::string role = messages[idx].GetString("role");
-    const std::string content = messages[idx].GetString("content");
+    const auto role = messages[idx].GetString("role");
+    const auto content = messages[idx].GetString("content");
     if (role == "user") {
       prompt.append("<｜hy_User｜>");
       prompt.append(content);
@@ -1030,202 +571,157 @@ std::string FormatOpenAiMessages(const std::vector<hymt_json::Value>& messages) 
   return prompt;
 }
 
-void HandleTranslate(SocketFd fd, ServerContext& ctx, const hymt_json::Value& req) {
-  const std::string text = req.GetString("text");
-  if (text.empty()) {
-    SendError(fd, 400, "Bad Request", "Missing required field: text");
-    return;
+void HandleInference(SocketFd fd, ServerContext& ctx, const hymt_json::Value& req, bool chat) {
+  using hymt_json::Quote;
+  const bool stream = req.GetBool("stream");
+  std::unique_ptr<hymt_generate_options_t, decltype(&hymt_generate_options_release)>
+      owned_options(nullptr, hymt_generate_options_release);
+  auto get_options = [&]() -> hymt_generate_options_t* {
+    if (!owned_options) {
+      hymt_generate_options_t* raw = nullptr;
+      if (auto* error = hymt_generate_options_create(&raw)) {
+        SendInferenceError(fd, false, error);
+        return nullptr;
+      }
+      owned_options.reset(raw);
+    }
+    return owned_options.get();
+  };
+  if (const auto* v = req.Find("max_tokens"); v && v->type != hymt_json::Type::Null) {
+    if (!v->is_number() || v->num < -1 || v->num > INT32_MAX || v->num != std::trunc(v->num))
+      return SendError(fd, 400, "Bad Request", "Invalid max_tokens");
+    auto* options = get_options();
+    if (!options) return;
+    hymt_generate_options_set_max_new_tokens(options, static_cast<int32_t>(v->num));
   }
-  const std::string target_lang = req.GetString("target_lang", "English");
-  const bool stream = req.GetBool("stream", false);
-  const hymt::GenerateOptions opts = ParseGenOptions(req);
+  if (const auto* v = req.Find("temperature"); v && v->type != hymt_json::Type::Null) {
+    const float t = v->is_number() ? static_cast<float>(v->num) : -1.0f;
+    if (!v->is_number() || v->num < 0 || v->num > std::numeric_limits<float>::max() ||
+        (t > 0 && !std::isfinite(1.0f / t)))
+      return SendError(fd, 400, "Bad Request", "Invalid temperature");
+    auto* options = get_options();
+    if (!options) return;
+    hymt_generate_options_set_temperature(options, t);
+  }
 
-  if (!stream) {
-    auto res = ctx.engine.Translate(text, target_lang, opts);
-    if (!res) {
-      const int code = res.code() == hymt::ErrorCode::InvalidArg ? 400 : 500;
-      SendError(fd, code, code == 400 ? "Bad Request" : "Internal Server Error",
-                std::string(res.message()));
-      return;
-    }
-    std::string body = "{\"translation\":" + hymt_json::Quote(res->text) +
-                       ",\"finish_reason\":" + hymt_json::Quote(ctx.FinishReason(res->stats)) +
-                       ",\"usage\":" + FormatUsageJson(res->stats) +
-                       ",\"timings\":" + FormatTimingsJson(res->stats) + "}";
-    SendJsonResponse(fd, 200, "OK", body);
+  std::string prompt, chat_prefix;
+  std::string_view input, target;
+  if (chat) {
+    const auto* messages = req.Find("messages");
+    if (!messages || !messages->is_array() || messages->arr.empty())
+      return SendError(fd, 400, "Bad Request",
+                       "Missing required field: messages (non-empty array)");
+    prompt = FormatOpenAiMessages(messages->arr);
+    input = prompt;
+    chat_prefix = "{\"id\":\"chatcmpl-hymt-" + std::to_string(++ctx.req_counter) +
+                  "\",\"object\":\"chat.completion" + (stream ? ".chunk" : "") +
+                  "\",\"created\":" + std::to_string(std::time(nullptr)) +
+                  ",\"model\":" + Quote(ctx.model_id) + ",\"choices\":[{\"index\":0,";
   } else {
-    if (!SendSseHeaders(fd)) return;
-    bool client_ok = true;
-    auto stats = ctx.engine.Translate(
-        text, target_lang,
-        [&](std::string_view piece) -> bool {
-          if (!piece.empty() && !SendSseData(fd, "{\"delta\":" + hymt_json::Quote(piece) + "}")) {
-            client_ok = false;
-            return false;
-          }
-          return true;
-        },
-        opts);
-    if (client_ok) {
-      SendSseData(fd, "{\"done\":true,\"finish_reason\":" +
-                          hymt_json::Quote(ctx.FinishReason(*stats)) +
-                          ",\"usage\":" + FormatUsageJson(*stats) +
-                          ",\"timings\":" + FormatTimingsJson(*stats) + "}");
-      SendSseData(fd, "[DONE]");
-    }
+    input = req.GetString("text");
+    if (input.empty()) return SendError(fd, 400, "Bad Request", "Missing required field: text");
+    target = req.GetString("target_lang", "English");
+    if (target.empty()) return SendError(fd, 400, "Bad Request", "Invalid target_lang");
   }
+
+  hymt_run_options_t* run_options = nullptr;
+  if (auto* error = hymt_run_options_create(&run_options))
+    return SendInferenceError(fd, false, error);
+  std::unique_ptr<hymt_run_options_t, decltype(&hymt_run_options_release)>
+      owned_run_options(run_options, hymt_run_options_release);
+
+  if (stream) {
+    if (!SendSseHeaders(fd)) return;
+    if (chat &&
+        !SendSseData(fd,
+                     chat_prefix + "\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}"))
+      return;
+  }
+
+  Stream sink{fd, chat_prefix};
+  hymt_run_options_set_cancel(run_options, ctx.shutdown);
+  if (stream) hymt_run_options_set_stream(run_options, SendChunk, &sink);
+  hymt_result_t* result = nullptr;
+  const auto start = Clock::now();
+  auto* status = chat
+      ? hymt_generate(ctx.engine, input.data(), input.size(), owned_options.get(), run_options,
+                      &result)
+      : hymt_translate(ctx.engine, input.data(), input.size(), target.data(), target.size(),
+                       owned_options.get(), run_options, &result);
+  if (status) return SendInferenceError(fd, stream, status);
+  std::unique_ptr<hymt_result_t, decltype(&hymt_result_release)> owned_result(result, hymt_result_release);
+  const auto reason = hymt_result_finish_reason(result);
+  if (reason == HYMT_FINISH_CANCELLED) return;
+  size_t len = 0;
+  const char* data = hymt_result_text(result, &len);
+  const std::string_view text(data, len);
+
+  std::string body;
+  if (chat) {
+    body = chat_prefix +
+           (stream ? "\"delta\":{}"
+                   : "\"message\":{\"role\":\"assistant\",\"content\":" + Quote(text) + "}");
+  } else {
+    body = stream ? "{\"done\":true" : "{\"translation\":" + Quote(text);
+  }
+  body += ",\"finish_reason\":" + Quote(reason == HYMT_FINISH_LENGTH ? "length" : "stop");
+  if (chat) body += "}]";
+  body += ",\"usage\":" + FormatUsageJson(result) + ",\"timings\":" + FormatTimingsJson(start) + "}";
+  if (!stream) return SendJsonResponse(fd, 200, "OK", body);
+  if (SendSseData(fd, body)) SendSseData(fd, "[DONE]");
 }
 
-void HandleChatCompletions(SocketFd fd, ServerContext& ctx, const hymt_json::Value& req) {
-  const hymt_json::Value* msgs = req.Find("messages");
-  if (!msgs || !msgs->is_array() || msgs->arr.empty()) {
-    SendError(fd, 400, "Bad Request", "Missing required field: messages (non-empty array)");
-    return;
-  }
-
-  const bool stream = req.GetBool("stream", false);
-  const hymt::GenerateOptions opts = ParseGenOptions(req);
-  const std::string prompt_str = FormatOpenAiMessages(msgs->arr);
-  auto encoded = ctx.engine.Encode(prompt_str, true);
-  const auto& prompt_ids = *encoded;
-
-  const uint64_t id_num = ++ctx.req_counter;
-  const int64_t created = static_cast<int64_t>(std::time(nullptr));
-  const std::string cmpl_id = "chatcmpl-hymt-" + std::to_string(id_num);
-
-  if (!stream) {
-    auto res = ctx.engine.GenerateTokens(prompt_ids, opts);
-    if (!res) {
-      const int code = res.code() == hymt::ErrorCode::InvalidArg ? 400 : 500;
-      SendError(fd, code, code == 400 ? "Bad Request" : "Internal Server Error",
-                std::string(res.message()));
-      return;
-    }
-    auto content = ctx.engine.Decode(res->tokens);
-    const char* finish_reason = ctx.FinishReason(res->stats);
-
-    std::ostringstream oss;
-    oss << "{\"id\":" << hymt_json::Quote(cmpl_id)
-        << ",\"object\":\"chat.completion\""
-        << ",\"created\":" << created
-        << ",\"model\":" << hymt_json::Quote(ctx.model_id)
-        << ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
-        << hymt_json::Quote(*content) << "},\"finish_reason\":\"" << finish_reason << "\"}]"
-        << ",\"usage\":" << FormatUsageJson(res->stats)
-        << ",\"timings\":" << FormatTimingsJson(res->stats) << "}";
-    SendJsonResponse(fd, 200, "OK", oss.str());
-  } else {
-    if (!SendSseHeaders(fd)) return;
-
-    auto send_chunk = [&](const std::string& delta_json, const std::string& finish_json,
-                          const std::string& extra = "") -> bool {
-      std::ostringstream oss;
-      oss << "{\"id\":" << hymt_json::Quote(cmpl_id)
-          << ",\"object\":\"chat.completion.chunk\""
-          << ",\"created\":" << created
-          << ",\"model\":" << hymt_json::Quote(ctx.model_id)
-          << ",\"choices\":[{\"index\":0,\"delta\":" << delta_json
-          << ",\"finish_reason\":" << finish_json << "}]" << extra << "}";
-      return SendSseData(fd, oss.str());
-    };
-
-    if (!send_chunk("{\"role\":\"assistant\"}", "null")) return;
-
-    bool client_ok = true;
-    auto stats = ctx.engine.GenerateTokens(
-        prompt_ids,
-        [&](std::string_view piece) -> bool {
-          if (!piece.empty() && !send_chunk("{\"content\":" + hymt_json::Quote(piece) + "}", "null")) {
-            client_ok = false;
-            return false;
-          }
-          return true;
-        },
-        opts);
-
-    if (client_ok) {
-      const char* finish_reason = ctx.FinishReason(*stats);
-      send_chunk("{}", std::string("\"") + finish_reason + "\"",
-                 ",\"usage\":" + FormatUsageJson(*stats));
-      SendSseData(fd, "[DONE]");
-    }
-  }
-}
-
-void HandleClient(SocketFd fd, ServerContext* ctx) {
+void HandleClient(SocketFd fd, ServerContext& ctx) {
   HttpRequest req;
-  if (!ReadHttpRequest(fd, req)) {
-    CloseSocket(fd);
-    return;
-  }
+  if (!ReadHttpRequest(fd, req)) return;
 
   if (req.method == "OPTIONS") {
-    static const char kCors[] =
-        "HTTP/1.1 204 No Content\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-        "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
-        "Connection: close\r\n\r\n";
-    SendAll(fd, kCors, sizeof(kCors) - 1);
-    CloseSocket(fd);
+    SendAll(fd, std::string("HTTP/1.1 204 No Content\r\n") + kCors + "Connection: close\r\n\r\n");
     return;
   }
 
   if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
-    SendHtmlResponse(fd, kWebUiHtml, sizeof(kWebUiHtml) - 1);
-    CloseSocket(fd);
+    static const std::string header =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " +
+        std::to_string(sizeof(kWebUiHtml) - 1) +
+        "\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+    if (SendAll(fd, header)) SendAll(fd, kWebUiHtml);
     return;
   }
 
   if (req.method == "GET" && req.path == "/health") {
-    std::string body = "{\"status\":\"ok\",\"model\":" + hymt_json::Quote(ctx->model_id) +
-                       ",\"architecture\":" + hymt_json::Quote(ctx->info.architecture) +
-                       ",\"simd\":" + hymt_json::Quote(ctx->engine.SimdTargetName()) + "}";
+    std::string body = "{\"status\":\"ok\",\"model\":" + hymt_json::Quote(ctx.model_id) + "}";
     SendJsonResponse(fd, 200, "OK", body);
-    CloseSocket(fd);
     return;
   }
 
   if (req.method == "GET" && req.path == "/v1/models") {
-    std::string body = "{\"object\":\"list\",\"data\":[{\"id\":" +
-                       hymt_json::Quote(ctx->model_id) +
+    std::string body = "{\"object\":\"list\",\"data\":[{\"id\":" + hymt_json::Quote(ctx.model_id) +
                        ",\"object\":\"model\",\"owned_by\":\"tencent-hunyuan\"}]}";
     SendJsonResponse(fd, 200, "OK", body);
-    CloseSocket(fd);
     return;
   }
 
   if (req.method == "POST" && (req.path == "/v1/translate" || req.path == "/v1/chat/completions")) {
     hymt_json::Value jreq;
-    if (!hymt_json::Parse(req.body, jreq) || !jreq.is_object()) {
+    if (!hymt_json::Parser(req.body).Parse(jreq) || !jreq.is_object()) {
       SendError(fd, 400, "Bad Request", "Invalid JSON request body");
-      CloseSocket(fd);
       return;
     }
-    if (req.path == "/v1/translate") {
-      HandleTranslate(fd, *ctx, jreq);
-    } else {
-      HandleChatCompletions(fd, *ctx, jreq);
-    }
-    CloseSocket(fd);
-    return;
+    return HandleInference(fd, ctx, jreq, req.path == "/v1/chat/completions");
   }
 
   SendError(fd, 404, "Not Found", "Unknown endpoint: " + req.path);
-  CloseSocket(fd);
 }
 
-void PrintUsage(const char* prog) {
+void PrintUsage(std::string_view prog) {
   std::cerr << "Usage: " << prog << " -m <model.gguf> [options]\n"
             << "Options:\n"
             << "  -m, --model <path>     Path to Hy-MT GGUF model (required)\n"
             << "  --host <ip>            Bind host address (default: 127.0.0.1)\n"
             << "  --port <N>             Listen port (default: 8080)\n"
             << "  -j, --threads <N>      CPU inference threads (default: auto)\n"
-            << "  --ctx <N>              Max context length per request (default: "
-            << hymt::EngineOptions{}.max_context << ")\n"
-            << "  --max-batch <N>        Max concurrent batched requests (default: "
-            << hymt::EngineOptions{}.max_batch << ")\n";
+            << "  --ctx <N>              Max context length per request\n";
 }
 
 std::string ExtractModelId(const std::string& path) {
@@ -1239,70 +735,77 @@ std::string ExtractModelId(const std::string& path) {
 
 }  // namespace
 
-int main(int argc, char** argv) {
-  std::vector<std::string> args;
 #ifdef _WIN32
+int main() {
   SetConsoleOutputCP(CP_UTF8);
-  SetConsoleCP(CP_UTF8);
-  int wargc = 0;
-  LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
-  if (wargv) {
-    args.reserve(static_cast<size_t>(wargc));
-    for (int i = 0; i < wargc; ++i) {
-      int len = WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, nullptr, 0, nullptr, nullptr);
-      std::string s(len > 0 ? static_cast<size_t>(len - 1) : 0, '\0');
-      if (len > 1) WideCharToMultiByte(CP_UTF8, 0, wargv[i], -1, &s[0], len, nullptr, nullptr);
-      args.push_back(std::move(s));
+  int argc;
+  auto wide = CommandLineToArgvW(GetCommandLineW(), &argc);
+  if (!wide) return 1;
+  std::vector<std::string> argv(argc);
+  for (int i = 0; i < argc; ++i) {
+    const int size = WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, nullptr, 0, nullptr, nullptr);
+    argv[i].resize(size);
+    if (!size || !WideCharToMultiByte(CP_UTF8, 0, wide[i], -1, argv[i].data(), size, nullptr, nullptr)) {
+      LocalFree(wide);
+      return 1;
     }
-    LocalFree(wargv);
-  } else {
-    for (int i = 0; i < argc; ++i) args.emplace_back(argv[i]);
+    argv[i].pop_back();
   }
+  LocalFree(wide);
 #else
-  for (int i = 0; i < argc; ++i) args.emplace_back(argv[i]);
+int main(int argc, char** argv) {
 #endif
-
   std::string model_path;
   std::string host = "127.0.0.1";
   int port = 8080;
-  hymt::EngineOptions eng_opts;
+  hymt_engine_options_t* options = nullptr;
+  if (auto* error = hymt_engine_options_create(&options)) return StartupError(error);
+  std::unique_ptr<hymt_engine_options_t, decltype(&hymt_engine_options_release)>
+      owned_options(options, hymt_engine_options_release);
 
-  for (size_t i = 1; i < args.size(); ++i) {
-    const std::string& arg = args[i];
-    auto need_val = [&](const char* name) -> const std::string& {
-      if (i + 1 >= args.size()) {
-        std::cerr << "Missing value for " << name << "\n";
-        std::exit(1);
-      }
-      return args[++i];
-    };
-    if (arg == "-m" || arg == "--model") model_path = need_val("-m");
-    else if (arg == "--host") host = need_val("--host");
-    else if (arg == "--port") port = std::atoi(need_val("--port").c_str());
-    else if (arg == "-j" || arg == "--threads") eng_opts.num_threads = std::atoi(need_val("-j").c_str());
-    else if (arg == "--ctx") eng_opts.max_context = std::atoi(need_val("--ctx").c_str());
-    else if (arg == "--max-batch") eng_opts.max_batch = std::atoi(need_val("--max-batch").c_str());
-    else if (arg == "-h" || arg == "--help") { PrintUsage(args[0].c_str()); return 0; }
-    else {
-      std::cerr << "Unknown argument: " << arg << "\n";
-      PrintUsage(args[0].c_str());
+  for (int i = 1; i < argc; i += 2) {
+    const std::string_view arg = argv[i];
+    if (arg == "-h" || arg == "--help") {
+      PrintUsage(argv[0]);
+      return 0;
+    }
+    if (i + 1 == argc || std::string_view(argv[i + 1]).empty()) {
+      std::cerr << "Expected a value for " << arg << "\n";
       return 1;
+    }
+    const std::string_view value = argv[i + 1];
+    if (arg == "-m" || arg == "--model") {
+      model_path = value;
+    } else if (arg == "--host") {
+      host = value;
+    } else {
+      char* end;
+      errno = 0;
+      const long n = std::strtol(value.data(), &end, 10);
+      const bool valid = !errno && end == value.data() + value.size() && n >= 0 && n <= INT32_MAX;
+      if (valid && arg == "--port" && n > 0 && n <= 65535) {
+        port = static_cast<int>(n);
+      } else if (valid && (arg == "-j" || arg == "--threads")) {
+        hymt_engine_options_set_num_threads(options, static_cast<int32_t>(n));
+      } else if (valid && arg == "--ctx") {
+        hymt_engine_options_set_max_context(options, static_cast<int32_t>(n));
+      } else {
+        std::cerr << "Unknown option or invalid value for " << arg << "\n";
+        return 1;
+      }
     }
   }
 
   if (model_path.empty()) {
-    PrintUsage(args[0].c_str());
+    PrintUsage(argv[0]);
     return 1;
   }
 
   ServerContext ctx;
-  auto loaded = hymt::Engine::Load(model_path, eng_opts);
-  if (!loaded) {
-    std::cerr << "Failed to load model: " << loaded.message() << "\n";
-    return 1;
-  }
-  ctx.engine = std::move(*loaded);
-  ctx.info = ctx.engine.Info();
+  if (auto* error = hymt_engine_load(model_path.c_str(), options, &ctx.engine))
+    return StartupError(error);
+  owned_options.reset();
+  if (auto* error = hymt_cancel_create(&ctx.shutdown)) return StartupError(error);
   ctx.model_id = ExtractModelId(model_path);
 
 #ifdef _WIN32
@@ -1344,36 +847,48 @@ int main(int argc, char** argv) {
   }
 
   g_listen_fd.store(lfd);
+#ifndef _WIN32
+  std::signal(SIGPIPE, SIG_IGN);
+#endif
   std::signal(SIGINT, HandleSignal);
   std::signal(SIGTERM, HandleSignal);
 
-  const auto simd = ctx.engine.SimdTargetName();
   std::fprintf(stderr,
-               "[hymt_server] Loaded %s (%.*s) | SIMD=%.*s | max_batch=%d\n"
+               "[hymt_server] Loaded %s | simd=%s\n"
                "[hymt_server] Web UI:    http://%s:%d/\n"
                "[hymt_server] Endpoints: GET /, GET /health, GET /v1/models, POST /v1/translate, POST /v1/chat/completions\n",
-               ctx.model_id.c_str(), static_cast<int>(ctx.info.architecture.size()),
-               ctx.info.architecture.data(), static_cast<int>(simd.size()), simd.data(),
-               std::max(1, eng_opts.max_batch), host.c_str(), port);
+               ctx.model_id.c_str(), hymt_runtime_backend(), host.c_str(), port);
   std::fflush(stderr);
 
-  while (g_running.load()) {
-    sockaddr_in caddr{};
-#ifdef _WIN32
-    int clen = sizeof(caddr);
-#else
-    socklen_t clen = sizeof(caddr);
-#endif
-    SocketFd cfd = ::accept(lfd, reinterpret_cast<sockaddr*>(&caddr), &clen);
-    if (cfd == kInvalidSocket) {
-      if (!g_running.load()) break;
-      continue;
-    }
-    std::thread(HandleClient, cfd, &ctx).detach();
+  // Register before launching so shutdown cannot miss a client borrowing ctx.
+  std::mutex mu;
+  std::condition_variable drained;
+  std::set<SocketFd> clients;
+  while (g_listen_fd.load() != kInvalidSocket) {
+    SocketFd fd = ::accept(lfd, nullptr, nullptr);
+    if (fd == kInvalidSocket) continue;
+    std::lock_guard lock(mu);
+    clients.insert(fd);
+    std::thread([&, fd] {
+      HandleClient(fd, ctx);
+      std::lock_guard lock(mu);
+      CloseSocket(fd);
+      clients.erase(fd);
+      if (clients.empty()) drained.notify_one();
+    }).detach();
   }
 
-  SocketFd rem = g_listen_fd.exchange(kInvalidSocket);
-  if (rem != kInvalidSocket) CloseSocket(rem);
+  hymt_cancel_request(ctx.shutdown);
+  std::unique_lock lock(mu);
+  for (SocketFd fd : clients) {
+#ifdef _WIN32
+    ::shutdown(fd, SD_BOTH);
+#else
+    ::shutdown(fd, SHUT_RDWR);
+#endif
+  }
+  drained.wait(lock, [&] { return clients.empty(); });
+
 #ifdef _WIN32
   WSACleanup();
 #endif

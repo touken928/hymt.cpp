@@ -1,11 +1,13 @@
 #pragma once
 
-#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace hymt {
+namespace chat {
+struct Node;
+}
 
 struct ChatMessage {
   std::string role;
@@ -18,25 +20,18 @@ struct ChatMessage {
 // string concatenation, comparisons, and boolean logic.
 class ChatTemplate {
  public:
-  ChatTemplate() = default;
-  explicit ChatTemplate(std::string source);
-
-  bool Empty() const { return source_.empty(); }
-  const std::string& Source() const { return source_; }
+  explicit ChatTemplate(std::string_view source);
+  ~ChatTemplate();
+  ChatTemplate(const ChatTemplate&) = delete;
+  ChatTemplate& operator=(const ChatTemplate&) = delete;
 
   // Renders the chat template for `messages`. Returns false on parse/eval error.
   bool Render(const std::vector<ChatMessage>& messages, bool add_generation_prompt,
               std::string* out, std::string* out_error = nullptr) const;
 
-  // Extracts `<...>`-delimited marker literals appearing in the template source
-  // (used to ensure template markers are registered as special tokens even if a
-  // GGUF omits token_type metadata).
-  std::vector<std::string> ExtractMarkerLiterals() const;
-
  private:
-  struct Program;
-  std::string source_;
-  std::shared_ptr<const Program> program_;
+  std::vector<chat::Node> nodes_;
+  std::string error_;
 };
 
 }  // namespace hymt

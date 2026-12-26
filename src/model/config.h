@@ -1,12 +1,8 @@
 #pragma once
 
-#include <string>
-
 namespace hymt {
 
 struct ModelConfig {
-  std::string architecture = "hunyuan-dense";
-  std::string name;
   int num_layers = 32;
   int hidden_size = 2048;
   int intermediate_size = 6144;

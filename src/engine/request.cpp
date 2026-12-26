@@ -1,81 +1,116 @@
 #include "engine/request.h"
 
+#include <utility>
+
 namespace hymt {
 namespace {
 
-// Returns the length of the longest prefix of `s` that does not end in an
-// incomplete multi-byte UTF-8 sequence (O(1): inspects at most the last 3 bytes).
-size_t Utf8CompletePrefixLen(const std::string& s) {
-  const size_t n = s.size();
-  size_t cont = 0;
-  while (cont < n && cont < 3 && (static_cast<unsigned char>(s[n - 1 - cont]) & 0xC0) == 0x80) {
-    ++cont;
+// Replace malformed subsequences with U+FFFD. Unless final, leave an incomplete
+// trailing scalar in the string and return the length ready for delivery.
+size_t NormalizeUtf8(std::string& s, bool final) {
+  size_t i = 0;
+  std::string clean;
+  size_t start = 0;
+  while (i < s.size()) {
+    const unsigned char lead = s[i];
+    if (lead < 0x80) {
+      ++i;
+      continue;
+    }
+    const size_t width = lead < 0xC2 || lead > 0xF4 ? 0 : lead < 0xE0 ? 2 : lead < 0xF0 ? 3 : 4;
+    size_t n = 1;
+    while (n < width && i + n < s.size()) {
+      const unsigned char b = s[i + n];
+      if (b < 0x80 || b > 0xBF) break;
+      // Exclude overlong sequences, surrogate code points and values above U+10FFFF.
+      if (n == 1 && ((lead == 0xE0 && b < 0xA0) || (lead == 0xED && b >= 0xA0) ||
+                     (lead == 0xF0 && b < 0x90) || (lead == 0xF4 && b >= 0x90)))
+        break;
+      ++n;
+    }
+    if (n == width) {
+      i += n;
+      continue;
+    }
+    if (!final && n < width && i + n == s.size()) break;
+    clean.append(s, start, i - start).append("\xEF\xBF\xBD");
+    i += n;
+    start = i;
   }
-  if (cont == n) return n;
-
-  const size_t lead_pos = n - 1 - cont;
-  const unsigned char lead = static_cast<unsigned char>(s[lead_pos]);
-  const size_t expected = (lead >= 0xC2 && lead <= 0xDF) ? 2
-                        : (lead >= 0xE0 && lead <= 0xEF) ? 3
-                        : (lead >= 0xF0 && lead <= 0xF4) ? 4
-                                                         : 1;
-  return (n - lead_pos < expected) ? lead_pos : n;
+  const size_t pending = s.size() - i;
+  if (start) {
+    clean.append(s, start);
+    s.swap(clean);
+  }
+  return s.size() - pending;
 }
 
 }  // namespace
 
-void Request::EmitBytes(std::string_view bytes) {
-  utf8_pending += bytes;
-  const size_t len = Utf8CompletePrefixLen(utf8_pending);
-  if (!len) return;
-  {
-    std::lock_guard<std::mutex> lk(mu);
-    if (len == utf8_pending.size()) {
-      chunks.push_back(std::move(utf8_pending));
-      utf8_pending.clear();
-    } else {
-      chunks.emplace_back(utf8_pending, 0, len);
-      utf8_pending.erase(0, len);
-    }
-  }
-  cv.notify_one();
+Request::Request(std::vector<int32_t> prompt, float temperature, int budget, VocabFilter vocab,
+                 const std::atomic<bool>* cancel)
+    : history_(std::move(prompt)),
+      max_tokens_(static_cast<int>(history_.size()) + budget),
+      sampler(history_, temperature),
+      prompt_len(static_cast<int>(history_.size())),
+      filter(std::move(vocab)),
+      external_cancel_(cancel) {}
+
+bool Request::IsCancelled() const {
+  return cancelled_.load(std::memory_order_relaxed) ||
+         (external_cancel_ && external_cancel_->load(std::memory_order_relaxed));
 }
 
-void Request::Finish(const RequestStats& st) {
-  {
-    std::lock_guard<std::mutex> lk(mu);
-    if (!IsCancelled() && !utf8_pending.empty()) chunks.push_back(std::move(utf8_pending));
-    stats = st;
-    done = true;
+std::optional<Completion> Request::Append(int32_t token, std::string_view bytes) {
+  history_.push_back(token);
+  if (!bytes.empty()) {
+    std::lock_guard lock(mu_);
+    pieces_.push_back(bytes);
+    if (pieces_.size() == 1) cv_.notify_one();
   }
-  cv.notify_one();
+  if (IsCancelled()) return Completion::Cancelled;
+  if (static_cast<int>(history_.size()) >= max_tokens_) return Completion::Length;
+  return std::nullopt;
 }
 
-std::vector<int32_t> Request::Wait(StreamFn stream_cb, void* user_data, RequestStats* out_stats) {
-  bool cancelled_by_cb = false;
-  std::unique_lock<std::mutex> lk(mu);
+void Request::Finish(Completion reason) {
+  std::lock_guard lock(mu_);
+  reason_ = reason;
+  // Notify under the lock. As soon as Wait sees completion it may destroy this request.
+  cv_.notify_one();
+}
+
+Completion Request::Wait(const StreamCallback& callback, Generation& output) {
+  std::string pending;
+  auto deliver = [&](bool final) {
+    const size_t len = NormalizeUtf8(pending, final);
+    if (!len) return;
+    const std::string_view chunk(pending.data(), len);
+    output.text.append(chunk);
+    if (callback && !IsCancelled() && !callback(chunk))
+      cancelled_.store(true, std::memory_order_relaxed);
+    pending.erase(0, len);
+  };
+
+  std::deque<std::string_view> ready;
+  std::unique_lock lock(mu_);
   for (;;) {
-    cv.wait(lk, [&] { return done || !chunks.empty(); });
-    if (chunks.empty()) break;
-    std::string chunk = std::move(chunks.front());
-    chunks.pop_front();
-
-    if (!stream_cb) continue;
-    lk.unlock();
-    const bool keep_going = stream_cb(chunk, user_data);
-    if (!keep_going) {
-      cancelled_by_cb = true;
-      cancelled.store(true, std::memory_order_relaxed);
+    cv_.wait(lock, [&] { return reason_ || (callback && !pieces_.empty()); });
+    const bool done = reason_.has_value();
+    ready.swap(pieces_);
+    lock.unlock();
+    for (auto bytes : ready) {
+      pending.append(bytes);
+      if (callback) deliver(false);
     }
-    lk.lock();
-    if (!keep_going) {
-      cv.wait(lk, [&] { return done; });
-      break;
-    }
+    if (done) break;
+    ready.clear();
+    lock.lock();
   }
-  if (cancelled_by_cb) stats.finish_reason = RequestFinishReason::Cancelled;
-  if (out_stats) *out_stats = stats;
-  return {history.begin() + prompt_len, history.end()};
+  deliver(true);
+  output.generated_tokens = static_cast<int>(history_.size()) - prompt_len;
+  if (reason_ == Completion::OutOfMemory) return *reason_;
+  return IsCancelled() ? Completion::Cancelled : *reason_;
 }
 
 }  // namespace hymt
