@@ -13,6 +13,7 @@ RUN apk add --no-cache curl ca-certificates \
 # Stage 2: Shared minimal Alpine runtime base (deterministic model layer first)
 FROM alpine:latest AS runtime-base
 COPY --from=model /models /models
+COPY apps/server/*.LICENSE /usr/share/licenses/hymt/
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/hymt_server"]
 CMD ["-m", "/models/Hy-MT3-1.8B-2bit.gguf", "--host", "0.0.0.0", "--port", "8080"]

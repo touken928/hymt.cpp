@@ -141,20 +141,21 @@ install(FILES include/hymt.h
 
 # Both applications use the C ABI.
 if(HYMT_BUILD_APPS)
-  add_executable(hymt_cli apps/hymt_cli.c)
+  add_executable(hymt_cli apps/cli.c)
   target_link_libraries(hymt_cli PRIVATE hymt hymt_options)
 
   # Embed the UI in the executable. Split at the script for MSVC's literal size limit.
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS apps/index.html)
-  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/apps/index.html" web_ui)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS apps/server/index.html)
+  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/apps/server/index.html" web_ui)
   string(REPLACE "<script>" ")HTML\"\nR\"HTML(<script>" web_ui "${web_ui}")
   file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/web_ui.h"
        CONTENT "constexpr char kWebUiHtml[] = R\"HTML(${web_ui})HTML\";\n")
-  add_executable(hymt_server apps/hymt_server.cpp)
+  add_executable(hymt_server apps/server/main.cpp)
   target_include_directories(hymt_server PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
   target_link_libraries(hymt_server PRIVATE hymt hymt_options Threads::Threads)
   if(WIN32)
-    target_link_libraries(hymt_server PRIVATE ws2_32)
+    target_compile_definitions(hymt_server PRIVATE _WIN32_WINNT=0x0a00)
+    target_link_libraries(hymt_server PRIVATE ws2_32 shell32)
   endif()
 endif()
 

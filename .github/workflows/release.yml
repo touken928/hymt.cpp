@@ -150,7 +150,7 @@ jobs:
 
           # Check the installed archive without CMake's transitive link dependencies.
           cmake --install build --prefix "$PWD/sdk"
-          clang -std=c99 -Isdk/include -c apps/hymt_cli.c -o build/installed-cli.o
+          clang -std=c99 -Isdk/include -c apps/cli.c -o build/installed-cli.o
           clang++ build/installed-cli.o sdk/lib/libhymt.a -o build/installed-cli
           build/installed-cli --help
 
@@ -230,7 +230,7 @@ jobs:
             stage="stage-rel/hymt-${tag}-${os}-${arch}"
             rm -rf "$stage"
             mkdir -p "$stage/lib" "$stage/include"
-            cp "${src_dir}/hymt_cli${ext}" "${src_dir}/hymt_server${ext}" LICENSE README.md "$stage/"
+            cp "${src_dir}/hymt_cli${ext}" "${src_dir}/hymt_server${ext}" LICENSE README.md apps/server/*.LICENSE "$stage/"
             cp "${src_dir}/${lib_name}" "$stage/lib/"
             if [ "$os" = "windows" ]; then
               cp "${src_dir}/hymt.lib" "$stage/lib/"
@@ -267,6 +267,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          file: apps/server/Dockerfile
           target: runtime-prebuilt
           build-contexts: |
             prebuilt=./bins/bin-linux
@@ -340,6 +341,7 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
+          file: apps/server/Dockerfile
           target: runtime-prebuilt
           build-contexts: |
             prebuilt=./bin-linux

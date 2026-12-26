@@ -37,7 +37,9 @@ hymt.cpp/
 │   ├── tokenizer/          # BPE and chat templates
 │   ├── model/              # Weights, KV cache, forward pass and sampling
 │   └── kernels/            # SIMD kernels and shared helpers in common/
-├── apps/                   # C99 CLI, C++17 HTTP server and Web UI
+├── apps/
+│   ├── cli.c               # C99 command line client
+│   └── server/             # C++17 HTTP server, embedded UI and vendored headers
 ├── tests/                  # doctest regression suite
 └── third_party/highway/    # SIMD and thread pool
 ```
@@ -60,7 +62,9 @@ cmake -B build-shared -G Ninja -DCMAKE_BUILD_TYPE=Release -DHYMT_BUILD_SHARED=ON
 cmake --build build-shared -j && ctest --test-dir build-shared --output-on-failure
 ```
 
-The static archive bundles the engine and Highway (link with a C++ linker and platform threading libraries). CMake embeds [the Web UI](apps/index.html) into `hymt_server`, so no separate web assets are required.
+The static archive bundles the engine and Highway (link with a C++ linker and platform threading libraries). CMake embeds [the Web UI](apps/server/index.html) into `hymt_server`, so no separate web assets are required.
+
+Only the server uses [cpp-httplib v0.72.0](https://github.com/yhirose/cpp-httplib/tree/v0.72.0) and [nlohmann/json v3.12.0](https://github.com/nlohmann/json/tree/v3.12.0). Both single headers and their MIT licenses are included in `apps/server/`. The Windows server targets Windows 10 or newer.
 
 ## Usage
 
@@ -81,7 +85,7 @@ The static archive bundles the engine and Highway (link with a C++ linker and pl
 | Output token limit | `max_new_tokens` | `--max-tokens` | `max_tokens` | `-1` (remaining context) |
 | Temperature | `temperature` | `--temp` | `temperature` | `0` (greedy decoding) |
 
-`GET /health` includes the library version and effective context limit. The server accepts up to 64 concurrent connections and 32 in-flight inference requests (including queued work). Excess requests receive HTTP 503. Socket reads and writes have idle timeouts of 15 and 30 seconds respectively.
+`GET /health` includes the library version and effective context limit. The HTTP thread pool scales from 8 to 32 workers and queues up to 32 additional connections. When the queue is full, cpp-httplib closes excess connections. Socket reads and writes have idle timeouts of 15 and 30 seconds respectively.
 
 ## Docker
 
@@ -91,7 +95,7 @@ Multi-arch (`linux/amd64` and `linux/arm64`) images bundle `Hy-MT3-1.8B-2bit.ggu
 docker run -d --name hymt -p 8080:8080 ghcr.io/touken928/hymt.cpp:latest
 ```
 
-Build locally with `docker build -t hymt-server .`, or pass extra server flags (e.g. `-j 8` or a mounted GGUF model).
+Build from the repository root with `docker build -f apps/server/Dockerfile -t hymt-server .`, or pass extra server flags (e.g. `-j 8` or a mounted GGUF model).
 
 ## C API
 
@@ -126,7 +130,7 @@ int main(void) {
 }
 ```
 
-Use `hymt_translate` for templated translation with language filtering, or `hymt_generate` for raw UTF-8 prompts. See [hymt_cli.c](apps/hymt_cli.c) for streaming and [hymt_server.cpp](apps/hymt_server.cpp) for concurrent cancellation and multi-turn chat.
+Use `hymt_translate` for templated translation with language filtering, or `hymt_generate` for raw UTF-8 prompts. See [cli.c](apps/cli.c) for streaming and [main.cpp](apps/server/main.cpp) for concurrent cancellation and multi-turn chat.
 
 `hymt_version()` returns the release tag without its leading `v` in tagged GitHub builds. Other builds default to `dev` (override with `-DHYMT_VERSION=...`). `hymt_engine_max_context(engine)` returns the effective limit for prompt and output combined.
 
