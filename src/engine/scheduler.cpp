@@ -163,6 +163,8 @@ void Scheduler::BuildBatch() {
         items_.back().logit_slot = slot.logit_slot;
         outputs_.push_back({slot.req->sampler, &slot.req->filter});
       }
+      if (prefill) slot.req->prefill_tokens += end - begin;
+      else ++slot.req->decode_steps;
       budget -= end - begin;
       ++i;
     }

@@ -32,6 +32,8 @@ struct Generation {
   std::string text;
   int prompt_tokens = 0;
   int generated_tokens = 0;
+  int prefill_tokens = 0;
+  int decode_steps = 0;
   double prefill_ms = 0.0;
   double decode_ms = 0.0;
 };
@@ -41,6 +43,7 @@ class EngineImpl {
   EngineImpl();
   ~EngineImpl();
 
+  int MaxContext() const { return max_context_; }
   LoadError Load(const std::string& path, EngineConfig config, std::string& error);
   // An empty target selects raw generation. Translation requires a nonempty target.
   Completion Infer(std::string_view text, std::string_view target, GenerationConfig config,

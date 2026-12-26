@@ -103,6 +103,11 @@ endif()
 
 add_library(hymt ${HYMT_LIB_TYPE} src/hymt.cpp)
 add_library(hymt::hymt ALIAS hymt)
+set(HYMT_VERSION "dev" CACHE STRING "Runtime library version")
+if("$ENV{GITHUB_REF}" MATCHES "^refs/tags/v(.+)$")
+  set(HYMT_VERSION "${CMAKE_MATCH_1}")
+endif()
+target_compile_definitions(hymt PRIVATE HYMT_VERSION="${HYMT_VERSION}")
 target_include_directories(hymt PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(hymt PRIVATE hymt_internal hymt_options)
 

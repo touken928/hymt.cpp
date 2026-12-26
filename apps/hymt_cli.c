@@ -109,16 +109,16 @@ static int run(int argc, char** argv) {
     fputs("Failed to write translation\n", stderr);
     goto done;
   }
-  const int32_t prompt_tokens = hymt_result_prompt_tokens(result);
-  const int32_t gen_tokens = hymt_result_generated_tokens(result);
+  const int32_t prefill_tokens = hymt_result_prefill_tokens(result);
+  const int32_t decode_steps = hymt_result_decode_steps(result);
   const double prefill_ms = hymt_result_prefill_ms(result);
   const double decode_ms = hymt_result_decode_ms(result);
-  const double prefill_tps = prefill_ms > 0.0 ? prompt_tokens * 1000.0 / prefill_ms : 0.0;
-  const double decode_tps = decode_ms > 0.0 ? gen_tokens * 1000.0 / decode_ms : 0.0;
+  const double prefill_tps = prefill_ms > 0.0 ? prefill_tokens * 1000.0 / prefill_ms : 0.0;
+  const double decode_tps = decode_ms > 0.0 ? decode_steps * 1000.0 / decode_ms : 0.0;
   fprintf(stderr,
           "[hymt] simd=%s | prefill: %d tok in %.1f ms (%.1f tok/s) | "
-          "decode: %d tok in %.1f ms (%.1f tok/s)\n",
-          hymt_runtime_backend(), prompt_tokens, prefill_ms, prefill_tps, gen_tokens, decode_ms,
+          "decode: %d steps in %.1f ms (%.1f tok/s)\n",
+          hymt_runtime_backend(), prefill_tokens, prefill_ms, prefill_tps, decode_steps, decode_ms,
           decode_tps);
   rc = EXIT_SUCCESS;
 

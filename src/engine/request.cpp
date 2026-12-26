@@ -112,7 +112,9 @@ Completion Request::Wait(const StreamCallback& callback, Generation& output) {
   deliver(true);
   output.generated_tokens = static_cast<int>(history_.size()) - prompt_len;
   output.prefill_ms = prefill_ms_;
-  output.decode_ms = decode_ms_;
+  output.prefill_tokens = prefill_tokens;
+  output.decode_steps = decode_steps;
+  output.decode_ms = decode_steps ? decode_ms_ : 0.0;
   if (reason_ == Completion::OutOfMemory) return *reason_;
   return IsCancelled() ? Completion::Cancelled : *reason_;
 }

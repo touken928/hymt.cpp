@@ -81,6 +81,8 @@ The static archive bundles the engine and Highway (link with a C++ linker and pl
 | Output token limit | `max_new_tokens` | `--max-tokens` | `max_tokens` | `-1` (remaining context) |
 | Temperature | `temperature` | `--temp` | `temperature` | `0` (greedy decoding) |
 
+`GET /health` includes the library version and effective context limit. The server accepts up to 64 concurrent connections and 32 in-flight inference requests (including queued work). Excess requests receive HTTP 503. Socket reads and writes have idle timeouts of 15 and 30 seconds respectively.
+
 ## Docker
 
 Multi-arch (`linux/amd64` and `linux/arm64`) images bundle `Hy-MT3-1.8B-2bit.gguf` and serve `hymt_server` on port `8080`:
@@ -125,6 +127,10 @@ int main(void) {
 ```
 
 Use `hymt_translate` for templated translation with language filtering, or `hymt_generate` for raw UTF-8 prompts. See [hymt_cli.c](apps/hymt_cli.c) for streaming and [hymt_server.cpp](apps/hymt_server.cpp) for concurrent cancellation and multi-turn chat.
+
+`hymt_version()` returns the release tag without its leading `v` in tagged GitHub builds. Other builds default to `dev` (override with `-DHYMT_VERSION=...`). `hymt_engine_max_context(engine)` returns the effective limit for prompt and output combined.
+
+CLI and HTTP throughput uses uncached prompt tokens (`hymt_result_prefill_tokens`) and actual decode steps (`hymt_result_decode_steps`). The first prediction comes from prefill. A subsequent stop prediction counts as a decode step. HTTP `usage` still reports full prompt and generated token counts, excluding the stop token.
 
 ## Benchmarks
 

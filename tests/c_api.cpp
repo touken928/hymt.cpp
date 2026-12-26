@@ -45,6 +45,11 @@ int32_t HYMT_CALL Collect(const char* data, size_t len, void* user_data) {
 TEST_CASE("C ABI scalar types, status and NULL handling") {
   static_assert(sizeof(hymt_error_code_t) == 4);
   static_assert(sizeof(hymt_finish_reason_t) == 4);
+  REQUIRE(hymt_version() != nullptr);
+  CHECK(*hymt_version() != '\0');
+  CHECK(hymt_engine_max_context(nullptr) == 0);
+  CHECK(hymt_result_prefill_tokens(nullptr) == 0);
+  CHECK(hymt_result_decode_steps(nullptr) == 0);
   REQUIRE(hymt_runtime_backend() != nullptr);
   CHECK(*hymt_runtime_backend() != '\0');
   CHECK(hymt_status_code(nullptr) == HYMT_OK);
@@ -128,6 +133,7 @@ TEST_CASE("C ABI result ownership, byte spans and cancellation with live model")
   hymt_generate_options_t* gen = nullptr;
   REQUIRE(hymt_generate_options_create(&gen) == nullptr);
   hymt_generate_options_set_max_new_tokens(gen, 0);
+  CHECK(hymt_engine_max_context(engine) == 512);
   const char text[] = "Hello\0world";
   hymt_result_t* prefix = nullptr;
   REQUIRE(hymt_generate(engine, text, 5, gen, nullptr, &prefix) == nullptr);
@@ -200,6 +206,19 @@ TEST_CASE("C ABI result ownership, byte spans and cancellation with live model")
     out = nullptr;
   }
 
+  hymt_run_options_set_stream(run, nullptr, nullptr);
+  for (int limit : {1, 2}) {
+    hymt_generate_options_set_max_new_tokens(gen, limit);
+    REQUIRE(hymt_translate(engine, "Hello world!", 12, "Chinese", 7, gen, run, &out) == nullptr);
+    CHECK(hymt_result_prefill_tokens(out) > 0);
+    CHECK(hymt_result_prefill_tokens(out) <= hymt_result_prompt_tokens(out));
+    CHECK(hymt_result_decode_steps(out) == limit - 1);
+    if (limit == 1) CHECK(hymt_result_decode_ms(out) == 0.0);
+    else CHECK(hymt_result_decode_ms(out) > 0.0);
+    hymt_result_release(out);
+    out = nullptr;
+  }
+  hymt_generate_options_set_max_new_tokens(gen, 16);
   Stream stream;
   hymt_run_options_set_stream(run, Stop, &stream);
   REQUIRE(hymt_translate(engine, "Hello", 5, "Chinese", 7, gen, run, &out) == nullptr);

@@ -28,6 +28,8 @@ class Request {
 
   const std::vector<int32_t>& History() const { return history_; }
 
+  int prefill_tokens = 0;
+  int decode_steps = 0;
   Sampler sampler;
   const int prompt_len;
   const VocabFilter filter;

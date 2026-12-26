@@ -328,6 +328,7 @@ static void CloseSocket(SocketFd fd) {
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 using SocketFd = int;
 static constexpr SocketFd kInvalidSocket = -1;
@@ -339,6 +340,19 @@ static void CloseSocket(SocketFd fd) {
 #include "web_ui.h"
 
 namespace {
+
+constexpr size_t kMaxClients = 64;
+constexpr int kMaxInferences = 32;
+
+bool SetTimeout(SocketFd fd, int option, int seconds) {
+#ifdef _WIN32
+  const DWORD timeout = seconds * 1000;
+#else
+  const timeval timeout{seconds, 0};
+#endif
+  return ::setsockopt(fd, SOL_SOCKET, option, reinterpret_cast<const char*>(&timeout),
+                      sizeof(timeout)) == 0;
+}
 
 std::atomic<SocketFd> g_listen_fd{kInvalidSocket};
 
@@ -365,6 +379,11 @@ constexpr char kCors[] =
     "Access-Control-Allow-Origin: *\r\n"
     "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
     "Access-Control-Allow-Headers: Content-Type, Authorization\r\n";
+
+void SendBusy(SocketFd fd) {
+  SendAll(fd, std::string("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\n") +
+                  kCors + "Content-Length: 0\r\nConnection: close\r\n\r\n");
+}
 
 void SendJsonResponse(SocketFd fd, int status, const char* status_text, std::string_view body) {
   std::ostringstream header;
@@ -491,6 +510,7 @@ struct ServerContext {
   hymt_cancel_t* shutdown = nullptr;
   std::string model_id;
   std::atomic<uint64_t> req_counter{0};
+  std::atomic<int> inferences{0};
 
   ~ServerContext() {
     hymt_cancel_release(shutdown);
@@ -544,14 +564,15 @@ std::string FormatTimingsJson(const hymt_result_t* output, Clock::time_point sta
   const double prefill_ms = hymt_result_prefill_ms(output);
   const double decode_ms = hymt_result_decode_ms(output);
   const double prefill_tps =
-      prefill_ms > 0.0 ? hymt_result_prompt_tokens(output) * 1000.0 / prefill_ms : 0.0;
+      prefill_ms > 0.0 ? hymt_result_prefill_tokens(output) * 1000.0 / prefill_ms : 0.0;
   const double decode_tps =
-      decode_ms > 0.0 ? hymt_result_generated_tokens(output) * 1000.0 / decode_ms : 0.0;
+      decode_ms > 0.0 ? hymt_result_decode_steps(output) * 1000.0 / decode_ms : 0.0;
   const std::chrono::duration<double, std::milli> elapsed = Clock::now() - start;
-  char buf[256];
+  char buf[352];
   std::snprintf(buf, sizeof(buf),
-                "{\"prefill_ms\":%.2f,\"decode_ms\":%.2f,"
+                "{\"prefill_tokens\":%d,\"decode_steps\":%d,\"prefill_ms\":%.2f,\"decode_ms\":%.2f,"
                 "\"prefill_tok_per_sec\":%.2f,\"decode_tok_per_sec\":%.2f,\"total_ms\":%.2f}",
+                hymt_result_prefill_tokens(output), hymt_result_decode_steps(output),
                 prefill_ms, decode_ms, prefill_tps, decode_tps, elapsed.count());
   return std::string(buf);
 }
@@ -703,6 +724,8 @@ void HandleClient(SocketFd fd, ServerContext& ctx) {
 
   if (req.method == "GET" && req.path == "/health") {
     std::string body = "{\"status\":\"ok\",\"model\":" + hymt_json::Quote(ctx.model_id) +
+                       ",\"version\":" + hymt_json::Quote(hymt_version()) +
+                       ",\"max_context\":" + std::to_string(hymt_engine_max_context(ctx.engine)) +
                        ",\"simd\":" + hymt_json::Quote(hymt_runtime_backend()) + "}";
     SendJsonResponse(fd, 200, "OK", body);
     return;
@@ -716,6 +739,14 @@ void HandleClient(SocketFd fd, ServerContext& ctx) {
   }
 
   if (req.method == "POST" && (req.path == "/v1/translate" || req.path == "/v1/chat/completions")) {
+    if (ctx.inferences.fetch_add(1) >= kMaxInferences) {
+      --ctx.inferences;
+      return SendBusy(fd);
+    }
+    struct ReleaseSlot {
+      ServerContext& ctx;
+      ~ReleaseSlot() { --ctx.inferences; }
+    } slot{ctx};
     hymt_json::Value jreq;
     if (!hymt_json::Parser(req.body).Parse(jreq) || !jreq.is_object()) {
       SendError(fd, 400, "Bad Request", "Invalid JSON request body");
@@ -880,8 +911,19 @@ int main(int argc, char** argv) {
   while (g_listen_fd.load() != kInvalidSocket) {
     SocketFd fd = ::accept(lfd, nullptr, nullptr);
     if (fd == kInvalidSocket) continue;
-    std::lock_guard lock(mu);
+    if (!SetTimeout(fd, SO_RCVTIMEO, 15) || !SetTimeout(fd, SO_SNDTIMEO, 30)) {
+      CloseSocket(fd);
+      continue;
+    }
+    std::unique_lock guard(mu);
+    if (clients.size() >= kMaxClients) {
+      guard.unlock();
+      SendBusy(fd);
+      CloseSocket(fd);
+      continue;
+    }
     clients.insert(fd);
+    guard.unlock();
     std::thread([&, fd] {
       HandleClient(fd, ctx);
       std::lock_guard lock(mu);

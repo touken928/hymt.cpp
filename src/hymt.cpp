@@ -129,6 +129,8 @@ hymt_status_t* Infer(const hymt_engine_t* engine, Span input, std::optional<Span
 }  // namespace
 
 extern "C" {
+const char* HYMT_CALL hymt_version(void) { return HYMT_VERSION; }
+
 const char* HYMT_CALL hymt_runtime_backend(void) { return hymt::kernels::ActiveSimdTargetName(); }
 
 hymt_error_code_t HYMT_CALL hymt_status_code(const hymt_status_t* status) {
@@ -223,6 +225,10 @@ hymt_status_t* HYMT_CALL hymt_engine_load(const char* path, const hymt_engine_op
   return MakeStatus(HYMT_ERR_INTERNAL, "Unexpected model load error");
 }
 
+int32_t HYMT_CALL hymt_engine_max_context(const hymt_engine_t* engine) {
+  return engine ? engine->impl.MaxContext() : 0;
+}
+
 void HYMT_CALL hymt_engine_release(hymt_engine_t* engine) { delete engine; }
 
 hymt_status_t* HYMT_CALL hymt_translate(const hymt_engine_t* engine, const char* text,
@@ -261,6 +267,14 @@ int32_t HYMT_CALL hymt_result_prompt_tokens(const hymt_result_t* result) {
 
 int32_t HYMT_CALL hymt_result_generated_tokens(const hymt_result_t* result) {
   return result ? result->output.generated_tokens : 0;
+}
+
+int32_t HYMT_CALL hymt_result_prefill_tokens(const hymt_result_t* result) {
+  return result ? result->output.prefill_tokens : 0;
+}
+
+int32_t HYMT_CALL hymt_result_decode_steps(const hymt_result_t* result) {
+  return result ? result->output.decode_steps : 0;
 }
 
 double HYMT_CALL hymt_result_prefill_ms(const hymt_result_t* result) {

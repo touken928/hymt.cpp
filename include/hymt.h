@@ -80,6 +80,9 @@ enum {
  * callbacks and request cancellation. Never unwind through the C boundary. */
 typedef int32_t(HYMT_CALL* hymt_stream_cb)(const char* data, size_t len, void* user_data);
 
+/* Build version ("dev" for unversioned builds), valid until library unload. */
+HYMT_API const char* HYMT_CALL hymt_version(void);
+
 /* Runtime backend name for diagnostics (currently the CPU SIMD target).
  * No engine required.
  * Nonempty string valid until library unload. Names may change across builds. */
@@ -131,6 +134,8 @@ HYMT_API void HYMT_CALL hymt_cancel_request(hymt_cancel_t* cancel);
 HYMT_API hymt_status_t* HYMT_CALL hymt_engine_load(const char* path,
                                                    const hymt_engine_options_t* options,
                                                    hymt_engine_t** out);
+/* Effective prompt + output token limit after model clamping. NULL returns 0. */
+HYMT_API int32_t HYMT_CALL hymt_engine_max_context(const hymt_engine_t* engine);
 HYMT_API void HYMT_CALL hymt_engine_release(hymt_engine_t* engine);
 
 /* NULL options select defaults with no cancellation signal or streaming.
@@ -158,6 +163,11 @@ HYMT_API void HYMT_CALL hymt_result_release(hymt_result_t* result);
 HYMT_API const char* HYMT_CALL hymt_result_text(const hymt_result_t* result, size_t* out_len);
 HYMT_API int32_t HYMT_CALL hymt_result_prompt_tokens(const hymt_result_t* result);
 HYMT_API int32_t HYMT_CALL hymt_result_generated_tokens(const hymt_result_t* result);
+/* Prefill counts uncached prompt tokens through first logits. Decode counts
+ * subsequent forward steps, including a step that predicts a stop token.
+ * Times exclude queueing. With no decode steps, decode_ms is zero. */
+HYMT_API int32_t HYMT_CALL hymt_result_prefill_tokens(const hymt_result_t* result);
+HYMT_API int32_t HYMT_CALL hymt_result_decode_steps(const hymt_result_t* result);
 HYMT_API double HYMT_CALL hymt_result_prefill_ms(const hymt_result_t* result);
 HYMT_API double HYMT_CALL hymt_result_decode_ms(const hymt_result_t* result);
 HYMT_API hymt_finish_reason_t HYMT_CALL hymt_result_finish_reason(const hymt_result_t* result);
