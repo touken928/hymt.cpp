@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -31,24 +32,54 @@ using httplib::Response;
 using Clock = std::chrono::steady_clock;
 std::atomic<bool> stopping{false};
 
-struct ServerContext {
-  hymt_engine_t* engine = nullptr;
-  hymt_cancel_t* shutdown = nullptr;
-  std::string model_id;
-  std::atomic<uint64_t> next_chat_id{0};
-
-
-  ~ServerContext() {
-    hymt_cancel_release(shutdown);
-    hymt_engine_release(engine);
+template <auto Release>
+struct Deleter {
+  template <typename T>
+  void operator()(T* ptr) const noexcept {
+    Release(ptr);
   }
 };
 
-int StartupError(hymt_status_t* status) {
-  std::cerr << hymt_status_message(status) << "\n";
-  hymt_status_release(status);
-  return 1;
+template <typename T, auto Release>
+using Handle = std::unique_ptr<T, Deleter<Release>>;
+
+using Status = Handle<hymt_status_t, hymt_status_release>;
+using Result = Handle<hymt_result_t, hymt_result_release>;
+
+template <typename T, typename Factory>
+Status Create(T& handle, Factory create) {
+  typename T::element_type* ptr = nullptr;
+  Status status(create(&ptr));
+  handle.reset(ptr);
+  return status;
 }
+
+struct ServerContext {
+  Handle<hymt_engine_t, hymt_engine_release> engine;
+  Handle<hymt_cancel_t, hymt_cancel_release> shutdown;
+  std::string model_id;
+  std::atomic<uint64_t> next_chat_id{0};
+};
+
+enum class Mode { Translate, Chat };
+
+struct Inference {
+  Mode mode = Mode::Translate;
+  std::string input, target;
+  Handle<hymt_generate_options_t, hymt_generate_options_release> options;
+  Handle<hymt_run_options_t, hymt_run_options_release> run;
+
+  Status Execute(const hymt_engine_t* engine, Result& result) const {
+    hymt_result_t* out = nullptr;
+    Status status(
+        mode == Mode::Chat
+            ? hymt_generate(engine, input.data(), input.size(), options.get(), run.get(), &out)
+            : hymt_translate(engine, input.data(), input.size(), target.data(), target.size(),
+                             options.get(), run.get(), &out));
+    result.reset(out);
+    return status;
+  }
+};
 
 std::string Dump(const json& value) {
   return value.dump(-1, ' ', false, json::error_handler_t::replace);
@@ -83,157 +114,164 @@ std::string ChatPrompt(const json& messages) {
   return prompt + "<｜hy_Assistant｜>";
 }
 
-struct Inference {
-  ServerContext& ctx;
-  std::string input, target;
-  json chat;
-  hymt_generate_options_t* options = nullptr;
-  hymt_run_options_t* run = nullptr;
-  httplib::DataSink* sink = nullptr;
+void AddMetrics(json& body, const hymt_result_t* out, Clock::time_point start) {
+  const int prompt = hymt_result_prompt_tokens(out), generated = hymt_result_generated_tokens(out);
+  const int tokens = hymt_result_prefill_tokens(out), steps = hymt_result_decode_steps(out);
+  const double prefill = hymt_result_prefill_ms(out), decode = hymt_result_decode_ms(out);
+  const std::chrono::duration<double, std::milli> elapsed = Clock::now() - start;
+  body["usage"] = {{"prompt_tokens", prompt},
+                   {"completion_tokens", generated},
+                   {"total_tokens", prompt + generated}};
+  body["timings"] = {{"prefill_tokens", tokens},
+                     {"decode_steps", steps},
+                     {"prefill_ms", prefill},
+                     {"decode_ms", decode},
+                     {"prefill_tok_per_sec", prefill > 0 ? tokens * 1000.0 / prefill : 0},
+                     {"decode_tok_per_sec", decode > 0 ? steps * 1000.0 / decode : 0},
+                     {"total_ms", elapsed.count()}};
+}
 
-  explicit Inference(ServerContext& ctx) : ctx(ctx) {}
-  ~Inference() {
-    hymt_run_options_release(run);
-    hymt_generate_options_release(options);
-  }
+struct Completion {
+  Inference inference;
+  bool stream = false;
+  json chat;
 
   json Choice(json delta, json reason = nullptr) const {
     auto body = chat;
     body["choices"] = json::array({{{"index", 0},
-                                    {sink ? "delta" : "message", std::move(delta)},
+                                    {stream ? "delta" : "message", std::move(delta)},
                                     {"finish_reason", std::move(reason)}}});
     return body;
   }
 
-  bool Send(const json& value) const {
-    const auto data = "data: " + Dump(value) + "\n\n";
-    return sink->is_writable() && sink->write(data.data(), data.size());
-  }
-
-  static int32_t HYMT_CALL Chunk(const char* data, size_t len, void* user) {
-    auto& self = *static_cast<Inference*>(user);
-    std::string piece(data, len);
-    return self.Send(self.chat.is_null() ? json{{"delta", piece}}
-                                         : self.Choice({{"content", piece}}));
-  }
-
-  void Execute(Response* res) {
-    if (sink) {
-      if (!chat.is_null() && !Send(Choice({{"role", "assistant"}}))) return;
-      hymt_run_options_set_stream(run, Chunk, this);
+  json ResponseBody(const hymt_result_t* out, Clock::time_point start) const {
+    const char* finish = hymt_result_finish_reason(out) == HYMT_FINISH_LENGTH ? "length" : "stop";
+    std::string text;
+    if (!stream) {
+      size_t len;
+      const char* data = hymt_result_text(out, &len);
+      text.assign(data, len);
     }
-    const auto start = Clock::now();
-    hymt_result_t* out = nullptr;
-    auto* status = chat.is_null()
-                       ? hymt_translate(ctx.engine, input.data(), input.size(), target.data(),
-                                        target.size(), options, run, &out)
-                       : hymt_generate(ctx.engine, input.data(), input.size(), options, run, &out);
-    if (status) {
-      if (sink)
-        Send({{"error", {{"message", hymt_status_message(status)}}}});
-      else
-        Error(*res, hymt_status_message(status),
-              hymt_status_code(status) == HYMT_ERR_INVALID_ARG ? 400 : 500);
-      hymt_status_release(status);
-      return;
-    }
-    std::unique_ptr<hymt_result_t, decltype(&hymt_result_release)> result(out, hymt_result_release);
-    const auto reason = hymt_result_finish_reason(out);
-    if (reason == HYMT_FINISH_CANCELLED) return;
-    const char* finish = reason == HYMT_FINISH_LENGTH ? "length" : "stop";
-    size_t len;
-    const char* data = hymt_result_text(out, &len);
     json body;
-    if (chat.is_null()) {
-      body = sink ? json{{"done", true}} : json{{"translation", std::string(data, len)}};
-      body["finish_reason"] = finish;
-    } else {
+    if (inference.mode == Mode::Chat) {
       body = Choice(
-          sink ? json::object() : json{{"role", "assistant"}, {"content", std::string(data, len)}},
+          stream ? json::object() : json{{"role", "assistant"}, {"content", std::move(text)}},
           finish);
+    } else {
+      body = stream ? json{{"done", true}} : json{{"translation", std::move(text)}};
+      body["finish_reason"] = finish;
     }
-    const int prompt = hymt_result_prompt_tokens(out),
-              generated = hymt_result_generated_tokens(out);
-    const int tokens = hymt_result_prefill_tokens(out), steps = hymt_result_decode_steps(out);
-    const double prefill = hymt_result_prefill_ms(out), decode = hymt_result_decode_ms(out);
-    const std::chrono::duration<double, std::milli> elapsed = Clock::now() - start;
-    body["usage"] = {{"prompt_tokens", prompt},
-                     {"completion_tokens", generated},
-                     {"total_tokens", prompt + generated}};
-    body["timings"] = {{"prefill_tokens", tokens},
-                       {"decode_steps", steps},
-                       {"prefill_ms", prefill},
-                       {"decode_ms", decode},
-                       {"prefill_tok_per_sec", prefill > 0 ? tokens * 1000.0 / prefill : 0},
-                       {"decode_tok_per_sec", decode > 0 ? steps * 1000.0 / decode : 0},
-                       {"total_ms", elapsed.count()}};
-    if (sink)
-      Send(body);
-    else
-      Reply(*res, body);
+    AddMetrics(body, out, start);
+    return body;
   }
 };
 
-void HandleInference(ServerContext& ctx, const Request& req, Response& res) {
+struct EventStream {
+  const Completion& call;
+  httplib::DataSink& sink;
+
+  bool Send(const json& value) const {
+    const auto data = "data: " + Dump(value) + "\n\n";
+    return sink.is_writable() && sink.write(data.data(), data.size());
+  }
+
+  static int32_t HYMT_CALL Chunk(const char* data, size_t len, void* user) {
+    auto& self = *static_cast<EventStream*>(user);
+    std::string piece(data, len);
+    return self.Send(self.call.inference.mode == Mode::Translate
+                         ? json{{"delta", piece}}
+                         : self.call.Choice({{"content", piece}}));
+  }
+
+  bool Write(const hymt_engine_t* engine) {
+    if (call.inference.mode == Mode::Chat && !Send(call.Choice({{"role", "assistant"}})))
+      return false;
+    hymt_run_options_set_stream(call.inference.run.get(), Chunk, this);
+    const auto start = Clock::now();
+    Result result;
+    if (auto status = call.inference.Execute(engine, result)) {
+      if (!Send({{"error", {{"message", hymt_status_message(status.get())}}}})) return false;
+    } else if (hymt_result_finish_reason(result.get()) != HYMT_FINISH_CANCELLED) {
+      if (!Send(call.ResponseBody(result.get(), start))) return false;
+    }
+    if (!sink.write("data: [DONE]\n\n", 14)) return false;
+    sink.done();
+    return true;
+  }
+};
+
+const char* ParseRequest(const std::string& payload, ServerContext& ctx, Completion& call) {
+  auto& inference = call.inference;
   bool deep = false;
   auto body = json::parse(
-      req.body,
+      payload,
       [&](int depth, json::parse_event_t, json&) {
         if (depth > 64) deep = true;
         return !deep;
       },
       false);
-  if (deep || !body.is_object()) return Error(res, "Invalid JSON request body");
-  auto call = std::make_shared<Inference>(ctx);
-  const bool stream = body["stream"] == true;
-  if (req.path == "/v1/chat/completions") {
+  if (deep || !body.is_object()) return "Invalid JSON request body";
+  call.stream = body["stream"] == true;
+  if (inference.mode == Mode::Chat) {
     const auto& messages = body["messages"];
     if (!messages.is_array() || messages.empty())
-      return Error(res, "Missing required field: messages (non-empty array)");
-    call->input = ChatPrompt(messages);
-    call->chat = {{"id", "chatcmpl-hymt-" + std::to_string(++ctx.next_chat_id)},
-                  {"object", stream ? "chat.completion.chunk" : "chat.completion"},
-                  {"created", std::time(nullptr)},
-                  {"model", ctx.model_id}};
+      return "Missing required field: messages (non-empty array)";
+    inference.input = ChatPrompt(messages);
+    call.chat = {{"id", "chatcmpl-hymt-" + std::to_string(++ctx.next_chat_id)},
+                 {"object", call.stream ? "chat.completion.chunk" : "chat.completion"},
+                 {"created", std::time(nullptr)},
+                 {"model", ctx.model_id}};
   } else {
-    call->input = Field(body, "text");
-    call->target = Field(body, "target_lang", "English");
-    if (call->input.empty()) return Error(res, "Missing required field: text");
-    if (call->target.empty()) return Error(res, "Invalid target_lang");
+    inference.input = Field(body, "text");
+    inference.target = Field(body, "target_lang", "English");
+    if (inference.input.empty()) return "Missing required field: text";
+    if (inference.target.empty()) return "Invalid target_lang";
   }
 
-  auto* status = hymt_generate_options_create(&call->options);
-  if (!status) status = hymt_run_options_create(&call->run);
-  if (status) {
-    Error(res, hymt_status_message(status), 500);
-    hymt_status_release(status);
-    return;
-  }
-  hymt_run_options_set_cancel(call->run, ctx.shutdown);
   if (const auto& value = body["max_tokens"]; !value.is_null()) {
-    if (!value.is_number()) return Error(res, "Invalid max_tokens");
+    if (!value.is_number()) return "Invalid max_tokens";
     const double n = value.get<double>();
-    if (n < -1 || n > INT32_MAX || n != std::trunc(n)) return Error(res, "Invalid max_tokens");
-    hymt_generate_options_set_max_new_tokens(call->options, static_cast<int32_t>(n));
+    if (n < -1 || n > INT32_MAX || n != std::trunc(n)) return "Invalid max_tokens";
+    hymt_generate_options_set_max_new_tokens(inference.options.get(), static_cast<int32_t>(n));
   }
   if (const auto& value = body["temperature"]; !value.is_null()) {
-    if (!value.is_number()) return Error(res, "Invalid temperature");
+    if (!value.is_number()) return "Invalid temperature";
     const double t = value.get<double>();
     if (t < 0 || t > std::numeric_limits<float>::max() ||
         (t > 0 && !std::isfinite(1.0f / static_cast<float>(t))))
-      return Error(res, "Invalid temperature");
-    hymt_generate_options_set_temperature(call->options, static_cast<float>(t));
+      return "Invalid temperature";
+    hymt_generate_options_set_temperature(inference.options.get(), static_cast<float>(t));
   }
-  if (!stream) return call->Execute(&res);
-  res.set_header("Cache-Control", "no-cache");
-  res.set_chunked_content_provider("text/event-stream; charset=utf-8",
-                                   [call](size_t, httplib::DataSink& sink) {
-                                     call->sink = &sink;
-                                     call->Execute(nullptr);
-                                     if (!sink.write("data: [DONE]\n\n", 14)) return false;
-                                     sink.done();
-                                     return true;
-                                   });
+
+  return nullptr;
+}
+
+void HandleInference(ServerContext& ctx, Mode mode, const Request& req, Response& res) {
+  Completion call;
+  auto& inference = call.inference;
+  inference.mode = mode;
+  if (auto status = Create(inference.options, hymt_generate_options_create))
+    return Error(res, hymt_status_message(status.get()), 500);
+  if (const auto* error = ParseRequest(req.body, ctx, call)) return Error(res, error);
+  if (auto status = Create(inference.run, hymt_run_options_create))
+    return Error(res, hymt_status_message(status.get()), 500);
+  hymt_run_options_set_cancel(inference.run.get(), ctx.shutdown.get());
+  if (call.stream) {
+    res.set_header("Cache-Control", "no-cache");
+    res.set_chunked_content_provider(
+        "text/event-stream; charset=utf-8",
+        [engine = ctx.engine.get(), call = std::make_shared<Completion>(std::move(call))](
+            size_t, httplib::DataSink& sink) { return EventStream{*call, sink}.Write(engine); });
+    return;
+  }
+
+  const auto start = Clock::now();
+  Result result;
+  if (auto status = inference.Execute(ctx.engine.get(), result))
+    return Error(res, hymt_status_message(status.get()),
+                 hymt_status_code(status.get()) == HYMT_ERR_INVALID_ARG ? 400 : 500);
+  if (hymt_result_finish_reason(result.get()) == HYMT_FINISH_CANCELLED) return;
+  Reply(res, call.ResponseBody(result.get(), start));
 }
 
 void Routes(httplib::Server& server, ServerContext& ctx) {
@@ -249,15 +287,20 @@ void Routes(httplib::Server& server, ServerContext& ctx) {
     Reply(res, {{"status", "ok"},
                 {"model", ctx.model_id},
                 {"version", hymt_version()},
-                {"max_context", hymt_engine_max_context(ctx.engine)},
+                {"max_context", hymt_engine_max_context(ctx.engine.get())},
                 {"simd", hymt_simd_target()}});
   });
   server.Get("/v1/models", [&](const Request&, Response& res) {
     json model = {{"id", ctx.model_id}, {"object", "model"}, {"owned_by", "tencent-hunyuan"}};
     Reply(res, {{"object", "list"}, {"data", json::array({model})}});
   });
-  server.Post("/v1/(translate|chat/completions)",
-              [&](const Request& req, Response& res) { HandleInference(ctx, req, res); });
+
+  server.Post("/v1/translate", [&](const Request& req, Response& res) {
+    HandleInference(ctx, Mode::Translate, req, res);
+  });
+  server.Post("/v1/chat/completions", [&](const Request& req, Response& res) {
+    HandleInference(ctx, Mode::Chat, req, res);
+  });
   server.set_error_handler([](const Request& req, Response& res) {
     if (res.status == 404) Error(res, "Unknown endpoint: " + req.path, 404);
   });
@@ -282,6 +325,114 @@ std::string ExtractModelId(const std::string& path) {
   return name.empty() ? "hy-mt" : name;
 }
 
+struct Config {
+  std::string model_path;
+  std::string host = "127.0.0.1";
+  int port = 8080;
+  int threads = 0;
+  int context = 0;
+};
+
+enum class ParseResult { Ok, Help, Error };
+
+template <typename Args>
+ParseResult ParseArgs(int argc, const Args& argv, Config& config) {
+  for (int i = 1; i < argc; i += 2) {
+    const std::string_view arg = argv[i];
+    if (arg == "-h" || arg == "--help") {
+      PrintUsage(argv[0]);
+      return ParseResult::Help;
+    }
+    if (i + 1 == argc || std::string_view(argv[i + 1]).empty()) {
+      std::cerr << "Expected a value for " << arg << "\n";
+      return ParseResult::Error;
+    }
+    const std::string_view value = argv[i + 1];
+    if (arg == "-m" || arg == "--model") {
+      config.model_path = value;
+    } else if (arg == "--host") {
+      config.host = value;
+    } else {
+      int n = 0;
+      const auto end = value.data() + value.size();
+      const auto [ptr, ec] = std::from_chars(value.data(), end, n);
+      const bool valid = ec == std::errc{} && ptr == end && n >= 0;
+      if (valid && arg == "--port" && n > 0 && n <= 65535) {
+        config.port = n;
+      } else if (valid && (arg == "-j" || arg == "--threads")) {
+        config.threads = n;
+      } else if (valid && arg == "--ctx") {
+        config.context = n;
+      } else {
+        std::cerr << "Unknown option or invalid value for " << arg << "\n";
+        return ParseResult::Error;
+      }
+    }
+  }
+
+  if (config.model_path.empty()) {
+    PrintUsage(argv[0]);
+    return ParseResult::Error;
+  }
+
+  return ParseResult::Ok;
+}
+
+Status Initialize(const Config& config, ServerContext& ctx) {
+  Handle<hymt_engine_options_t, hymt_engine_options_release> options;
+  if (auto status = Create(options, hymt_engine_options_create)) return status;
+  hymt_engine_options_set_num_threads(options.get(), config.threads);
+  hymt_engine_options_set_max_context(options.get(), config.context);
+  hymt_engine_t* engine = nullptr;
+  Status status(hymt_engine_load(config.model_path.c_str(), options.get(), &engine));
+  ctx.engine.reset(engine);
+  if (status) return status;
+  ctx.model_id = ExtractModelId(config.model_path);
+  return Create(ctx.shutdown, hymt_cancel_create);
+}
+
+int Serve(ServerContext& ctx, const std::string& host, int port) {
+  httplib::Server server;
+  // 8 permanent workers, up to 32 active and 32 queued connections.
+  server.new_task_queue = [] { return new httplib::ThreadPool(8, 32, 32); };
+  server.set_keep_alive_max_count(1);
+  server.set_read_timeout(15).set_write_timeout(30).set_payload_max_length(4 * 1024 * 1024);
+  Routes(server, ctx);
+  if (!server.bind_to_port(host, port)) {
+    std::cerr << "Failed to bind " << host << ":" << port << "\n";
+    return 1;
+  }
+#ifndef _WIN32
+  std::signal(SIGPIPE, SIG_IGN);
+#endif
+  std::signal(SIGINT, [](int) { stopping = true; });
+  std::signal(SIGTERM, [](int) { stopping = true; });
+  std::cerr << "[hymt_server] Loaded " << ctx.model_id << " | simd=" << hymt_simd_target()
+            << "\n[hymt_server] Web UI: http://" << host << ":" << port << "/\n";
+  std::thread shutdown([&] {
+    while (!stopping) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    hymt_cancel_request(ctx.shutdown.get());
+    server.stop();
+  });
+  const bool ok = server.listen_after_bind();
+  stopping = true;
+  shutdown.join();
+  return ok ? 0 : 1;
+}
+
+template <typename Args>
+int Run(int argc, const Args& argv) {
+  Config config;
+  const auto parsed = ParseArgs(argc, argv, config);
+  if (parsed != ParseResult::Ok) return parsed == ParseResult::Help ? 0 : 1;
+  ServerContext ctx;
+  if (auto status = Initialize(config, ctx)) {
+    std::cerr << hymt_status_message(status.get()) << "\n";
+    return 1;
+  }
+  return Serve(ctx, config.host, config.port);
+}
+
 }  // namespace
 
 #ifdef _WIN32
@@ -302,86 +453,8 @@ int main() {
     argv[i].pop_back();
   }
   LocalFree(wide);
-#else
-int main(int argc, char** argv) {
-#endif
-  std::string model_path;
-  std::string host = "127.0.0.1";
-  int port = 8080;
-  hymt_engine_options_t* options = nullptr;
-  if (auto* error = hymt_engine_options_create(&options)) return StartupError(error);
-  std::unique_ptr<hymt_engine_options_t, decltype(&hymt_engine_options_release)> owned_options(
-      options, hymt_engine_options_release);
-
-  for (int i = 1; i < argc; i += 2) {
-    const std::string_view arg = argv[i];
-    if (arg == "-h" || arg == "--help") {
-      PrintUsage(argv[0]);
-      return 0;
-    }
-    if (i + 1 == argc || std::string_view(argv[i + 1]).empty()) {
-      std::cerr << "Expected a value for " << arg << "\n";
-      return 1;
-    }
-    const std::string_view value = argv[i + 1];
-    if (arg == "-m" || arg == "--model") {
-      model_path = value;
-    } else if (arg == "--host") {
-      host = value;
-    } else {
-      int n = 0;
-      const auto end = value.data() + value.size();
-      const auto [ptr, ec] = std::from_chars(value.data(), end, n);
-      const bool valid = ec == std::errc{} && ptr == end && n >= 0;
-      if (valid && arg == "--port" && n > 0 && n <= 65535) {
-        port = n;
-      } else if (valid && (arg == "-j" || arg == "--threads")) {
-        hymt_engine_options_set_num_threads(options, n);
-      } else if (valid && arg == "--ctx") {
-        hymt_engine_options_set_max_context(options, n);
-      } else {
-        std::cerr << "Unknown option or invalid value for " << arg << "\n";
-        return 1;
-      }
-    }
-  }
-
-  if (model_path.empty()) {
-    PrintUsage(argv[0]);
-    return 1;
-  }
-
-  ServerContext ctx;
-  if (auto* error = hymt_engine_load(model_path.c_str(), options, &ctx.engine))
-    return StartupError(error);
-  owned_options.reset();
-  if (auto* error = hymt_cancel_create(&ctx.shutdown)) return StartupError(error);
-  ctx.model_id = ExtractModelId(model_path);
-
-  httplib::Server server;
-  // 8 permanent workers, up to 32 active and 32 queued connections.
-  server.new_task_queue = [] { return new httplib::ThreadPool(8, 32, 32); };
-  server.set_keep_alive_max_count(1);
-  server.set_read_timeout(15).set_write_timeout(30).set_payload_max_length(4 * 1024 * 1024);
-  Routes(server, ctx);
-  if (!server.bind_to_port(host, port)) {
-    std::cerr << "Failed to bind " << host << ":" << port << "\n";
-    return 1;
-  }
-#ifndef _WIN32
-  std::signal(SIGPIPE, SIG_IGN);
-#endif
-  std::signal(SIGINT, [](int) { stopping = true; });
-  std::signal(SIGTERM, [](int) { stopping = true; });
-  std::cerr << "[hymt_server] Loaded " << ctx.model_id << " | simd=" << hymt_simd_target()
-            << "\n[hymt_server] Web UI: http://" << host << ":" << port << "/\n";
-  std::thread shutdown([&] {
-    while (!stopping) std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    hymt_cancel_request(ctx.shutdown);
-    server.stop();
-  });
-  const bool ok = server.listen_after_bind();
-  stopping = true;
-  shutdown.join();
-  return ok ? 0 : 1;
+  return Run(argc, argv);
 }
+#else
+int main(int argc, char** argv) { return Run(argc, argv); }
+#endif
