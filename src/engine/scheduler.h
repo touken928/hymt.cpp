@@ -19,6 +19,15 @@ namespace hymt {
 class BpeTokenizer;
 class Request;
 
+struct CpuBudget {
+  size_t physical = 0;
+  size_t logical = 0;
+  size_t quota = 0;
+};
+
+// Selects default total inference threads for a CPU topology and quota.
+int SelectDefaultThreads(const CpuBudget& cpu);
+
 // One worker per engine. Model and tokenizer must outlive the worker.
 class Scheduler {
  public:

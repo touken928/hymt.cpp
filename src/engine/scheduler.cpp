@@ -5,63 +5,134 @@
 #include <utility>
 #include <vector>
 
+#ifdef __linux__
+#include <charconv>
+#include <fstream>
+#include <string>
+#endif
+
 #include "engine/request.h"
 #include "hwy/contrib/thread_pool/topology.h"
 #include "tokenizer/bpe_tokenizer.h"
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#endif
-
 namespace hymt {
 namespace {
 
-int DetectPhysicalCores() {
-  size_t phys_cores = 0;
-#ifdef _WIN32
-  DWORD len = 0;
-  GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-  if (len > 0) {
-    std::vector<uint8_t> buf(len);
-    if (GetLogicalProcessorInformationEx(
-            RelationProcessorCore,
-            reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
-      size_t off = 0;
-      while (off < len) {
-        const auto* info =
-            reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(buf.data() + off);
-        if (info->Relationship == RelationProcessorCore) ++phys_cores;
-        off += info->Size;
+constexpr size_t kMaxAutoThreads = 32;
+
+#ifdef __linux__
+size_t ReadCgroupCpuQuota() {
+  auto parse_v2 = [](const std::string& path) -> size_t {
+    std::ifstream f(path);
+    std::string quota_str;
+    long long period = 0;
+    if (!(f >> quota_str >> period) || quota_str == "max" || period <= 0) return 0;
+    long long quota = 0;
+    const auto* end = quota_str.data() + quota_str.size();
+    if (std::from_chars(quota_str.data(), end, quota).ec != std::errc{} || quota <= 0) return 0;
+    return static_cast<size_t>((quota + period - 1) / period);
+  };
+
+  size_t best = 0;
+  auto apply = [&](size_t q) {
+    if (q > 0) best = best ? std::min(best, q) : q;
+  };
+
+  std::string rel;
+  if (std::ifstream cg("/proc/self/cgroup"); cg) {
+    for (std::string line; std::getline(cg, line);) {
+      if (line.rfind("0::", 0) == 0) {
+        rel = line.substr(3);
+        break;
       }
     }
   }
-#endif
-  if (phys_cores == 0) {
-    hwy::Topology topo;
-    for (const auto& pkg : topo.packages) {
-      phys_cores += pkg.cores.size();
-    }
-    const size_t hw = std::thread::hardware_concurrency();
-    hwy::LogicalProcessorSet allowed;
-    if (phys_cores && phys_cores == topo.lps.size() && hw > phys_cores && hw > 2 &&
-        !hwy::GetThreadAffinity(allowed)) {
-      phys_cores = std::min(2 * phys_cores, hw - 2);
-    }
+  for (;;) {
+    apply(parse_v2("/sys/fs/cgroup" + rel + "/cpu.max"));
+    if (rel.empty() || rel == "/") break;
+    const size_t slash = rel.rfind('/');
+    rel = (slash == std::string::npos) ? "" : rel.substr(0, slash);
   }
-  if (phys_cores > 0) return static_cast<int>(phys_cores);
-  unsigned hw = std::thread::hardware_concurrency();
-  return hw >= 8 ? static_cast<int>(hw / 2) : (hw > 0 ? static_cast<int>(hw) : 4);
+  if (best > 0) return best;
+
+  long long quota = 0, period = 0;
+  if ((std::ifstream("/sys/fs/cgroup/cpu/cpu.cfs_quota_us") >> quota) &&
+      (std::ifstream("/sys/fs/cgroup/cpu/cpu.cfs_period_us") >> period) &&
+      quota > 0 && period > 0) {
+    return static_cast<size_t>((quota + period - 1) / period);
+  }
+  return 0;
+}
+#endif
+
+CpuBudget ProbeCpuBudget() {
+  const size_t hw = std::thread::hardware_concurrency();
+  hwy::Topology topo;
+  hwy::LogicalProcessorSet allowed;
+  const bool has_affinity = hwy::GetThreadAffinity(allowed) && allowed.Count() > 0;
+#ifdef _WIN32
+  // Highway's Windows affinity mask covers only the first 64 logical processors.
+  const bool affinity_capped = has_affinity && !(hw > 64 && allowed.Count() == 64);
+#else
+  const bool affinity_capped = has_affinity;
+#endif
+
+  CpuBudget cpu;
+  if (!topo.packages.empty()) {
+    // Pick the single package with the most usable LPs to avoid cross-socket spin traffic.
+    for (const auto& pkg : topo.packages) {
+      size_t cores = 0;
+      size_t lps = 0;
+      for (const auto& core : pkg.cores) {
+        size_t usable = 0;
+        core.lps.Foreach([&](size_t lp) {
+          if (!affinity_capped || allowed.Get(lp)) ++usable;
+        });
+        if (usable > 0) {
+          ++cores;
+          lps += usable;
+        }
+      }
+      if (lps > cpu.logical) {
+        cpu.physical = cores;
+        cpu.logical = lps;
+      }
+    }
+    // Apple Silicon: Highway reports only P-cores with no affinity mask, while hw is all P+E cores.
+    if (cpu.physical > 0 && cpu.physical == topo.lps.size() && hw > cpu.logical && !has_affinity) {
+      cpu.physical = cpu.logical = hw;
+    }
+  } else {
+    cpu.logical = affinity_capped ? allowed.Count() : hw;
+    cpu.physical = cpu.logical;
+  }
+
+#ifdef __linux__
+  cpu.quota = ReadCgroupCpuQuota();
+#endif
+  return cpu;
 }
 
 size_t ResolveWorkerThreads(int threads) {
-  const int total = std::max(1, threads ? threads : DetectPhysicalCores());
+  const int total = std::max(1, threads ? threads : SelectDefaultThreads(ProbeCpuBudget()));
   return std::min(static_cast<size_t>(total - 1), hwy::ThreadPool::MaxThreads());
 }
 
 }  // namespace
+
+int SelectDefaultThreads(const CpuBudget& cpu) {
+  size_t logical = cpu.logical ? cpu.logical : 4;
+  size_t physical = cpu.physical ? std::min(cpu.physical, logical) : logical;
+  if (cpu.quota > 0 && cpu.quota < logical) {
+    logical = cpu.quota;
+    physical = std::min(physical, logical);
+  }
+
+  // Use all physical cores plus half of SMT siblings, leaving headroom for kSpin barriers.
+  const size_t target = physical + (logical - physical) / 2;
+  const size_t headroom = logical >= 7 ? 2 : (logical >= 3 ? 1 : 0);
+  return static_cast<int>(std::clamp(std::min(target, logical - headroom), size_t{1}, kMaxAutoThreads));
+}
 
 Scheduler::Scheduler(const ModelWeights& weights, const BpeTokenizer& tokenizer,
                      const std::vector<uint8_t>& buckets, int max_context, int threads)

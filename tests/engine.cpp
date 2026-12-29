@@ -8,6 +8,7 @@
 #include "doctest.h"
 #include "engine/kv_pool.h"
 #include "engine/request.h"
+#include "engine/scheduler.h"
 #include "engine/translation.h"
 #include "kernels/kernels.h"
 #include "tokenizer/bpe_tokenizer.h"
@@ -171,4 +172,30 @@ TEST_CASE("Tokens with no visible bytes still consume the generation budget") {
   CHECK(req.Wait({}, output) == Completion::Length);
   CHECK(output.text == "visible");
   CHECK(output.generated_tokens == 2);
+}
+
+TEST_CASE("Default thread selection balances SMT, hybrid cores, headroom, and quotas") {
+  // Non-SMT multi-core (Apple Silicon P+E, ARM servers, VMs)
+  CHECK(SelectDefaultThreads({10, 10, 0}) == 8);  // M4/M5 Air (4P+6E)
+  CHECK(SelectDefaultThreads({8, 8, 0}) == 6);    // M1/M2/M3 Air (4P+4E) / 8C non-SMT
+  CHECK(SelectDefaultThreads({14, 14, 0}) == 12); // M4 Pro (10P+4E)
+
+  // Homogeneous SMT (AMD Zen / Intel)
+  CHECK(SelectDefaultThreads({8, 16, 0}) == 12);  // Ryzen 7 8C/16T
+  CHECK(SelectDefaultThreads({6, 12, 0}) == 9);   // 6C/12T
+  CHECK(SelectDefaultThreads({4, 8, 0}) == 6);    // 4C/8T
+  CHECK(SelectDefaultThreads({2, 4, 0}) == 3);    // 2C/4T
+
+  // Hybrid P+E with SMT (e.g. Intel 13700K: 8P*2 + 8E = 16C/24T)
+  CHECK(SelectDefaultThreads({16, 24, 0}) == 20);
+
+  // Small CPUs and fallback
+  CHECK(SelectDefaultThreads({2, 2, 0}) == 2);
+  CHECK(SelectDefaultThreads({1, 1, 0}) == 1);
+  CHECK(SelectDefaultThreads({0, 0, 0}) == 3);    // fallback 4 -> headroom 1
+
+  // Container quota and many-core auto cap
+  CHECK(SelectDefaultThreads({64, 64, 4}) == 3);
+  CHECK(SelectDefaultThreads({64, 64, 1}) == 1);
+  CHECK(SelectDefaultThreads({32, 64, 0}) == 32);
 }
