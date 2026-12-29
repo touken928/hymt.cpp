@@ -51,6 +51,37 @@ void QuantizeInputPacked(GgmlType weight_type, const float* x, int cols,
                          uint8_t* q_buf, size_t q_stride, int tok_idx, int batch);
 void DequantizeRow(GgmlType type, const uint8_t* row_ptr, float* out, int cols);
 
+// Private coarse projection format. Rounds up to full 4-row quads.
+struct Q2Quad {
+  uint16_t d[4];
+  uint8_t qs[4][kQk2_0C / 4];
+};
+static_assert(sizeof(Q2Quad) == 4 * sizeof(BlockQ2_0C));
+
+struct CoarseQ2 {
+  Q2Quad* groups;
+  int blocks;
+
+  // Address one logical row identically when packing, scoring isolated
+  // tokens and unpacking batch tiles. Full SIMD groups use groups directly.
+  struct Row {
+    Q2Quad* group;
+    size_t lane;
+    struct Block {
+      uint16_t& d;
+      uint8_t* qs;
+    };
+    Block operator[](int b) const { return {group[b].d[lane], group[b].qs[lane]}; }
+  };
+
+  Row operator[](size_t r) const { return {groups + (r / 4) * blocks, r % 4}; }
+};
+
+// Scores [begin, end). Activations are contiguous for one token and
+// block-major for a batch. Output starts at the first requested row.
+void ProjectCoarseQ2(const CoarseQ2& w, size_t begin, size_t end, const void* input,
+                     int batch, float* out, size_t stride);
+
 // Multi-row quantized MatVec kernels (4-row microkernels, single HWY dispatch per chunk)
 void MatVecRowsQ2_0C(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
                      const void* q_input, int cols, float* y_out);

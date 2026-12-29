@@ -3,6 +3,7 @@
 #include "hwy/highway.h"
 #include "kernels/kernels.h"
 
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -39,6 +40,34 @@ void CheckBatch(int batch) {
                             batch, cols, out.data(), stride);
 
   CAPTURE(batch);
+  if (batch == 1 || batch == 4 || batch == 7) {
+    constexpr int grouped = rows / 4 * 4;
+    std::vector<kernels::Q2Quad> groups((rows + 3) / 4 * blocks);
+    const kernels::CoarseQ2 coarse{groups.data(), blocks};
+    for (int r = 0; r < rows; ++r) {
+      const auto dst = coarse[r];
+      for (int b = 0; b < blocks; ++b) {
+        const auto& src = w[r * blocks + b];
+        dst[b].d = src.d;
+        std::memcpy(dst[b].qs, src.qs, sizeof(src.qs));
+      }
+    }
+    // Bucket boundaries may split groups. Include single extra tokens and the final three rows.
+    for (int begin : {0, 1, 2, 3, grouped - 1, grouped, rows - 1}) {
+      for (int end : {begin + 1, grouped - 1, grouped, rows}) {
+        if (end <= begin) continue;
+        CAPTURE(begin);
+        CAPTURE(end);
+        std::vector<float> scores(batch * stride, -1.f);
+        kernels::ProjectCoarseQ2(coarse, begin, end, x.data(), batch, scores.data() + begin, stride);
+        for (int i = 0; i < batch * stride; ++i) {
+          const int r = i % stride;
+          REQUIRE(scores[i] == (r >= begin && r < end ? out[i] : -1.f));
+        }
+      }
+    }
+  }
+
   for (int t = 0; t < batch; ++t) {
     ActQ2_0C token[subblocks];
     for (int s = 0; s < subblocks; ++s) token[s] = x[s * batch + t];

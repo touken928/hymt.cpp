@@ -1,6 +1,7 @@
 #pragma once
 
 #include "hwy/contrib/thread_pool/thread_pool.h"
+#include "kernels/kernels.h"
 #include "model/kv_cache.h"
 #include "model/scratchpad.h"
 #include "model/weights.h"
@@ -8,6 +9,19 @@
 #include <cstdint>
 
 namespace hymt {
+
+// Small projections use one contiguous activation per token. The tiled
+// kernels read one block across all tokens instead.
+constexpr int kSmallBatchMax = 3;
+
+inline void QuantizeTokenForBatch(GgmlType wtype, const float* x, int cols,
+                                  uint8_t* q_buf, size_t q_stride, int t, int batch) {
+  if (batch <= kSmallBatchMax) {
+    kernels::QuantizeInputFor(wtype, x, cols, q_buf + static_cast<size_t>(t) * q_stride);
+  } else {
+    kernels::QuantizeInputPacked(wtype, x, cols, q_buf, q_stride, t, batch);
+  }
+}
 
 // Single token entry in a heterogeneous continuous-batching step (may mix decode tokens
 // and chunked-prefill tokens from multiple concurrent requests).
@@ -28,9 +42,8 @@ void ForwardBatch(const ModelWeights& model,
                   const BatchToken* items,
                   int batch);
 
-// Project the normalized rows into sp.logits (optionally restricted to [row_begin, row_end)).
+// Project the normalized rows into sp.logits.
 void ProjectLogits(const TensorView& w, const float* input, Scratchpad& sp,
-                   hwy::ThreadPool& pool, int count,
-                   size_t row_begin = 0, size_t row_end = 0);
+                   hwy::ThreadPool& pool, int count);
 
 }  // namespace hymt

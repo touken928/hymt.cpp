@@ -164,6 +164,28 @@ TEST_CASE("LM head vocabulary buckets, extra tokens, and tie-breaking") {
   CHECK(sampler_extra.Sample(sp.logits.get(), rows, cands) == 598);
   CHECK(sampler.Sample(sp.logits.get() + rows, rows, cands + 1) == 597);
 
+  // Start inside a quad. Tiled and token-major projection must preserve each
+  // request's extra tokens and penalties, even when the same ID occurs twice.
+  buckets[200] = 0;
+  head.Init(w, pool, &buckets);
+  const VocabFilter middle{2, {}}, extras{2, {599, 599, 598}};
+  const LmHeadInput cases[] = {{sampler, &middle}, {sampler, &extras}, {sampler_extra, &extras}};
+  const int winners[] = {398, 599, 598};
+  for (int batch : {1, 3, 4, 8}) {
+    std::fill_n(sp.xb.get(), batch * cols, 1.f);
+    std::vector<LmHeadInput> inputs;
+    for (int t = 0; t < batch; ++t) inputs.push_back(cases[t % 3]);
+    cands = head.Run(pool, sp, inputs);
+    REQUIRE(cands != nullptr);
+    for (int t = 0; t < batch; ++t) {
+      auto& policy = t % 3 == 2 ? sampler_extra : sampler;
+      CHECK(policy.Sample(sp.logits.get() + t * rows, rows, cands + t) == winners[t % 3]);
+      auto ids = cands[t];
+      std::sort(ids.begin(), ids.end());
+      CHECK(std::adjacent_find(ids.begin(), ids.end()) == ids.end());
+    }
+  }
+
   // 5. Bucketed tie-breaking: smaller vocab_id wins even in a later bucket.
   std::fill(weights.begin(), weights.end(), 1.f);
   std::vector<uint8_t> rev_buckets(rows);

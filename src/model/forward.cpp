@@ -9,8 +9,6 @@ namespace hymt {
 
 namespace {
 
-constexpr int kSmallBatchMax = 3;
-
 struct ProjTarget {
   const TensorView* w;
   float* y;
@@ -37,15 +35,6 @@ void ParallelTokens(hwy::ThreadPool& pool, int batch, const Fn& fn) {
     const int t1 = static_cast<int>((static_cast<uint64_t>(batch) * (tid + 1)) / tasks);
     for (int t = t0; t < t1; ++t) fn(t);
   });
-}
-
-inline void QuantizeTokenForBatch(GgmlType wtype, const float* x, int cols,
-                                  uint8_t* q_buf, size_t q_stride, int t, int batch) {
-  if (batch <= kSmallBatchMax) {
-    kernels::QuantizeInputFor(wtype, x, cols, q_buf + static_cast<size_t>(t) * q_stride);
-  } else {
-    kernels::QuantizeInputPacked(wtype, x, cols, q_buf, q_stride, t, batch);
-  }
 }
 
 void QuantizeBatch(hwy::ThreadPool& pool, GgmlType wtype, const float* x_batch,
@@ -428,14 +417,8 @@ void ForwardBatch(const ModelWeights& model,
 }
 
 void ProjectLogits(const TensorView& w, const float* input, Scratchpad& sp,
-                   hwy::ThreadPool& pool, int count,
-                   size_t row_begin, size_t row_end) {
-  if (row_end == 0 || row_end > w.rows) row_end = w.rows;
-  const TensorView view = (row_begin == 0 && row_end == w.rows)
-                              ? w
-                              : TensorView{w.RowPtr(row_begin), w.cols, row_end - row_begin,
-                                           w.type, w.row_bytes};
-  const ProjTarget target = {&view, sp.logits.get() + row_begin, static_cast<size_t>(w.rows)};
+                   hwy::ThreadPool& pool, int count) {
+  const ProjTarget target = {&w, sp.logits.get(), static_cast<size_t>(w.rows)};
   ProjectSharedInput(pool, input, static_cast<int>(w.cols), &target, 1,
                      sp.q_buf.get(), sp.q_stride, count, false);
 }

@@ -31,7 +31,8 @@ HWY_INLINE int32_t ReduceQ2Dot(D16, V16 acc) {
 // - Dot32 branch (ARM DotProd/SVE, x86 VNNI): single-instruction 8b x 8b -> i32 (sdot / vpdpbusd)
 // - Pairwise16 branch (x86 SSE4/AVX2 without VNNI): u8 x i8 -> i16 (vpmaddubsw)
 // Algebraic identity: sum((2*q - 3) * x) = 2 * sum(q * x) - 3 * sum(x), with q in {0, 1, 2, 3}.
-HWY_INLINE float DotRow1Q2_0C(const BlockQ2_0C* w_blocks, const ActQ2_0C* x_blocks, int nb,
+template <class Row>
+HWY_INLINE float DotRow1Q2_0C(Row w_blocks, const ActQ2_0C* x_blocks, int nb,
                               size_t stride = 1) {
 #if HWY_TARGET != HWY_SCALAR
 #if HYMT_USE_DOT32
@@ -139,13 +140,9 @@ HWY_INLINE float DotRow1Q2_0C(const BlockQ2_0C* w_blocks, const ActQ2_0C* x_bloc
 // Four rows share each activation load. Dot32 leaves the middle two
 // fields at 4x and 16x scale until reduction. Pairwise16 splits nibbles
 // to keep the intermediate sums within int16 range.
-HWY_INLINE void DotRow4Q2_0C(const BlockQ2_0C* w0,
-                             const BlockQ2_0C* w1,
-                             const BlockQ2_0C* w2,
-                             const BlockQ2_0C* w3,
-                             const ActQ2_0C* x_blocks,
-                             int nb,
-                             float* y_out) {
+template <class Scales, class Quants>
+HWY_INLINE void DotFourQ2(Scales scales_at, Quants quants_at,
+                          const ActQ2_0C* x_blocks, int nb, float* y_out) {
 #if HYMT_USE_DOT32
   const hn::CappedTag<int32_t, 16> d32;
   const hn::Repartition<uint8_t, decltype(d32)> du8;
@@ -159,12 +156,12 @@ HWY_INLINE void DotRow4Q2_0C(const BlockQ2_0C* w0,
   auto total = hn::Zero(df);
 
   for (int b = 0; b < nb; ++b) {
-    const auto scales = Fp16x4ToFp32(df, w0[b].d, w1[b].d, w2[b].d, w3[b].d);
+    const auto scales = scales_at(df, b);
 
-    const uint8_t* qs0 = w0[b].qs;
-    const uint8_t* qs1 = w1[b].qs;
-    const uint8_t* qs2 = w2[b].qs;
-    const uint8_t* qs3 = w3[b].qs;
+    const uint8_t* qs0 = quants_at(b, 0);
+    const uint8_t* qs1 = quants_at(b, 1);
+    const uint8_t* qs2 = quants_at(b, 2);
+    const uint8_t* qs3 = quants_at(b, 3);
     const ActQ2_0C* xb = x_blocks + b * (kQk2_0C / kActQ2_0CBlock);
 
     auto block = hn::Zero(df);
@@ -235,10 +232,10 @@ HWY_INLINE void DotRow4Q2_0C(const BlockQ2_0C* w0,
   auto vtot = hn::Zero(df4);
 
   for (int b = 0; b < nb; ++b) {
-    const uint8_t* qs0 = w0[b].qs;
-    const uint8_t* qs1 = w1[b].qs;
-    const uint8_t* qs2 = w2[b].qs;
-    const uint8_t* qs3 = w3[b].qs;
+    const uint8_t* qs0 = quants_at(b, 0);
+    const uint8_t* qs1 = quants_at(b, 1);
+    const uint8_t* qs2 = quants_at(b, 2);
+    const uint8_t* qs3 = quants_at(b, 3);
     const ActQ2_0C* xb = x_blocks + b * (kQk2_0C / kActQ2_0CBlock);
 
     auto vbs = hn::Zero(df4);
@@ -299,11 +296,25 @@ HWY_INLINE void DotRow4Q2_0C(const BlockQ2_0C* w0,
       vbs = hn::MulAdd(hn::Set(df4, xd), hn::ConvertTo(df4, isum), vbs);
     }
 
-    vtot = hn::MulAdd(Fp16x4ToFp32(df4, w0[b].d, w1[b].d, w2[b].d, w3[b].d), vbs, vtot);
+    vtot = hn::MulAdd(scales_at(df4, b), vbs, vtot);
   }
 
   hn::StoreU(vtot, df4, y_out);
 #endif
+}
+
+HWY_INLINE void DotRow4Q2_0C(const BlockQ2_0C* w0,
+                             const BlockQ2_0C* w1,
+                             const BlockQ2_0C* w2,
+                             const BlockQ2_0C* w3,
+                             const ActQ2_0C* x_blocks,
+                             int nb,
+                             float* y_out) {
+  const BlockQ2_0C* rows[] = {w0, w1, w2, w3};
+  DotFourQ2([&](auto df, int b) {
+              return Fp16x4ToFp32(df, w0[b].d, w1[b].d, w2[b].d, w3[b].d);
+            },
+            [&](int b, int lane) { return rows[lane][b].qs; }, x_blocks, nb, y_out);
 }
 #else
 constexpr auto DotRow4Q2_0C = nullptr;
@@ -311,7 +322,7 @@ constexpr auto DotRow4Q2_0C = nullptr;
 
 void MatVecRowsQ2_0CImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
                          const void* q_input, int cols, float* y_out) {
-  MatVecRows<BlockQ2_0C, DotRow1Q2_0C, DotRow4Q2_0C>(
+  MatVecRows<BlockQ2_0C, DotRow1Q2_0C<const BlockQ2_0C*>, DotRow4Q2_0C>(
       rows_ptr, row_bytes, num_rows, static_cast<const ActQ2_0C*>(q_input), cols / kQk2_0C, y_out);
 }
 
@@ -462,12 +473,10 @@ HWY_NOINLINE void KernelQ2_0C_4xN(const uint8_t* HWY_RESTRICT uq0,
 // Block-major activations share scales and bias across the row tile.
 // Each 32-row strip is unpacked ONCE per sub-block across up to 256 tokens,
 // then streamed through L1D-resident 32-token activation strips.
-void MatMulBatchQ2_0CImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
-                          const uint8_t* q_inputs, int batch,
-                          int cols, float* y_out, size_t y_stride) {
-  const int nb = cols / kQk2_0C;
-  const auto* acts = reinterpret_cast<const ActQ2_0C*>(q_inputs);
 #if HWY_TARGET != HWY_SCALAR
+template <class RowAt>
+HWY_INLINE void BatchQ2(RowAt row_at, size_t num_rows, const ActQ2_0C* acts,
+                        int batch, int nb, float* y_out, size_t y_stride) {
   constexpr size_t kMTile = 32;
   constexpr int kNTile = 256;
   constexpr int kNSub = 32;
@@ -509,10 +518,9 @@ void MatMulBatchQ2_0CImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_
               acts + static_cast<size_t>(b * 2 + sb) * static_cast<size_t>(batch) + t0;
 
           for (size_t mr = 0; mr < m_len; ++mr) {
-            const auto* w =
-                reinterpret_cast<const BlockQ2_0C*>(rows_ptr + (r0 + mr) * row_bytes) + b;
-            scale_bits[mr] = w->d;
-            unpack_sb(w->qs + sb * 64, uq[mr]);
+            const auto& w = row_at(r0 + mr)[b];
+            scale_bits[mr] = w.d;
+            unpack_sb(w.qs + sb * 64, uq[mr]);
           }
 
           for (int ts = 0; ts < n_len; ts += kNSub) {
@@ -566,10 +574,45 @@ void MatMulBatchQ2_0CImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_
       }
     }
   }
-#else
-  PackedRows<BlockQ2_0C, DotRow1Q2_0C>(rows_ptr, row_bytes, num_rows, acts, batch, nb,
-                                        y_out, y_stride);
+}
 #endif
+
+void MatMulBatchQ2_0CImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
+                          const uint8_t* q_inputs, int batch,
+                          int cols, float* y_out, size_t y_stride) {
+  const int nb = cols / kQk2_0C;
+  const auto* acts = reinterpret_cast<const ActQ2_0C*>(q_inputs);
+#if HWY_TARGET != HWY_SCALAR
+  BatchQ2([&](size_t r) { return reinterpret_cast<const BlockQ2_0C*>(rows_ptr + r * row_bytes); },
+          num_rows, acts, batch, nb, y_out, y_stride);
+#else
+  PackedRows<BlockQ2_0C, DotRow1Q2_0C<const BlockQ2_0C*>>(
+      rows_ptr, row_bytes, num_rows, acts, batch, nb, y_out, y_stride);
+#endif
+}
+
+void ProjectCoarseQ2Impl(const CoarseQ2& w, size_t begin, size_t end, const void* input,
+                         int batch, float* out, size_t stride) {
+  const auto* acts = static_cast<const ActQ2_0C*>(input);
+  size_t r = begin;
+#if HWY_TARGET != HWY_SCALAR
+  if (batch > 1) {
+    BatchQ2([&](size_t i) { return w[begin + i]; }, end - begin, acts,
+            batch, w.blocks, out, stride);
+    return;
+  }
+  for (; r < end && r % 4; ++r)
+    out[r - begin] = DotRow1Q2_0C(w[r], acts, w.blocks);
+  for (; r + 4 <= end; r += 4) {
+    const Q2Quad* group = w.groups + (r / 4) * w.blocks;
+    DotFourQ2([&](auto df, int b) { return Fp16x4ToFp32(df, group[b].d); },
+              [&](int b, int lane) { return group[b].qs[lane]; },
+              acts, w.blocks, out + (r - begin));
+  }
+#endif
+  for (; r < end; ++r)
+    for (int t = 0; t < batch; ++t)
+      out[t * stride + (r - begin)] = DotRow1Q2_0C(w[r], acts + t, w.blocks, batch);
 }
 
 #undef HYMT_USE_DOT32
@@ -582,6 +625,12 @@ HWY_AFTER_NAMESPACE();
 #if HWY_ONCE
 namespace hymt {
 namespace kernels {
+
+HWY_EXPORT(ProjectCoarseQ2Impl);
+void ProjectCoarseQ2(const CoarseQ2& w, size_t begin, size_t end, const void* input,
+                     int batch, float* out, size_t stride) {
+  HWY_DYNAMIC_DISPATCH(ProjectCoarseQ2Impl)(w, begin, end, input, batch, out, stride);
+}
 
 HWY_EXPORT(MatVecRowsQ2_0CImpl);
 HWY_EXPORT(MatMulBatchQ2_0CImpl);
