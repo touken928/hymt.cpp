@@ -57,6 +57,7 @@ class KvCache {
                                               int new_cap,
                                               int elem_dim) const;
   bool Reallocate(int new_cap);
+  void ResetBuffers();
 
   int num_layers_ = 0;
   int num_kv_heads_ = 0;

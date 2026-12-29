@@ -353,4 +353,23 @@ TEST_CASE("C ABI distinguishes unsupported GGUF versions from malformed headers"
   check(unsupported, sizeof(unsupported), HYMT_ERR_UNSUPPORTED);
   check("GGUF", 4, HYMT_ERR_CORRUPT_MODEL);
   check("BAD!", 4, HYMT_ERR_CORRUPT_MODEL);
+
+  // Minimal GGUF v3 with one tensor of an unsupported type (Q8_K=15, BF16=30).
+  for (uint32_t bad_type : {15u, 30u}) {
+    std::string buf("GGUF", 4);
+    auto append = [&](auto v) {
+      buf.append(reinterpret_cast<const char*>(&v), sizeof(v));
+    };
+    append(uint32_t{3});
+    append(uint64_t{1});
+    append(uint64_t{0});
+    append(uint64_t{1});
+    buf.push_back('w');
+    append(uint32_t{1});
+    append(uint64_t{256});
+    append(bad_type);
+    append(uint64_t{0});
+    buf.resize(64, '\0');
+    check(buf.data(), buf.size(), HYMT_ERR_UNSUPPORTED);
+  }
 }

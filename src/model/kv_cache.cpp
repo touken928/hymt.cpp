@@ -24,17 +24,21 @@ hwy::AlignedFreeUniquePtr<T[]> KvCache::AllocAndCopy(const hwy::AlignedFreeUniqu
   return next;
 }
 
+void KvCache::ResetBuffers() {
+  k_q8_.reset();
+  v_q8_.reset();
+  k_scale_.reset();
+  v_scale_.reset();
+  capacity_ = 0;
+  current_len_ = 0;
+}
+
 void KvCache::Init(const ModelConfig& cfg, int max_seq_len) {
   num_layers_ = cfg.num_layers;
   num_kv_heads_ = cfg.num_kv_heads;
   head_dim_ = cfg.head_dim;
   max_seq_len_ = std::max(2, max_seq_len);
-  capacity_ = 0;
-  current_len_ = 0;
-  k_q8_.reset();
-  v_q8_.reset();
-  k_scale_.reset();
-  v_scale_.reset();
+  ResetBuffers();
 }
 
 bool KvCache::Reallocate(int new_cap) {
@@ -68,14 +72,9 @@ bool KvCache::Reserve(int required_len) {
 
 void KvCache::DropExpandedBuffers() {
   current_len_ = 0;
-  const int target = std::min(kInitialCapacity, max_seq_len_);
-  if (capacity_ <= target) return;
+  if (capacity_ <= std::min(kInitialCapacity, max_seq_len_)) return;
   // Release expanded buffers before allocating smaller ones to avoid a transient peak.
-  k_q8_.reset();
-  v_q8_.reset();
-  k_scale_.reset();
-  v_scale_.reset();
-  capacity_ = 0;
+  ResetBuffers();
 }
 
 void KvCache::Store(int layer, int pos, const float* k_vec, const float* v_vec) {

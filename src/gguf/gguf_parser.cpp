@@ -11,7 +11,7 @@ class Cursor {
   Cursor(const uint8_t* data, size_t size) : data_(data), size_(size) {}
 
   size_t pos() const { return pos_; }
-  size_t remaining() const { return pos_ <= size_ ? size_ - pos_ : 0; }
+  size_t remaining() const { return size_ - pos_; }
 
   template <typename T>
   bool Read(T& out) {

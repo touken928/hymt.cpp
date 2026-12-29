@@ -57,10 +57,6 @@ LoadError ModelWeights::LoadFromGguf(const GgufFile& gguf, std::string& error) {
     error = "LM head shape does not match hidden size and vocabulary";
     return LoadError::CorruptModel;
   }
-  if (output.type == GgmlType::BF16 || output.type == GgmlType::Q8_K) {
-    error = std::string("Unsupported LM head type: ") + FormatOf(output.type).name;
-    return LoadError::Unsupported;
-  }
 
   layers.clear();
   if (config.num_layers <= 0) {

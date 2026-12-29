@@ -28,7 +28,7 @@ void CheckBatch(int batch) {
   constexpr size_t row_bytes = blocks * sizeof(BlockQ8_0);
   std::vector<float> out(batch * stride, -1.0f);
   kernels::MatMulBatchQ8_0(weights, row_bytes, rows, reinterpret_cast<const uint8_t*>(x.data()),
-                           blocks * sizeof(ActQ8_0), batch, cols, out.data(), stride);
+                           batch, cols, out.data(), stride);
 
   CAPTURE(batch);
   for (int t = 0; t < batch; ++t) {

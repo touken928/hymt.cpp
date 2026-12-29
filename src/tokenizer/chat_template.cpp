@@ -208,12 +208,9 @@ bool ExecNodes(const std::vector<Node>& nodes, ValueMap& env, std::string& out, 
         if (!n.expr.Eval(env, v, err)) return false;
         size_t dot = n.text.find('.');
         if (dot != std::string::npos) {
-          std::string obj = n.text.substr(0, dot);
-          std::string attr = n.text.substr(dot + 1);
-          auto it = env.find(obj);
-          if (it != env.end()) {
-            if (auto* m = std::get_if<std::shared_ptr<ValueMap>>(&it->second.data)) {
-              if (*m) (**m)[attr] = std::move(v);
+          if (auto it = env.find(n.text.substr(0, dot)); it != env.end()) {
+            if (auto* m = std::get_if<std::shared_ptr<ValueMap>>(&it->second.data); m && *m) {
+              (**m)[n.text.substr(dot + 1)] = std::move(v);
             }
           }
         } else {

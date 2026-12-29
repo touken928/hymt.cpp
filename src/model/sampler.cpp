@@ -37,16 +37,20 @@ size_t Sampler::CollectPenalizedRows(int vocab_size, const int32_t* vocab_to_row
 void Sampler::Penalize(float* logits, int vocab_size, const int32_t* vocab_to_row) const {
   int32_t rows[128];
   const size_t count = CollectPenalizedRows(vocab_size, vocab_to_row, rows);
-  const float pen = repetition_penalty_;
   for (size_t i = 0; i < count; ++i) {
-    float& value = logits[rows[i]];
-    value = value > 0.0f ? value / pen : value * pen;
+    logits[rows[i]] = ApplyPenalty(logits[rows[i]]);
   }
 }
 
 int32_t Sampler::Sample(float* logits, int vocab_size, const Candidates* ids) {
   Penalize(logits, vocab_size);
-  if (ids) return *std::min_element(ids->begin(), ids->end(), BestFirst{logits});
+  if (ids) {
+    // Rank equal scores by token ID, including across disjoint worker ranges.
+    auto better = [logits](int32_t a, int32_t b) {
+      return logits[a] > logits[b] || (logits[a] == logits[b] && a < b);
+    };
+    return *std::min_element(ids->begin(), ids->end(), better);
+  }
   if (IsGreedy()) return kernels::ArgMax(logits, vocab_size);
 
   // Top-K selection

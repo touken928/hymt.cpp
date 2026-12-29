@@ -75,24 +75,7 @@ HWY_EXPORT(QuantizeRowActQ2_0CImpl);
 HWY_EXPORT(QuantizeRowQ8KImpl);
 
 void QuantizeInputFor(GgmlType weight_type, const float* x, int cols, void* q_scratch) {
-  switch (weight_type) {
-    case GgmlType::Q2_0C:
-      HWY_DYNAMIC_DISPATCH(QuantizeRowActQ2_0CImpl)(x, static_cast<ActQ2_0C*>(q_scratch), cols, 1);
-      break;
-    case GgmlType::Q8_0:
-      HWY_DYNAMIC_DISPATCH(QuantizeRowActQ8_0Impl)(x, static_cast<ActQ8_0*>(q_scratch), cols, 1);
-      break;
-    case GgmlType::Q4_K:
-    case GgmlType::Q6_K:
-      HWY_DYNAMIC_DISPATCH(QuantizeRowQ8KImpl)(x, static_cast<BlockQ8K*>(q_scratch), cols, 1);
-      break;
-    case GgmlType::F32:
-    case GgmlType::F16:
-      std::memcpy(q_scratch, x, static_cast<size_t>(cols) * sizeof(float));
-      break;
-    default:
-      break;
-  }
+  QuantizeInputPacked(weight_type, x, cols, static_cast<uint8_t*>(q_scratch), 0, 0, 1);
 }
 
 void QuantizeInputPacked(GgmlType weight_type, const float* x, int cols,

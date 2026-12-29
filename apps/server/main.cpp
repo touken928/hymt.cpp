@@ -19,10 +19,10 @@
 #include <string_view>
 #include <thread>
 #include <utility>
-#include <vector>
 
 #ifdef _WIN32
 #include <shellapi.h>
+#include <vector>
 #endif
 
 namespace {

@@ -124,7 +124,7 @@ std::string TranslationPrompt(const BpeTokenizer& tokenizer, std::string_view te
   }
 
   std::string user_msg;
-  if (lang_lower == "zh" || lang_lower == "chinese" || target_lang == "中文" ||
+  if (lang_lower == "zh" || lang_lower == "chinese" || lang_lower == "中文" ||
       lang_lower == "zh-cn" || lang_lower == "zh-hans") {
     user_msg = "将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\n";
   } else {

@@ -50,10 +50,6 @@ inline void QuantizeTokenForBatch(GgmlType wtype, const float* x, int cols,
 
 void QuantizeBatch(hwy::ThreadPool& pool, GgmlType wtype, const float* x_batch,
                    int batch, int cols, uint8_t* q_buf, size_t q_stride) {
-  if (batch == 1) {
-    kernels::QuantizeInputFor(wtype, x_batch, cols, q_buf);
-    return;
-  }
   ParallelTokens(pool, batch, [&](int t) {
     QuantizeTokenForBatch(wtype, x_batch + static_cast<size_t>(t) * cols, cols,
                           q_buf, q_stride, t, batch);
@@ -63,9 +59,7 @@ void QuantizeBatch(hwy::ThreadPool& pool, GgmlType wtype, const float* x_batch,
 inline void RunMatMulRows(GgmlType wtype, const uint8_t* rows_ptr, size_t row_bytes,
                           size_t num_rows, const uint8_t* q_buf, size_t q_stride,
                           int batch, int cols, float* y_out, size_t y_stride) {
-  if (batch == 1) {
-    kernels::DispatchMatVecRows(wtype, rows_ptr, row_bytes, num_rows, q_buf, cols, y_out);
-  } else if (batch <= kSmallBatchMax) {
+  if (batch <= kSmallBatchMax) {
     for (int t = 0; t < batch; ++t) {
       kernels::DispatchMatVecRows(wtype, rows_ptr, row_bytes, num_rows,
                                   q_buf + static_cast<size_t>(t) * q_stride,
@@ -163,7 +157,7 @@ uint8_t* TryPrepareFfnDown(hwy::ThreadPool& pool, const LayerWeights& weights,
 
   static_assert(kActQ2_0CBlock == kQkK);
   constexpr int kChunk = kQkK;
-  if (inter % kChunk != 0 || kChunk % kernels::SwiGLUVectorLanes() != 0) {
+  if (inter % kChunk != 0) {
     return nullptr;
   }
 

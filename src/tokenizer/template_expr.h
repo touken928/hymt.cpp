@@ -27,14 +27,11 @@ struct Value {
   Value() = default;
   Value(bool b) : data(b) {}
   Value(int64_t n) : data(n) {}
-  Value(int n) : data(static_cast<int64_t>(n)) {}
   Value(std::string s) : data(std::move(s)) {}
-  Value(const char* s) : data(std::string(s)) {}
   Value(ValueList list) : data(std::move(list)) {}
   Value(std::shared_ptr<ValueMap> map) : data(std::move(map)) {}
 
   bool IsTruthy() const {
-    if (std::holds_alternative<None>(data)) return false;
     if (auto* b = std::get_if<bool>(&data)) return *b;
     if (auto* n = std::get_if<int64_t>(&data)) return *n != 0;
     if (auto* s = std::get_if<std::string>(&data)) return !s->empty();

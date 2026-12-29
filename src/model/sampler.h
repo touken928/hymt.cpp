@@ -21,20 +21,15 @@ class Sampler {
       : history_(history), temperature_(temperature), repetition_penalty_(repetition_penalty) {}
 
   bool IsGreedy() const { return temperature_ <= 0.0f; }
-  float RepetitionPenalty() const { return repetition_penalty_; }
+  float ApplyPenalty(float value) const {
+    return value > 0.0f ? value / repetition_penalty_ : value * repetition_penalty_;
+  }
   // Collects sorted unique penalized row indices into `out_rows` (capacity >= 128).
   size_t CollectPenalizedRows(int vocab_size, const int32_t* vocab_to_row,
                               int32_t* out_rows) const;
   void Penalize(float* logits, int vocab_size, const int32_t* vocab_to_row = nullptr) const;
 
   using Candidates = std::array<int32_t, 128>;
-  // Rank equal scores by token ID, including across disjoint worker ranges.
-  struct BestFirst {
-    const float* scores;
-    bool operator()(int a, int b) const {
-      return scores[a] > scores[b] || (scores[a] == scores[b] && a < b);
-    }
-  };
   int32_t Sample(float* logits, int vocab_size, const Candidates* ids = nullptr);
 
  private:

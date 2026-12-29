@@ -136,14 +136,6 @@ HWY_INLINE float DotRow1Q2_0C(const BlockQ2_0C* w_blocks, const ActQ2_0C* x_bloc
 }
 
 #if HWY_TARGET != HWY_SCALAR
-HWY_INLINE auto Q2Scales4(const uint16_t* bits) {
-  const hn::FixedTag<float, 4> df;
-  const hn::FixedTag<hwy::float16_t, 4> df16;
-  const hn::FixedTag<uint16_t, 4> du16;
-  return hn::PromoteTo(df, hn::BitCast(df16, hn::LoadU(du16, bits)));
-}
-#endif
-
 // Four rows share each activation load. Dot32 leaves the middle two
 // fields at 4x and 16x scale until reduction. Pairwise16 splits nibbles
 // to keep the intermediate sums within int16 range.
@@ -154,7 +146,6 @@ HWY_INLINE void DotRow4Q2_0C(const BlockQ2_0C* w0,
                              const ActQ2_0C* x_blocks,
                              int nb,
                              float* y_out) {
-#if HWY_TARGET != HWY_SCALAR
 #if HYMT_USE_DOT32
   const hn::CappedTag<int32_t, 16> d32;
   const hn::Repartition<uint8_t, decltype(d32)> du8;
@@ -168,8 +159,7 @@ HWY_INLINE void DotRow4Q2_0C(const BlockQ2_0C* w0,
   auto total = hn::Zero(df);
 
   for (int b = 0; b < nb; ++b) {
-    const uint16_t scale_bits[] = {w0[b].d, w1[b].d, w2[b].d, w3[b].d};
-    const auto scales = Q2Scales4(scale_bits);
+    const auto scales = Fp16x4ToFp32(df, w0[b].d, w1[b].d, w2[b].d, w3[b].d);
 
     const uint8_t* qs0 = w0[b].qs;
     const uint8_t* qs1 = w1[b].qs;
@@ -314,13 +304,10 @@ HWY_INLINE void DotRow4Q2_0C(const BlockQ2_0C* w0,
 
   hn::StoreU(vtot, df4, y_out);
 #endif
-#else
-  y_out[0] = DotRow1Q2_0C(w0, x_blocks, nb);
-  y_out[1] = DotRow1Q2_0C(w1, x_blocks, nb);
-  y_out[2] = DotRow1Q2_0C(w2, x_blocks, nb);
-  y_out[3] = DotRow1Q2_0C(w3, x_blocks, nb);
-#endif
 }
+#else
+constexpr auto DotRow4Q2_0C = nullptr;
+#endif
 
 void MatVecRowsQ2_0CImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
                          const void* q_input, int cols, float* y_out) {
@@ -343,7 +330,7 @@ HWY_NOINLINE void KernelQ2_0C_4xN(const uint8_t* HWY_RESTRICT uq0,
                                   float* HWY_RESTRICT acc_t_major,
                                   size_t acc_stride) {
   const hn::FixedTag<float, 4> df4;
-  const auto vdw = Q2Scales4(scale_bits);
+  const auto vdw = Fp16x4ToFp32(df4, scale_bits);
 
 #if HYMT_USE_DOT32
   const hn::CappedTag<int32_t, 16> d32;
@@ -476,7 +463,7 @@ HWY_NOINLINE void KernelQ2_0C_4xN(const uint8_t* HWY_RESTRICT uq0,
 // Each 32-row strip is unpacked ONCE per sub-block across up to 256 tokens,
 // then streamed through L1D-resident 32-token activation strips.
 void MatMulBatchQ2_0CImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
-                          const uint8_t* q_inputs, size_t /*q_stride*/, int batch,
+                          const uint8_t* q_inputs, int batch,
                           int cols, float* y_out, size_t y_stride) {
   const int nb = cols / kQk2_0C;
   const auto* acts = reinterpret_cast<const ActQ2_0C*>(q_inputs);
@@ -605,10 +592,10 @@ void MatVecRowsQ2_0C(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
 }
 
 void MatMulBatchQ2_0C(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
-                      const uint8_t* q_inputs, size_t q_stride, int batch,
+                      const uint8_t* q_inputs, int batch,
                       int cols, float* y_out, size_t y_stride) {
   HWY_DYNAMIC_DISPATCH(MatMulBatchQ2_0CImpl)(rows_ptr, row_bytes, num_rows,
-                                             q_inputs, q_stride, batch, cols, y_out, y_stride);
+                                             q_inputs, batch, cols, y_out, y_stride);
 }
 
 }  // namespace kernels

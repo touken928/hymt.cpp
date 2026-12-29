@@ -60,9 +60,8 @@ struct ScoredBetter {
   }
 };
 
-template <class Cand>
-inline void HeapReplaceRoot(Cand* heap, int k, Cand val) {
-  const ScoredBetter<Cand> better{};
+template <class T, class Better>
+inline void HeapReplaceRoot(T* heap, int k, T val, Better better) {
   int pos = 0;
   for (;;) {
     const int left = 2 * pos + 1;
@@ -83,20 +82,16 @@ inline void PushTopK(Cand* heap, int& count, Cand cand) {
     heap[count++] = cand;
     if (count == kCandidates) std::make_heap(heap, heap + kCandidates, better);
   } else if (better(cand, heap[0])) {
-    HeapReplaceRoot(heap, kCandidates, cand);
+    HeapReplaceRoot(heap, kCandidates, cand, better);
   }
 }
 
 void Select(const float* scores, const int32_t* r2v, int begin, int end, int32_t* ids) {
   const RowBetter better{scores, r2v};
-  auto* last = ids + kCandidates;
-  std::iota(ids, last, begin);
-  std::make_heap(ids, last, better);
+  std::iota(ids, ids + kCandidates, begin);
+  std::make_heap(ids, ids + kCandidates, better);
   for (int i = begin + kCandidates; i < end; ++i) {
-    if (!better(i, ids[0])) continue;
-    std::pop_heap(ids, last, better);
-    ids[kCandidates - 1] = i;
-    std::push_heap(ids, last, better);
+    if (better(i, ids[0])) HeapReplaceRoot(ids, kCandidates, i, better);
   }
 }
 
@@ -240,9 +235,9 @@ const Sampler::Candidates* LmHead::Run(hwy::ThreadPool& pool, Scratchpad& sp,
     kernels::QuantizeInputFor(full_.type, sp.xb.get(), static_cast<int>(full_.cols), q_full);
 
     int32_t pen_rows[128];
+    const auto& sampler = inputs[0].sampler;
     const size_t pen_count =
-        inputs[0].sampler.CollectPenalizedRows(static_cast<int>(full_.rows), v2r, pen_rows);
-    const float pen = inputs[0].sampler.RepetitionPenalty();
+        sampler.CollectPenalizedRows(static_cast<int>(full_.rows), v2r, pen_rows);
 
     constexpr size_t kChunk = 256;
     const uint64_t total_b = (active_rows + 15) / 16;
@@ -270,7 +265,7 @@ const Sampler::Candidates* LmHead::Run(hwy::ThreadPool& pool, Scratchpad& sp,
         const int32_t r_end_i32 = static_cast<int32_t>(r + len);
         while (pi < pen_count && pen_rows[pi] < r_end_i32) {
           float& val = chunk_scores[static_cast<size_t>(pen_rows[pi]) - r];
-          val = val > 0.0f ? val / pen : val * pen;
+          val = sampler.ApplyPenalty(val);
           ++pi;
         }
 
@@ -288,7 +283,7 @@ const Sampler::Candidates* LmHead::Run(hwy::ThreadPool& pool, Scratchpad& sp,
               const int32_t row = static_cast<int32_t>(r + j);
               const ScoredCand cand{s, r2v ? r2v[row] : row};
               if (better(cand, wh.heap[0])) {
-                HeapReplaceRoot(wh.heap, kCandidates, cand);
+                HeapReplaceRoot(wh.heap, kCandidates, cand, better);
                 thresh = wh.heap[0].score;
               }
             }
@@ -311,7 +306,7 @@ const Sampler::Candidates* LmHead::Run(hwy::ThreadPool& pool, Scratchpad& sp,
         kernels::MatVecRowsQ2_0C(coarse_.RowPtr(row), coarse_.row_bytes, 1, q_coarse,
                                  static_cast<int>(coarse_.cols), &score);
         if (pen_count > 0 && std::binary_search(pen_rows, pen_rows + pen_count, row)) {
-          score = score > 0.0f ? score / pen : score * pen;
+          score = sampler.ApplyPenalty(score);
         }
         PushTopK(top, top_count, {score, r2v ? r2v[row] : row});
       }
@@ -354,11 +349,8 @@ const Sampler::Candidates* LmHead::Run(hwy::ThreadPool& pool, Scratchpad& sp,
       auto* ids = candidates_[t].data();
       if (build_heap) std::make_heap(ids, ids + kCandidates, better);
       for (size_t i = extra_off[t]; i < extra_off[t + 1]; ++i) {
-        const int32_t row = extra_rows_[i];
-        if (!better(row, ids[0])) continue;
-        std::pop_heap(ids, ids + kCandidates, better);
-        ids[kCandidates - 1] = row;
-        std::push_heap(ids, ids + kCandidates, better);
+        if (better(extra_rows_[i], ids[0]))
+          HeapReplaceRoot(ids, kCandidates, extra_rows_[i], better);
       }
     };
 

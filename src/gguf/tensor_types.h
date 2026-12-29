@@ -13,8 +13,6 @@ enum class GgmlType : uint32_t {
   Q8_0 = 8,
   Q4_K = 12,
   Q6_K = 14,
-  Q8_K = 15,
-  BF16 = 30,
   Q2_0C = 45,   // Hy-MT 2-bit per-channel symmetric quantization (512 weights / 130 bytes; llama.cpp PR #19357)
 };
 
@@ -91,7 +89,7 @@ inline void GetScaleMinK4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
     m = q[j + 4] & 63;
   } else {
     d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
-    m = (q[j + 4] >> 4) | ((q[j - 0] >> 6) << 4);
+    m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
   }
 }
 
@@ -154,11 +152,9 @@ constexpr TensorFormat FormatOf(GgmlType type) {
   switch (type) {
     case GgmlType::F32: return {"F32", 1, sizeof(float)};
     case GgmlType::F16: return {"F16", 1, sizeof(uint16_t)};
-    case GgmlType::BF16: return {"BF16", 1, sizeof(uint16_t)};
     case GgmlType::Q8_0: return {"Q8_0", kQk8_0, sizeof(BlockQ8_0)};
     case GgmlType::Q4_K: return {"Q4_K", kQkK, sizeof(BlockQ4K)};
     case GgmlType::Q6_K: return {"Q6_K", kQkK, sizeof(BlockQ6K)};
-    case GgmlType::Q8_K: return {"Q8_K", kQkK, sizeof(BlockQ8K)};
     case GgmlType::Q2_0C: return {"Q2_0C", kQk2_0C, sizeof(BlockQ2_0C)};
     default: return {"UNKNOWN", 0, 0};
   }

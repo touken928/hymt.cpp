@@ -21,7 +21,6 @@ void SwiGLU(float* out, const float* gate, const float* up, int n);
 // Overwrites one 256-element gate block with SwiGLU and packs it for Down.
 void SwiGLUQ2(float* gate, const float* up, ActQ2_0C* dst);
 void SwiGLUQ8K(float* gate, const float* up, BlockQ8K* dst);
-int SwiGLUVectorLanes();
 void VecAdd(float* dst, const float* src, int n);
 float DotF32(const float* a, const float* b, int n);
 float DotF32F16(const float* a, const uint16_t* b, int n);
@@ -73,16 +72,16 @@ void DispatchMatVecRows(GgmlType weight_type,
 
 // L1-tiled 2D batched MatMul kernels for prefill (block-major packed activations, arbitrary batch >= 1)
 void MatMulBatchQ2_0C(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
-                      const uint8_t* q_inputs, size_t q_stride, int batch,
+                      const uint8_t* q_inputs, int batch,
                       int cols, float* y_out, size_t y_stride);
 void MatMulBatchQ4K(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
-                    const uint8_t* q_inputs, size_t q_stride, int batch,
+                    const uint8_t* q_inputs, int batch,
                     int cols, float* y_out, size_t y_stride);
 void MatMulBatchQ6K(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
-                    const uint8_t* q_inputs, size_t q_stride, int batch,
+                    const uint8_t* q_inputs, int batch,
                     int cols, float* y_out, size_t y_stride);
 void MatMulBatchQ8_0(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
-                     const uint8_t* q_inputs, size_t q_stride, int batch,
+                     const uint8_t* q_inputs, int batch,
                      int cols, float* y_out, size_t y_stride);
 
 void DispatchMatMulBatch(GgmlType weight_type,

@@ -53,22 +53,18 @@ void DispatchMatMulBatch(GgmlType weight_type,
                          int cols,
                          float* y_out,
                          size_t y_stride) {
-  if (batch == 1) {
-    DispatchMatVecRows(weight_type, rows_ptr, row_bytes, num_rows, q_inputs, cols, y_out);
-    return;
-  }
   switch (weight_type) {
     case GgmlType::Q2_0C:
-      MatMulBatchQ2_0C(rows_ptr, row_bytes, num_rows, q_inputs, q_stride, batch, cols, y_out, y_stride);
+      MatMulBatchQ2_0C(rows_ptr, row_bytes, num_rows, q_inputs, batch, cols, y_out, y_stride);
       break;
     case GgmlType::Q4_K:
-      MatMulBatchQ4K(rows_ptr, row_bytes, num_rows, q_inputs, q_stride, batch, cols, y_out, y_stride);
+      MatMulBatchQ4K(rows_ptr, row_bytes, num_rows, q_inputs, batch, cols, y_out, y_stride);
       break;
     case GgmlType::Q6_K:
-      MatMulBatchQ6K(rows_ptr, row_bytes, num_rows, q_inputs, q_stride, batch, cols, y_out, y_stride);
+      MatMulBatchQ6K(rows_ptr, row_bytes, num_rows, q_inputs, batch, cols, y_out, y_stride);
       break;
     case GgmlType::Q8_0:
-      MatMulBatchQ8_0(rows_ptr, row_bytes, num_rows, q_inputs, q_stride, batch, cols, y_out, y_stride);
+      MatMulBatchQ8_0(rows_ptr, row_bytes, num_rows, q_inputs, batch, cols, y_out, y_stride);
       break;
     default:
       for (int t = 0; t < batch; ++t) {

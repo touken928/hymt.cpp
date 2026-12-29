@@ -69,11 +69,16 @@ HWY_INLINE hn::Vec<hn::FixedTag<int32_t, 4>> SumBlocksI32x4(D32 d32, V32 v) {
 
 // 4-lane FP16 -> FP32 conversion (hardware vcvtph2ps/fcvtl when available, exact fallback otherwise).
 template <class DF4>
-HWY_INLINE hn::Vec<DF4> Fp16x4ToFp32(DF4 df4, uint16_t h0, uint16_t h1, uint16_t h2, uint16_t h3) {
+HWY_INLINE hn::Vec<DF4> Fp16x4ToFp32(DF4 df4, const uint16_t* bits) {
   const hn::Rebind<hwy::float16_t, DF4> df16;
   const hn::Rebind<uint16_t, DF4> du16;
-  const uint16_t bits[4] = {h0, h1, h2, h3};
   return hn::PromoteTo(df4, hn::BitCast(df16, hn::LoadU(du16, bits)));
+}
+
+template <class DF4>
+HWY_INLINE hn::Vec<DF4> Fp16x4ToFp32(DF4 df4, uint16_t h0, uint16_t h1, uint16_t h2, uint16_t h3) {
+  const uint16_t bits[4] = {h0, h1, h2, h3};
+  return Fp16x4ToFp32(df4, bits);
 }
 
 // 4-way horizontal sum of 4 x int16[N16] accumulators (N16 >= 16, |lane| <= 8191) -> int32[4].

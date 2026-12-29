@@ -102,6 +102,7 @@ HWY_INLINE float DotRow1Q4K(const BlockQ4K* x, const BlockQ8K* y, int nb, size_t
 #endif
 }
 
+#if HWY_TARGET != HWY_SCALAR
 // 4-row microkernel for Q4_K: single-accumulator WidenMulPairwiseAdd (zero spill on AVX2)
 // with batched 4-way int32 reduction.
 HWY_INLINE void DotRow4Q4K(const BlockQ4K* r0,
@@ -111,7 +112,6 @@ HWY_INLINE void DotRow4Q4K(const BlockQ4K* r0,
                            const BlockQ8K* y,
                            int nb,
                            float* y_out) {
-#if HWY_TARGET != HWY_SCALAR
   const hn::CappedTag<int32_t, 8> d32;
   const hn::Repartition<int16_t, decltype(d32)> d16;
   const hn::Repartition<uint8_t, decltype(d16)> du8;
@@ -222,13 +222,10 @@ HWY_INLINE void DotRow4Q4K(const BlockQ4K* r0,
     vtot = hn::MulAdd(hn::Set(df4, yd), term, vtot);
   }
   hn::StoreU(vtot, df4, y_out);
-#else
-  y_out[0] = DotRow1Q4K(r0, y, nb);
-  y_out[1] = DotRow1Q4K(r1, y, nb);
-  y_out[2] = DotRow1Q4K(r2, y, nb);
-  y_out[3] = DotRow1Q4K(r3, y, nb);
-#endif
 }
+#else
+constexpr auto DotRow4Q4K = nullptr;
+#endif
 
 void MatVecRowsQ4KImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
                        const void* q_input, int cols, float* y_out) {
@@ -395,7 +392,7 @@ HWY_NOINLINE void KernelQ4K_2xN(const uint8_t* HWY_RESTRICT uq0,
 // - Unpacks nibbles + scales/mins for each 16-row strip ONCE per block across up to 256 tokens
 // - Streams activations in L1D-resident 32-token strips through zero-spill 2x4 microkernel
 void MatMulBatchQ4KImpl(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
-                        const uint8_t* q_inputs, size_t /*q_stride*/, int batch,
+                        const uint8_t* q_inputs, int batch,
                         int cols, float* y_out, size_t y_stride) {
   const int nb = cols / kQkK;
   const auto* acts = reinterpret_cast<const BlockQ8K*>(q_inputs);
@@ -478,10 +475,10 @@ void MatVecRowsQ4K(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
 }
 
 void MatMulBatchQ4K(const uint8_t* rows_ptr, size_t row_bytes, size_t num_rows,
-                    const uint8_t* q_inputs, size_t q_stride, int batch,
+                    const uint8_t* q_inputs, int batch,
                     int cols, float* y_out, size_t y_stride) {
   HWY_DYNAMIC_DISPATCH(MatMulBatchQ4KImpl)(rows_ptr, row_bytes, num_rows,
-                                           q_inputs, q_stride, batch, cols, y_out, y_stride);
+                                           q_inputs, batch, cols, y_out, y_stride);
 }
 
 }  // namespace kernels

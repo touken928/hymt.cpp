@@ -154,10 +154,6 @@ void SwiGLUQ8KImpl(float* gate, const float* up, BlockQ8K* dst) {
   RunSwiGLU<SwiGLUQuantMode::kQ8K>(gate, gate, up, kQkK, dst);
 }
 
-int SwiGLUVectorLanesImpl() {
-  return static_cast<int>(hn::Lanes(hn::ScalableTag<float>()));
-}
-
 void VecAddImpl(float* dst, const float* src, int n) {
   const hn::ScalableTag<float> d;
   const size_t N = hn::Lanes(d);
@@ -288,22 +284,17 @@ HWY_INLINE int32_t DotI8I8(const int8_t* a, const int8_t* b, int n) {
 #endif
 }
 
+#if HWY_TARGET != HWY_SCALAR
 // 4-way horizontal sum of 4 int32 vectors -> 4 scalar int32 results.
 template <class D32, class V32>
 HWY_INLINE void Reduce4I32(D32 d32, V32 s0, V32 s1, V32 s2, V32 s3,
                            int32_t& r0, int32_t& r1, int32_t& r2, int32_t& r3) {
-#if HWY_TARGET != HWY_SCALAR
   const hn::FixedTag<int32_t, 4> di4;
   HWY_ALIGN int32_t tmp[4];
   hn::Store(Hsum4I32ToI32x4(d32, s0, s1, s2, s3), di4, tmp);
   r0 = tmp[0]; r1 = tmp[1]; r2 = tmp[2]; r3 = tmp[3];
-#else
-  r0 = hn::ReduceSum(d32, s0);
-  r1 = hn::ReduceSum(d32, s1);
-  r2 = hn::ReduceSum(d32, s2);
-  r3 = hn::ReduceSum(d32, s3);
-#endif
 }
+#endif
 
 // 4-vector simultaneous int8 x int8 dot product: shares one common vector `shared`
 // against 4 vectors `v0..v3` (used both for 4 K tokens vs 1 Q, and 4 Q heads vs 1 K).
@@ -757,7 +748,6 @@ HWY_EXPORT(ArgMaxImpl);
 HWY_EXPORT(SwiGLUImpl);
 HWY_EXPORT(SwiGLUQ2Impl);
 HWY_EXPORT(SwiGLUQ8KImpl);
-HWY_EXPORT(SwiGLUVectorLanesImpl);
 HWY_EXPORT(VecAddImpl);
 HWY_EXPORT(DotF32Impl);
 HWY_EXPORT(DotF32F16Impl);
@@ -806,10 +796,6 @@ void SwiGLUQ2(float* gate, const float* up, ActQ2_0C* dst) {
 
 void SwiGLUQ8K(float* gate, const float* up, BlockQ8K* dst) {
   HWY_DYNAMIC_DISPATCH(SwiGLUQ8KImpl)(gate, up, dst);
-}
-
-int SwiGLUVectorLanes() {
-  return HWY_DYNAMIC_DISPATCH(SwiGLUVectorLanesImpl)();
 }
 
 void VecAdd(float* dst, const float* src, int n) {
