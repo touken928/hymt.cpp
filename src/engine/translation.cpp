@@ -44,6 +44,35 @@ bool NextUtf8Codepoint(std::string_view s, size_t& i, uint32_t& cp) {
   return cp >= kMinCp[len] && cp <= 0x10FFFF;
 }
 
+ScriptBucket ClassifyToken(std::string_view s) {
+  // Other scripts take precedence over CJK. A malformed suffix overrides both.
+  ScriptBucket bucket = kBucketCommon;
+  bool all_ascii = true;
+  int ascii_letters = 0;
+  for (size_t i = 0; i < s.size();) {
+    uint32_t cp = 0;
+    if (!NextUtf8Codepoint(s, i, cp)) return kBucketCommon;
+    if (cp < 0x80) {
+      if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) ++ascii_letters;
+      continue;
+    }
+    all_ascii = false;
+    if ((cp >= 0x00A0 && cp <= 0x00BF) || (cp >= 0x2000 && cp <= 0x20CF) ||
+        (cp >= 0x2190 && cp <= 0x21FF)) {
+      continue;
+    }
+    if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) ||
+        (cp >= 0x3000 && cp <= 0x303F) || (cp >= 0xFF00 && cp <= 0xFFEF) ||
+        (cp >= 0x20000 && cp <= 0x2A6DF)) {
+      if (bucket != kBucketOtherScripts) bucket = kBucketCjk;
+    } else {
+      bucket = kBucketOtherScripts;
+    }
+  }
+  if (all_ascii && ascii_letters >= 2 && s.size() >= 3) return kBucketAsciiWord;
+  return bucket;
+}
+
 uint32_t TargetLangBucketMask(std::string_view target_lang) {
   std::string key;
   key.reserve(target_lang.size());
@@ -126,43 +155,7 @@ std::vector<uint8_t> ClassifyVocabBuckets(const BpeTokenizer& tokenizer, int voc
   std::vector<uint8_t> buckets(static_cast<size_t>(vocab_size), kBucketCommon);
   for (int32_t id = 0; id < vocab_size; ++id) {
     if (tokenizer.IsSpecialToken(id) || tokenizer.IsStopToken(id)) continue;
-    const auto s = tokenizer.DecodeToken(id, false);
-    if (s.empty()) continue;
-
-    bool all_ascii = true, has_cjk = false, has_other = false, valid_utf8 = true;
-    int ascii_letters = 0;
-    for (size_t i = 0; i < s.size();) {
-      uint32_t cp = 0;
-      if (!NextUtf8Codepoint(s, i, cp)) {
-        valid_utf8 = false;
-        break;
-      }
-      if (cp < 0x80) {
-        if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) ++ascii_letters;
-        continue;
-      }
-      all_ascii = false;
-      if ((cp >= 0x00A0 && cp <= 0x00BF) || (cp >= 0x2000 && cp <= 0x20CF) ||
-          (cp >= 0x2190 && cp <= 0x21FF)) {
-        continue;
-      }
-      if ((cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0x3400 && cp <= 0x4DBF) ||
-          (cp >= 0x3000 && cp <= 0x303F) || (cp >= 0xFF00 && cp <= 0xFFEF) ||
-          (cp >= 0x20000 && cp <= 0x2A6DF)) {
-        has_cjk = true;
-      } else {
-        has_other = true;
-      }
-    }
-    if (!valid_utf8) {
-      buckets[id] = kBucketCommon;
-    } else if (all_ascii) {
-      buckets[id] = (ascii_letters >= 2 && s.size() >= 3) ? kBucketAsciiWord : kBucketCommon;
-    } else if (has_other) {
-      buckets[id] = kBucketOtherScripts;
-    } else if (has_cjk) {
-      buckets[id] = kBucketCjk;
-    }
+    buckets[id] = ClassifyToken(tokenizer.DecodeToken(id, false));
   }
   return buckets;
 }
@@ -197,13 +190,11 @@ VocabFilter TranslationFilter(const BpeTokenizer& tokenizer, const std::vector<u
         if (std::isalpha(static_cast<unsigned char>(source_text[i]))) ++letters;
         ++i;
       }
-      if (letters >= 2 && i - start >= 3) {
-        std::string word(source_text.substr(start, i - start));
-        if (seen.insert(word).second) {
-          for (int32_t id : tokenizer.Encode(word, false)) add_id(id);
-          for (int32_t id : tokenizer.Encode(" " + word, false)) add_id(id);
-        }
-      }
+      if (letters < 2 || i - start < 3) continue;
+      std::string word(source_text.substr(start, i - start));
+      if (!seen.insert(word).second) continue;
+      for (int32_t id : tokenizer.Encode(word, false)) add_id(id);
+      for (int32_t id : tokenizer.Encode(" " + word, false)) add_id(id);
     }
   }
   std::sort(extras.begin(), extras.end());
